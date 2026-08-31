@@ -1,0 +1,21 @@
+node_modules/
+.DS_Store
+*.log
+
+# Rust/Tauri build output
+src-tauri/target/
+
+# Local runtime data and imported assets
+settings.json
+avatar*.png
+avatar*.jpg
+avatar*.jpeg
+avatar*.webp
+avatar*.gif
+speech-font.*
+speech-background.*
+
+# Local editor and OS files
+.vscode/
+.idea/
+NUL
