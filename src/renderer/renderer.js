@@ -25,6 +25,7 @@ let speechTimer;
 let isDragging = false;
 let dragStarted = false;
 let dragMoved = false;
+let dragStartRequest = Promise.resolve();
 let dragCancelled = false;
 let dropPaths = [];
 let dropBatchKey = '';
@@ -478,7 +479,7 @@ character.addEventListener('animationend', event => {
 character.addEventListener('pointerdown', event => {
   if (event.button !== 0 || settings.followMouse) return;
   event.preventDefault();
-  window.tbPet.reportActivity();
+  dragStartRequest = window.tbPet.dragStart().catch(() => {});
   cancelPressSquash();
   isDragging = false;
   dragStarted = false;
@@ -505,6 +506,7 @@ character.addEventListener('pointermove', async event => {
   }
   dragMoved = true;
   dragPointer = { x: event.screenX, y: event.screenY };
+  await dragStartRequest;
   await window.tbPet.moveBy(delta);
 });
 async function finishDrag({ canceled = false } = {}) {
@@ -517,7 +519,7 @@ async function finishDrag({ canceled = false } = {}) {
   dragCancelled = false;
   character.classList.remove('dragging');
   if (!didDrag) {
-    if (canceled && hadPointer) await window.tbPet.dragCancel();
+    if (hadPointer) await window.tbPet.dragCancel();
     return false;
   }
   await window.tbPet.dragEnd();
