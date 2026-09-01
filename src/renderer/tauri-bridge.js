@@ -56,6 +56,7 @@ window.tbPet = {
   getToolkitStatus: () => command('toolkit_status'),
   setPointerRegion: rects => command('set_pointer_region', { rects }),
   setOverlayShape: shape => command('set_overlay_shape', { shape }),
+  dragStart: () => command('pet_drag_start'),
   moveBy: delta => command('pet_move_by', { delta }),
   dragEnd: () => command('pet_drag_end'),
   dragCancel: () => command('pet_drag_cancel'),

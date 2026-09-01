@@ -114,26 +114,52 @@ enum EdgeHideEdge { Left, Right, Top, Bottom }
 struct PxRect { x: i32, y: i32, width: u32, height: u32 }
 
 #[derive(Clone, Copy, Debug)]
-struct HiddenSession { edge: EdgeHideEdge, restore: PxRect, work_area: PxRect }
+struct HiddenSession {
+  edge: EdgeHideEdge,
+  restore: PxRect,
+  hidden: PxRect,
+  work_area: PxRect,
+}
 
 #[derive(Debug)]
-struct EdgeHideState { session: Option<HiddenSession>, generation: u64, suppress_until: Instant }
+struct EdgePeekController {
+  session: Option<HiddenSession>,
+  suppress_until: Instant,
+  revision: u64,
+}
 
-impl EdgeHideState {
-  fn new() -> Self { Self { session: None, generation: 0, suppress_until: Instant::now() } }
+impl EdgePeekController {
+  fn new() -> Self { Self { session: None, suppress_until: Instant::now(), revision: 0 } }
   fn hidden(&self) -> bool { self.session.is_some() }
-  fn suppress(&mut self, duration: Duration) { self.suppress_until = Instant::now() + duration; self.generation = self.generation.wrapping_add(1); }
+  fn suppress(&mut self, duration: Duration) {
+    self.suppress_until = Instant::now() + duration;
+    self.revision = self.revision.wrapping_add(1);
+  }
+  fn enter(&mut self, session: HiddenSession) {
+    self.session = Some(session);
+    self.revision = self.revision.wrapping_add(1);
+  }
+  fn finish_restore(&mut self, suppress: Duration) {
+    self.session = None;
+    self.suppress(suppress);
+  }
+  fn disarm(&mut self, suppress: Duration) {
+    self.session = None;
+    self.suppress(suppress);
+  }
 }
 
 const EDGE_HIDE_TICK: Duration = Duration::from_millis(80);
 const EDGE_HIDE_SETTLE: Duration = Duration::from_millis(250);
-const EDGE_HIDE_TOLERANCE: i32 = 2;
+// Windows can report the invisible non-client/shadow frame in outer_position().
+const EDGE_HIDE_TOLERANCE: i32 = 16;
+const EDGE_HIDE_MOVE_VERIFY_TOLERANCE: i32 = 24;
 
 struct AppState {
   settings: Mutex<Value>,
   settings_ready: AtomicBool,
   focus: Mutex<Value>,
-  edge_hide: Mutex<EdgeHideState>, 
+  edge_hide: Mutex<EdgePeekController>,
   pointer_region: Mutex<Vec<Value>>,
   overlay_shape: Mutex<Value>,
   proximity: Mutex<Value>,
@@ -560,11 +586,56 @@ fn interaction_tick(app: &AppHandle) {
   if next == "sleeping" { apply_idle_snap(app, &state); }
 }
 
+fn edge_hide_bounds_intersect(bounds: PxRect, work: PxRect) -> bool {
+  let left = i64::from(bounds.x);
+  let top = i64::from(bounds.y);
+  let right = left + i64::from(bounds.width);
+  let bottom = top + i64::from(bounds.height);
+  let work_left = i64::from(work.x);
+  let work_top = i64::from(work.y);
+  let work_right = work_left + i64::from(work.width);
+  let work_bottom = work_top + i64::from(work.height);
+  left < work_right && right > work_left && top < work_bottom && bottom > work_top
+}
+
 fn edge_hide_edge_for_bounds(bounds: PxRect, work: PxRect) -> Option<EdgeHideEdge> {
-  let right = work.x + work.width as i32;
-  let bottom = work.y + work.height as i32;
-  [(EdgeHideEdge::Left, (bounds.x - work.x).abs()), (EdgeHideEdge::Right, (right - (bounds.x + bounds.width as i32)).abs()), (EdgeHideEdge::Top, (bounds.y - work.y).abs()), (EdgeHideEdge::Bottom, (bottom - (bounds.y + bounds.height as i32)).abs())]
-    .into_iter().filter(|(_, distance)| *distance <= EDGE_HIDE_TOLERANCE).min_by_key(|(_, distance)| *distance).map(|(edge, _)| edge)
+  if !edge_hide_bounds_intersect(bounds, work) { return None; }
+  let left = i64::from(bounds.x);
+  let top = i64::from(bounds.y);
+  let right = left + i64::from(bounds.width);
+  let bottom = top + i64::from(bounds.height);
+  let work_left = i64::from(work.x);
+  let work_top = i64::from(work.y);
+  let work_right = work_left + i64::from(work.width);
+  let work_bottom = work_top + i64::from(work.height);
+  let tolerance = i64::from(EDGE_HIDE_TOLERANCE);
+  let candidates = [
+    (EdgeHideEdge::Left, left - work_left, left <= work_left + tolerance),
+    (EdgeHideEdge::Right, right - work_right, right >= work_right - tolerance),
+    (EdgeHideEdge::Top, top - work_top, top <= work_top + tolerance),
+    (EdgeHideEdge::Bottom, bottom - work_bottom, bottom >= work_bottom - tolerance),
+  ];
+  candidates.into_iter()
+    .filter(|(_, _, reaches_edge)| *reaches_edge)
+    .min_by_key(|(_, gap, _)| gap.abs())
+    .map(|(edge, _, _)| edge)
+}
+
+fn edge_hide_normalize_restore(bounds: PxRect, work: PxRect, edge: EdgeHideEdge) -> PxRect {
+  let right = i64::from(work.x) + i64::from(work.width);
+  let bottom = i64::from(work.y) + i64::from(work.height);
+  let max_x = (right - i64::from(bounds.width)).max(i64::from(work.x));
+  let max_y = (bottom - i64::from(bounds.height)).max(i64::from(work.y));
+  let mut restore = bounds;
+  restore.x = i64::from(bounds.x).clamp(i64::from(work.x), max_x) as i32;
+  restore.y = i64::from(bounds.y).clamp(i64::from(work.y), max_y) as i32;
+  match edge {
+    EdgeHideEdge::Left => restore.x = work.x,
+    EdgeHideEdge::Right => restore.x = max_x as i32,
+    EdgeHideEdge::Top => restore.y = work.y,
+    EdgeHideEdge::Bottom => restore.y = max_y as i32,
+  }
+  restore
 }
 
 fn edge_hide_hidden_bounds(restore: PxRect, work: PxRect, edge: EdgeHideEdge, visible: i32) -> PxRect {
@@ -589,41 +660,69 @@ fn edge_hide_wake(cursor: (f64, f64), work: PxRect, edge: EdgeHideEdge, trigger:
   }
 }
 
+fn edge_hide_rect(window: &tauri::WebviewWindow<tauri::Wry>) -> Result<PxRect, String> {
+  let position = window.outer_position().map_err(|error| error.to_string())?;
+  let size = window.outer_size().map_err(|error| error.to_string())?;
+  Ok(PxRect { x: position.x, y: position.y, width: size.width, height: size.height })
+}
+
+fn edge_hide_work_area(window: &tauri::WebviewWindow<tauri::Wry>) -> Result<PxRect, String> {
+  let monitor = window.current_monitor().map_err(|error| error.to_string())?
+    .ok_or_else(|| "无法确定桌宠所在显示器".to_string())?;
+  let area = monitor.work_area();
+  Ok(PxRect { x: area.position.x, y: area.position.y, width: area.size.width, height: area.size.height })
+}
+
+fn edge_hide_move_verified(window: &tauri::WebviewWindow<tauri::Wry>, target: PxRect) -> Result<(), String> {
+  window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(target.x, target.y)))
+    .map_err(|error| error.to_string())?;
+  let actual = edge_hide_rect(window)?;
+  if (actual.x - target.x).abs() > EDGE_HIDE_MOVE_VERIFY_TOLERANCE
+    || (actual.y - target.y).abs() > EDGE_HIDE_MOVE_VERIFY_TOLERANCE {
+    return Err(format!("窗口位置未确认：请求 ({}, {})，实际 ({}, {})", target.x, target.y, actual.x, actual.y));
+  }
+  Ok(())
+}
+
 fn effective_click_through(settings: &Value, full_overlay: bool) -> bool {
   settings.get("clickThrough").and_then(Value::as_bool).unwrap_or(false)
     && !settings.get("followMouse").and_then(Value::as_bool).unwrap_or(false)
     && !full_overlay
 }
 
-fn edge_hide_restore(app: &AppHandle, state: &AppState, suppress: Duration) {
-  let Some(window) = app.get_webview_window("main") else { return };
+fn edge_hide_restore(app: &AppHandle, state: &AppState, suppress: Duration) -> bool {
+  let Some(window) = app.get_webview_window("main") else { return false };
+  let session = state.edge_hide.lock().ok().and_then(|hide| hide.session);
+  let Some(session) = session else {
+    if let Ok(mut controller) = state.edge_hide.lock() { controller.suppress(suppress); }
+    return true;
+  };
+  if edge_hide_move_verified(&window, session.restore).is_err() { return false; }
   let settings = state.settings.lock().ok().map(|value| value.clone()).unwrap_or_else(default_settings);
   let full_overlay = state.overlay_shape.lock().ok().and_then(|value| value.as_str().map(|shape| shape == "full")).unwrap_or(false);
-  let session = state.edge_hide.lock().ok().and_then(|mut hide| {
-    let session = hide.session.take();
-    hide.suppress(suppress);
-    session
-  });
-  let Some(session) = session else { return };
-  let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(session.restore.width, session.restore.height)));
-  let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(session.restore.x, session.restore.y)));
   let _ = window.set_ignore_cursor_events(effective_click_through(&settings, full_overlay));
+  if let Ok(mut controller) = state.edge_hide.lock() { controller.finish_restore(suppress); }
   if let Ok(mut current) = state.settings.lock() {
     current["x"] = Value::from(session.restore.x);
     current["y"] = Value::from(session.restore.y);
   }
   let _ = position_speech(app, state);
+  true
 }
 
-fn edge_hide_enter(app: &AppHandle, state: &AppState, edge: EdgeHideEdge, restore: PxRect, work: PxRect, visible: i32) {
-  let Some(window) = app.get_webview_window("main") else { return };
+fn edge_hide_enter(app: &AppHandle, state: &AppState, edge: EdgeHideEdge, restore: PxRect, work: PxRect, visible: i32) -> bool {
+  let Some(window) = app.get_webview_window("main") else { return false };
+  let restore = edge_hide_normalize_restore(restore, work, edge);
   let hidden = edge_hide_hidden_bounds(restore, work, edge, visible);
-  if let Ok(mut hide) = state.edge_hide.lock() {
-    hide.generation = hide.generation.wrapping_add(1);
-    hide.session = Some(HiddenSession { edge, restore, work_area: work });
+  if edge_hide_move_verified(&window, hidden).is_err() { return false; }
+  if window.set_ignore_cursor_events(false).is_err() {
+    let _ = edge_hide_move_verified(&window, restore);
+    return false;
   }
-  let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(hidden.x, hidden.y)));
-  let _ = window.set_ignore_cursor_events(false);
+  if let Ok(mut controller) = state.edge_hide.lock() {
+    controller.enter(HiddenSession { edge, restore, hidden, work_area: work });
+  }
+  true
 }
 
 fn edge_hide_tick(app: &AppHandle) {
@@ -637,24 +736,33 @@ fn edge_hide_tick(app: &AppHandle) {
     || speech_visible
     || state.drag_active.lock().ok().map(|value| *value).unwrap_or(false)
     || state.overlay_shape.lock().ok().and_then(|value| value.as_str().map(|v| v == "full")).unwrap_or(false);
-  if blocked { edge_hide_restore(app, &state, EDGE_HIDE_SETTLE); return; }
-  let bounds = match (window.outer_position(), window.outer_size()) { (Ok(position), Ok(size)) => PxRect { x: position.x, y: position.y, width: size.width, height: size.height }, _ => return };
+  if blocked { let _ = edge_hide_restore(app, &state, EDGE_HIDE_SETTLE); return; }
   let cursor = match cursor_screen_position(&window) { Some(value) => value, None => return };
-  let session = state.edge_hide.lock().ok().and_then(|hide| hide.session);
   let trigger = settings.get("peekTriggerDistance").and_then(Value::as_f64).unwrap_or(48.0).round().max(1.0) as i32;
+  let session = state.edge_hide.lock().ok().and_then(|controller| controller.session);
   if let Some(session) = session {
-    if edge_hide_wake(cursor, session.work_area, session.edge, trigger) { edge_hide_restore(app, &state, EDGE_HIDE_SETTLE); }
+    let current = edge_hide_rect(&window).ok();
+    let still_hidden = current.map(|bounds| {
+      (bounds.x - session.hidden.x).abs() <= EDGE_HIDE_MOVE_VERIFY_TOLERANCE
+        && (bounds.y - session.hidden.y).abs() <= EDGE_HIDE_MOVE_VERIFY_TOLERANCE
+    }).unwrap_or(false);
+    if !still_hidden {
+      if let Ok(mut controller) = state.edge_hide.lock() { controller.disarm(EDGE_HIDE_SETTLE); }
+      return;
+    }
+    if edge_hide_wake(cursor, session.work_area, session.edge, trigger) { let _ = edge_hide_restore(app, &state, EDGE_HIDE_SETTLE); }
     return;
   }
-  if state.edge_hide.lock().ok().map(|hide| Instant::now() < hide.suppress_until).unwrap_or(true) { return; }
-  let work = match window.current_monitor().ok().flatten().map(|monitor| { let area = monitor.work_area(); PxRect { x: area.position.x, y: area.position.y, width: area.size.width, height: area.size.height } }) { Some(work) => work, None => return };
+  if state.edge_hide.lock().ok().map(|controller| Instant::now() < controller.suppress_until).unwrap_or(true) { return; }
+  let bounds = match edge_hide_rect(&window) { Ok(bounds) => bounds, Err(_) => return };
+  let work = match edge_hide_work_area(&window) { Ok(work) => work, Err(_) => return };
   let Some(edge) = edge_hide_edge_for_bounds(bounds, work) else { return };
   if edge_hide_wake(cursor, work, edge, trigger) { return; }
   let visible = settings.get("peekVisiblePixels").and_then(Value::as_f64).unwrap_or(72.0).round().max(1.0) as i32;
-  edge_hide_enter(app, &state, edge, bounds, work, visible);
+  let _ = edge_hide_enter(app, &state, edge, bounds, work, visible);
 }
 
-fn clear_peek_state(app: &AppHandle, state: &AppState) { edge_hide_restore(app, state, EDGE_HIDE_SETTLE); }
+fn clear_peek_state(app: &AppHandle, state: &AppState) { let _ = edge_hide_restore(app, state, EDGE_HIDE_SETTLE); }
 
 fn schedule_save(app: &AppHandle, state: &AppState) {
   let revision = state.settings_revision.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1364,15 +1472,20 @@ fn pet_renderer_ready(state: State<'_, AppState>) -> Result<(), String> {
   let mut ready = state.main_renderer_ready.lock().map_err(|_| "主窗口状态不可用".to_string())?;
   if !*ready {
     *ready = true;
-    if let Ok(mut hide) = state.edge_hide.lock() { hide.suppress(Duration::from_secs(1)); }
+    if let Ok(mut controller) = state.edge_hide.lock() { controller.suppress(Duration::from_secs(1)); }
   }
   Ok(())
 }
 
-#[tauri::command]
-fn pet_move_by(app: AppHandle, state: State<'_, AppState>, window: Window, delta: Value) -> Result<Value, String> {
-  edge_hide_restore(&app, &state, EDGE_HIDE_SETTLE);
+fn begin_pet_drag(app: &AppHandle, state: &AppState, window: &Window) -> Result<(), String> {
+  let _ = edge_hide_restore(app, state, Duration::from_secs(1));
   state.wander_generation.fetch_add(1, Ordering::SeqCst);
+  let position = window.outer_position().map_err(|error| error.to_string())?;
+  let size = window.outer_size().map_err(|error| error.to_string())?;
+  let area = window_work_area(window)?;
+  if let Ok(mut edge) = state.drag_origin_edge.lock() {
+    *edge = Some(nearest_edge(position.x, position.y, size.width, size.height, area));
+  }
   if let Ok(mut active) = state.drag_active.lock() {
     if !*active {
       let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|value| value.as_millis() as u64).unwrap_or(0);
@@ -1380,10 +1493,23 @@ fn pet_move_by(app: AppHandle, state: State<'_, AppState>, window: Window, delta
     }
     *active = true;
   }
+  Ok(())
+}
+
+#[tauri::command]
+fn pet_drag_start(app: AppHandle, state: State<'_, AppState>, window: Window) -> Result<(), String> {
+  begin_pet_drag(&app, &state, &window)
+}
+
+#[tauri::command]
+fn pet_move_by(app: AppHandle, state: State<'_, AppState>, window: Window, delta: Value) -> Result<Value, String> {
   let x_value = delta.get("x").and_then(Value::as_f64).ok_or_else(|| "无效的拖动增量".to_string())?;
   let y_value = delta.get("y").and_then(Value::as_f64).ok_or_else(|| "无效的拖动增量".to_string())?;
   if !x_value.is_finite() || !y_value.is_finite() || x_value.abs() > 2000.0 || y_value.abs() > 2000.0 {
     return Err("无效的拖动增量".into());
+  }
+  if !state.drag_active.lock().ok().map(|active| *active).unwrap_or(false) {
+    begin_pet_drag(&app, &state, &window)?;
   }
   let x = x_value.round() as i32;
   let y = y_value.round() as i32;
@@ -1812,10 +1938,11 @@ fn pet_drag_end(app: AppHandle, state: State<'_, AppState>, window: Window) -> R
 }
 
 #[tauri::command]
-fn pet_drag_cancel(state: State<'_, AppState>, window: Window) -> Result<Value, String> {
+fn pet_drag_cancel(app: AppHandle, state: State<'_, AppState>, window: Window) -> Result<Value, String> {
   if let Ok(mut active) = state.drag_active.lock() { *active = false; }
   state.drag_started_at.store(0, Ordering::Relaxed);
   if let Ok(mut edge) = state.drag_origin_edge.lock() { *edge = None; }
+  let _ = edge_hide_restore(&app, &state, EDGE_HIDE_SETTLE);
   let position = window.outer_position().map_err(|error| error.to_string())?;
   Ok(serde_json::json!({ "x": position.x, "y": position.y }))
 }
@@ -2015,6 +2142,90 @@ mod toolkit_tests {
   }
 
   #[test]
+  fn auto_peek_accepts_windowsill_outer_frame_and_small_drag_overlap() {
+    let work = PxRect { x: 0, y: 0, width: 1920, height: 1080 };
+    let outer_frame = PxRect { x: -16, y: 300, width: 400, height: 400 };
+    assert_eq!(edge_hide_edge_for_bounds(outer_frame, work), Some(EdgeHideEdge::Left));
+
+    let overlap = PxRect { x: 1, y: 300, width: 400, height: 400 };
+    assert_eq!(edge_hide_edge_for_bounds(overlap, work), Some(EdgeHideEdge::Left));
+  }
+
+  #[test]
+  fn auto_peek_accepts_all_edges_and_negative_monitor_origins() {
+    let work = PxRect { x: -1920, y: -100, width: 1920, height: 1080 };
+    assert_eq!(edge_hide_edge_for_bounds(PxRect { x: -1936, y: 20, width: 400, height: 400 }, work), Some(EdgeHideEdge::Left));
+    assert_eq!(edge_hide_edge_for_bounds(PxRect { x: -400, y: 20, width: 400, height: 400 }, work), Some(EdgeHideEdge::Right));
+    assert_eq!(edge_hide_edge_for_bounds(PxRect { x: -1200, y: -116, width: 400, height: 400 }, work), Some(EdgeHideEdge::Top));
+    assert_eq!(edge_hide_edge_for_bounds(PxRect { x: -1200, y: 580, width: 400, height: 400 }, work), Some(EdgeHideEdge::Bottom));
+  }
+
+  #[test]
+  fn auto_peek_accepts_windows_dragged_beyond_each_edge() {
+    let work = PxRect { x: 0, y: 0, width: 1920, height: 1080 };
+    assert_eq!(edge_hide_edge_for_bounds(PxRect { x: -160, y: 100, width: 400, height: 400 }, work), Some(EdgeHideEdge::Left));
+    assert_eq!(edge_hide_edge_for_bounds(PxRect { x: 1680, y: 100, width: 400, height: 400 }, work), Some(EdgeHideEdge::Right));
+    assert_eq!(edge_hide_edge_for_bounds(PxRect { x: 100, y: -160, width: 400, height: 400 }, work), Some(EdgeHideEdge::Top));
+    assert_eq!(edge_hide_edge_for_bounds(PxRect { x: 100, y: 840, width: 400, height: 400 }, work), Some(EdgeHideEdge::Bottom));
+  }
+
+  #[test]
+  fn auto_peek_rejects_windows_without_work_area_intersection() {
+    let work = PxRect { x: 0, y: 0, width: 1920, height: 1080 };
+    assert_eq!(edge_hide_edge_for_bounds(PxRect { x: -400, y: 100, width: 400, height: 400 }, work), None);
+    assert_eq!(edge_hide_edge_for_bounds(PxRect { x: 1920, y: 100, width: 400, height: 400 }, work), None);
+    assert_eq!(edge_hide_edge_for_bounds(PxRect { x: 100, y: -400, width: 400, height: 400 }, work), None);
+    assert_eq!(edge_hide_edge_for_bounds(PxRect { x: 100, y: 1080, width: 400, height: 400 }, work), None);
+  }
+
+  #[test]
+  fn auto_peek_normalizes_restore_to_the_selected_edge() {
+    let work = PxRect { x: 0, y: 0, width: 1920, height: 1080 };
+    assert_eq!(edge_hide_normalize_restore(PxRect { x: -16, y: 900, width: 400, height: 400 }, work, EdgeHideEdge::Left).x, 0);
+    assert_eq!(edge_hide_normalize_restore(PxRect { x: 1700, y: 900, width: 400, height: 400 }, work, EdgeHideEdge::Right).x, 1520);
+    assert_eq!(edge_hide_normalize_restore(PxRect { x: 1800, y: -16, width: 400, height: 400 }, work, EdgeHideEdge::Top).y, 0);
+    assert_eq!(edge_hide_normalize_restore(PxRect { x: 1800, y: 840, width: 400, height: 400 }, work, EdgeHideEdge::Bottom).y, 680);
+  }
+
+  #[test]
+  fn auto_peek_prefers_the_nearest_edge_at_corners() {
+    let work = PxRect { x: 0, y: 0, width: 1920, height: 1080 };
+    let left_closer = PxRect { x: -2, y: -15, width: 400, height: 400 };
+    assert_eq!(edge_hide_edge_for_bounds(left_closer, work), Some(EdgeHideEdge::Left));
+
+    let top_closer = PxRect { x: -14, y: -1, width: 400, height: 400 };
+    assert_eq!(edge_hide_edge_for_bounds(top_closer, work), Some(EdgeHideEdge::Top));
+  }
+
+  #[test]
+  fn edge_peek_controller_keeps_restore_session_until_it_completes() {
+    let work = PxRect { x: 0, y: 0, width: 1920, height: 1080 };
+    let restore = PxRect { x: 0, y: 300, width: 400, height: 400 };
+    let hidden = edge_hide_hidden_bounds(restore, work, EdgeHideEdge::Left, 72);
+    let mut controller = EdgePeekController::new();
+    controller.enter(HiddenSession { edge: EdgeHideEdge::Left, restore, hidden, work_area: work });
+    assert!(controller.hidden());
+    let revision = controller.revision;
+
+    controller.finish_restore(EDGE_HIDE_SETTLE);
+    assert!(!controller.hidden());
+    assert!(controller.revision > revision);
+    assert!(Instant::now() < controller.suppress_until);
+  }
+
+  #[test]
+  fn auto_peek_hidden_bounds_preserve_visible_sliver_on_negative_monitor() {
+    let work = PxRect { x: -1920, y: -100, width: 1920, height: 1080 };
+    let restore = PxRect { x: -1920, y: 20, width: 400, height: 400 };
+    let hidden = edge_hide_hidden_bounds(restore, work, EdgeHideEdge::Left, 72);
+    assert_eq!(hidden.x, -2248);
+    assert_eq!(hidden.y, restore.y);
+
+    let oversized = edge_hide_hidden_bounds(restore, work, EdgeHideEdge::Left, 800);
+    assert_eq!(oversized.x, -1920);
+  }
+
+  #[test]
   fn avatar_import_mode_defaults_to_transparent() {
     let direct = sanitize_settings(serde_json::json!({ "avatarImportMode": "direct" }));
     let invalid = sanitize_settings(serde_json::json!({ "avatarImportMode": "invalid" }));
@@ -2121,7 +2332,7 @@ pub fn run() {
       settings: Mutex::new(default_settings()),
       settings_ready: AtomicBool::new(false),
       focus: Mutex::new(serde_json::json!({ "state": "idle", "endAt": null, "remainingSeconds": 0 })),
-      edge_hide: Mutex::new(EdgeHideState::new()),
+      edge_hide: Mutex::new(EdgePeekController::new()),
       pointer_region: Mutex::new(Vec::new()),
       overlay_shape: Mutex::new(Value::String("none".into())),
       proximity: Mutex::new(serde_json::json!({ "near": false, "direction": 0, "intensity": 0.0 })),
@@ -2205,11 +2416,6 @@ pub fn run() {
         let mut next_edge_hide = Instant::now();
         let scheduler_step = Duration::from_millis(8);
         loop {
-          let ready = focus_app.state::<AppState>().main_renderer_ready.lock().ok().map(|value| *value).unwrap_or(false);
-          if !ready {
-            thread::sleep(Duration::from_millis(50));
-            continue;
-          }
           let follow = focus_app.state::<AppState>().settings.lock().ok().and_then(|settings| settings.get("followMouse").and_then(Value::as_bool)).unwrap_or(false);
           if follow {
             thread::sleep(scheduler_step);
@@ -2268,6 +2474,7 @@ pub fn run() {
       show_speech,
       speech_ready,
       pet_renderer_ready,
+      pet_drag_start,
       pet_move_by,
       speech_move_by,
       focus_get,
