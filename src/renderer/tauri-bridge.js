@@ -53,7 +53,6 @@ window.tbPet = {
   isInitialSettingsReady: () => command('settings_initial_ready'),
   updateSettings: patch => command('settings_update', { patch }).then(renderSettings),
   getAvatarUrl: () => command('avatar_url').then(assetUrl),
-  getToolkitStatus: () => command('toolkit_status'),
   setPointerRegion: rects => command('set_pointer_region', { rects }),
   setOverlayShape: shape => command('set_overlay_shape', { shape }),
   dragStart: () => command('pet_drag_start'),
@@ -88,7 +87,6 @@ window.tbPet = {
   onSettingsClose: callback => subscribe('settings:close', callback),
   onSpeechChanged: callback => subscribe('speech:content', callback),
   onNativeDrop: callback => subscribe('pet:native-drop', callback),
-  onToolkitStatus: callback => subscribe('toolkit:status', callback),
   onFocusStateChanged: callback => subscribe('pet:focus-state', callback),
   onSettingsFocusStateChanged: callback => subscribe('focus:state', callback),
 };

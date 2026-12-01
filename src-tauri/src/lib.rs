@@ -1,8 +1,6 @@
 use std::{
   fs,
-  io::{Read, Write},
   collections::VecDeque,
-  net::{TcpStream, ToSocketAddrs},
   sync::{atomic::{AtomicBool, AtomicU64, Ordering}, Mutex},
   thread,
   time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -12,7 +10,7 @@ use serde_json::{Map, Value};
 use tauri::{
   menu::{CheckMenuItem, ContextMenu, Menu, MenuItem, PredefinedMenuItem},
   tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-  AppHandle, Emitter, Manager, State, Window, WindowEvent, DragDropEvent, WebviewUrl, WebviewWindowBuilder,
+  async_runtime::Mutex as AsyncMutex, AppHandle, Emitter, Manager, State, Window, WindowEvent, DragDropEvent, WebviewWindow, WebviewWindowBuilder,
 };
 
 const DEFAULT_SETTINGS_JSON: &str = r##"{
@@ -102,9 +100,7 @@ const DEFAULT_SETTINGS_JSON: &str = r##"{
   "recycleDropSkipConfirmation": false,
   "customLines": [],
   "pressSquashLines": [],
-  "launchAtLogin": false,
-  "toolkitEnabled": true,
-  "toolkitPort": 2975
+  "launchAtLogin": false
 }"##;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -170,13 +166,21 @@ struct AppState {
   follow_save_at: AtomicU64,
   drag_started_at: AtomicU64,
   wander: Mutex<Value>,
-  speech_ready: Mutex<bool>,
-  pending_speech: Mutex<Option<Value>>,
+  speech_playback: AsyncMutex<SpeechPlayback>,
   speech_follow_offset: Mutex<Option<(i32, i32)>>,
+  settings_open: AsyncMutex<()>,
   main_renderer_ready: Mutex<bool>,
   wander_generation: AtomicU64,
   settings_revision: AtomicU64,
   avatar_generation: AtomicU64,
+  save_lock: Mutex<()>,
+  shutting_down: AtomicBool,
+}
+
+#[derive(Default)]
+struct SpeechPlayback {
+  ready: bool,
+  pending: Option<Value>,
 }
 
 fn default_settings() -> Value {
@@ -232,7 +236,9 @@ fn sanitize_settings(input: Value) -> Value {
   let Some(update) = input.as_object() else { return base };
   let Some(target) = base.as_object_mut() else { return base };
   for (key, value) in update {
-    target.insert(key.clone(), value.clone());
+    if !key.starts_with("toolkit") {
+      target.insert(key.clone(), value.clone());
+    }
   }
   for (key, fallback, min, max) in [
     ("scale", 0.72, 0.15, 1.4),
@@ -259,7 +265,6 @@ fn sanitize_settings(input: Value) -> Value {
     ("speechHeight", 150.0, 28.0, 594.0),
     ("speechTextX", 0.0, -80.0, 160.0),
     ("speechTextY", 0.0, -50.0, 200.0),
-    ("toolkitPort", 2975.0, 1.0, 65535.0),
     ("pressSquashCount", 1.0, 1.0, 20.0),
     ("pressWobbleCount", 1.0, 1.0, 20.0),
     ("pressSquashSpeed", 1.0, 0.1, 5.0),
@@ -297,7 +302,7 @@ fn sanitize_settings(input: Value) -> Value {
     "followMouse", "clickThrough", "settingsButtonHidden", "mirrorOnMove", "autoPeekEnabled",
     "proximityReactionEnabled", "edgeSnapEnabled", "dragReturnToEdgeEnabled", "idleStateEnabled",
     "idleSnapEnabled", "idleWakeOnInput", "focusTimerEnabled", "focusNotifyWindows", "wanderEnabled",
-    "speechEnabled", "speechAlwaysVisible", "speechPositionLocked", "speechSizeLocked", "recycleDropEnabled", "recycleDropSkipConfirmation", "launchAtLogin", "toolkitEnabled",
+    "speechEnabled", "speechAlwaysVisible", "speechPositionLocked", "speechSizeLocked", "recycleDropEnabled", "recycleDropSkipConfirmation", "launchAtLogin",
   ] {
     if !target.get(key).map(Value::is_boolean).unwrap_or(false) {
       let fallback = default_settings().get(key).cloned().unwrap_or(Value::Bool(false));
@@ -380,6 +385,8 @@ fn load_settings(app: &AppHandle) -> Value {
 }
 
 fn save_settings(app: &AppHandle, settings: &Value) -> Result<(), String> {
+  let state = app.try_state::<AppState>();
+  let _save_guard = state.as_ref().and_then(|value| value.save_lock.lock().ok());
   let Some(path) = settings_path(app) else { return Err("无法确定设置目录".into()) };
   let parent = path.parent().ok_or_else(|| "无法确定设置目录".to_string())?;
   fs::create_dir_all(parent).map_err(|error| error.to_string())?;
@@ -524,6 +531,34 @@ fn apply_idle_snap(app: &AppHandle, state: &AppState) {
   let _ = position_speech(app, state);
 }
 
+fn contains_cursor(rect: &Value, x: f64, y: f64) -> bool {
+  // Rectangles are validated when received from the renderer.
+  let left = rect["x"].as_f64().unwrap();
+  let top = rect["y"].as_f64().unwrap();
+  x >= left && y >= top && x < left + rect["width"].as_f64().unwrap() && y < top + rect["height"].as_f64().unwrap()
+}
+
+#[cfg(target_os = "windows")]
+fn update_cursor_hit(window: &tauri::WebviewWindow, state: &AppState, settings: &Value, local_x: f64, local_y: f64) {
+  use windows::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_TRANSPARENT};
+  let Ok(hwnd) = window.hwnd() else { return };
+  let Ok(scale) = window.scale_factor() else { return };
+  let (x, y) = (local_x / scale, local_y / scale);
+  let Ok(overlay) = state.overlay_shape.lock() else { return };
+  let full = overlay.as_str() == Some("full");
+  let over_control = overlay.get("rects").and_then(Value::as_array)
+    .is_some_and(|rects| rects.iter().any(|rect| contains_cursor(rect, x, y)));
+  drop(overlay);
+  let dragging = state.drag_active.lock().is_ok_and(|active| *active);
+  let peeking = state.edge_hide.lock().is_ok_and(|hide| hide.session.is_some());
+  let ignore = !dragging && !peeking && (effective_click_through(settings, full) || (!full && !over_control &&
+    state.pointer_region.lock().is_ok_and(|rects| !rects.is_empty() && !rects.iter().any(|rect| contains_cursor(rect, x, y)))));
+  let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+  if (style & WS_EX_TRANSPARENT.0 as isize != 0) != ignore {
+    if let Err(error) = window.set_ignore_cursor_events(ignore) { log::warn!("无法更新桌宠点击区域：{error}"); }
+  }
+}
+
 fn interaction_tick(app: &AppHandle) {
   let Some(window) = app.get_webview_window("main") else { return };
   let state = app.state::<AppState>();
@@ -537,6 +572,8 @@ fn interaction_tick(app: &AppHandle) {
     && !settings.get("clickThrough").and_then(Value::as_bool).unwrap_or(false);
   let left = position.x as f64;
   let top = position.y as f64;
+  #[cfg(target_os = "windows")]
+  update_cursor_hit(&window, &state, &settings, cursor_x - left, cursor_y - top);
   let right = left + size.width as f64;
   let bottom = top + size.height as f64;
   let dx = (left - cursor_x).max(0.0).max(cursor_x - right);
@@ -770,9 +807,9 @@ fn schedule_save(app: &AppHandle, state: &AppState) {
   thread::spawn(move || {
     thread::sleep(Duration::from_millis(350));
     let state = app.state::<AppState>();
-    if state.settings_revision.load(Ordering::SeqCst) != revision { return; }
+    if state.shutting_down.load(Ordering::Acquire) || state.settings_revision.load(Ordering::SeqCst) != revision { return; }
     let settings = match state.settings.lock() { Ok(value) => value.clone(), Err(_) => return };
-    let _ = save_settings(&app, &settings);
+    if let Err(error) = save_settings(&app, &settings) { log::warn!("保存设置失败：{error}"); }
   });
 }
 
@@ -881,13 +918,13 @@ fn settings_update(app: AppHandle, state: State<'_, AppState>, patch: Value) -> 
   if speech_size_changed || speech_follow_changed {
     let _ = position_speech(&app, &state);
   }
-  if launch_changed {
-    let enabled = merged.get("launchAtLogin").and_then(Value::as_bool).unwrap_or(false);
-    sync_launch_at_login(enabled)?;
-  }
   {
     let mut settings = state.settings.lock().map_err(|_| "设置状态不可用".to_string())?;
     *settings = merged.clone();
+  }
+  if launch_changed {
+    let enabled = merged.get("launchAtLogin").and_then(Value::as_bool).unwrap_or(false);
+    sync_launch_at_login(enabled)?;
   }
   schedule_save(&app, &state);
   emit_settings(&app, &merged);
@@ -898,20 +935,18 @@ fn settings_update(app: AppHandle, state: State<'_, AppState>, patch: Value) -> 
   Ok(merged)
 }
 
-fn ensure_speech_window(app: &AppHandle) -> Result<tauri::WebviewWindow<tauri::Wry>, String> {
-  if let Some(window) = app.get_webview_window("speech") {
-    return Ok(window);
-  }
-  WebviewWindowBuilder::new(app, "speech", WebviewUrl::App("speech/index.html".into()))
-    .title("TB 姬对话框")
-    .inner_size(300.0, 150.0)
-    .decorations(false)
-    .transparent(true)
-    .always_on_top(true)
-    .skip_taskbar(true)
-    .visible(false)
-    .build()
+fn create_auxiliary_window(app: &AppHandle, label: &str) -> Result<WebviewWindow, String> {
+  let config = app.config().app.windows.iter().find(|window| window.label == label)
+    .ok_or_else(|| format!("找不到窗口配置：{label}"))?;
+  WebviewWindowBuilder::from_config(app, config).and_then(|builder| builder.build())
     .map_err(|error| error.to_string())
+}
+
+fn restore_auxiliary_position(window: &WebviewWindow, settings: &Value, x_key: &str, y_key: &str) -> Result<(), String> {
+  if let (Some(x), Some(y)) = (settings.get(x_key).and_then(Value::as_i64), settings.get(y_key).and_then(Value::as_i64)) {
+    window.set_position(tauri::PhysicalPosition::new(x as i32, y as i32)).map_err(|error| error.to_string())?;
+  }
+  Ok(())
 }
 
 fn show_speech_window(window: &tauri::WebviewWindow<tauri::Wry>) -> Result<(), String> {
@@ -926,47 +961,6 @@ fn show_speech_window(window: &tauri::WebviewWindow<tauri::Wry>) -> Result<(), S
   }
   Ok(())
 }
-
-const TOOLKIT_FIELDS: [&str; 7] = ["cpuTemperatureC", "cpuPowerW", "gpuTemperatureC", "gpuPowerW", "fan1Rpm", "fan2Rpm", "performanceMode"];
-
-fn toolkit_snapshot(connected: bool, disabled: bool, error: Value, source: Option<&Value>) -> Value {
-  let mut snapshot = Map::new();
-  snapshot.insert("connected".into(), Value::Bool(connected));
-  snapshot.insert("disabled".into(), Value::Bool(disabled));
-  snapshot.insert("error".into(), error);
-  for field in TOOLKIT_FIELDS {
-    snapshot.insert(field.into(), source.and_then(|value| value.get(field)).cloned().unwrap_or(Value::Null));
-  }
-  Value::Object(snapshot)
-}
-
-fn parse_toolkit_http_response(response: &[u8]) -> Result<Value, String> {
-  let header_end = response.windows(4).position(|window| window == b"\r\n\r\n").ok_or_else(|| "HTTP 响应缺少头部结束标记".to_string())?;
-  let headers = std::str::from_utf8(&response[..header_end]).map_err(|_| "HTTP 响应头不是 UTF-8 文本".to_string())?;
-  let status_line = headers.split("\r\n").next().ok_or_else(|| "HTTP 响应缺少状态行".to_string())?;
-  let status = status_line.split_ascii_whitespace().nth(1).ok_or_else(|| format!("HTTP 状态行无效：{status_line}"))?.parse::<u16>().map_err(|_| format!("HTTP 状态行无效：{status_line}"))?;
-  if !(200..300).contains(&status) { return Err(format!("ThinkBookToolkit 返回 HTTP {status}")); }
-  let source = serde_json::from_slice::<Value>(&response[header_end + 4..]).map_err(|error| format!("JSON 响应无效：{error}"))?;
-  if !source.is_object() { return Err("ThinkBookToolkit 响应不是 JSON 对象".into()); }
-  Ok(toolkit_snapshot(true, false, Value::Null, Some(&source)))
-}
-
-fn toolkit_status_value(port: u16, enabled: bool) -> Value {
-  if !enabled { return toolkit_snapshot(false, true, Value::String("已禁用".into()), None); }
-  let result = (|| -> Result<Value, String> {
-    let address = ("127.0.0.1", port).to_socket_addrs().map_err(|error| error.to_string())?.next().ok_or_else(|| "无法解析本地地址".to_string())?;
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(700)).map_err(|error| error.to_string())?;
-    stream.set_read_timeout(Some(Duration::from_millis(900))).map_err(|error| error.to_string())?;
-    stream.set_write_timeout(Some(Duration::from_millis(500))).map_err(|error| error.to_string())?;
-    let request = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nConnection: close\r\n\r\n");
-    stream.write_all(request.as_bytes()).map_err(|error| error.to_string())?;
-    let mut response = Vec::new();
-    stream.read_to_end(&mut response).map_err(|error| error.to_string())?;
-    parse_toolkit_http_response(&response)
-  })();
-  result.unwrap_or_else(|error| toolkit_snapshot(false, false, Value::String(format!("连接失败：{error}")), None))
-}
-
 
 fn wander_profile(settings: &Value) -> (f64, f64, f64, String, bool, f64, f64, f64) {
   let mode = settings.get("wanderMode").and_then(Value::as_str).unwrap_or("occasional");
@@ -1143,28 +1137,12 @@ fn wander_tick(app: &AppHandle) {
   });
 }
 
-fn toolkit_tick(app: &AppHandle) {
-  let state = app.state::<AppState>();
-  let settings = match state.settings.lock() { Ok(value) => value.clone(), Err(_) => return };
-  let enabled = settings.get("toolkitEnabled").and_then(Value::as_bool).unwrap_or(true);
-  let port = settings.get("toolkitPort").and_then(Value::as_f64).unwrap_or(2975.0).round().clamp(1.0, 65535.0) as u16;
-  let _ = app.emit("toolkit:status", toolkit_status_value(port, enabled));
-}
-
-#[tauri::command]
-fn toolkit_status(state: State<'_, AppState>) -> Value {
-  let settings = state.settings.lock().map(|value| value.clone()).unwrap_or_else(|_| default_settings());
-  let enabled = settings.get("toolkitEnabled").and_then(Value::as_bool).unwrap_or(true);
-  let port = settings.get("toolkitPort").and_then(Value::as_f64).unwrap_or(2975.0).round().clamp(1.0, 65535.0) as u16;
-  toolkit_status_value(port, enabled)
-}
-
 #[tauri::command]
 fn avatar_url(state: State<'_, AppState>) -> String {
   state.settings.lock().ok()
     .and_then(|settings| settings.get("avatarPath").and_then(Value::as_str).map(|path| local_asset_path(path)))
     .filter(|path| std::path::Path::new(path).is_file())
-    .unwrap_or_else(|| "../assets/tb-ji.png".to_string())
+    .unwrap_or_default()
 }
 
 fn visible_settings_window(app: &AppHandle) -> Option<tauri::WebviewWindow<tauri::Wry>> {
@@ -1378,9 +1356,20 @@ fn hide_settings_window(app: &AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn open_settings(app: AppHandle, _state: State<'_, AppState>) -> Result<(), String> {
-  let window = app.get_webview_window("settings")
-    .ok_or_else(|| "设置窗口尚未初始化".to_string())?;
+async fn open_settings(app: AppHandle) -> Result<(), String> {
+  let state = app.state::<AppState>();
+  let _opening = state.settings_open.lock().await;
+  let window = if let Some(window) = app.get_webview_window("settings") {
+    window
+  } else {
+    let settings = state.settings.lock().map_err(|_| "设置状态不可用".to_string())?.clone();
+    let window = create_auxiliary_window(&app, "settings")?;
+    let width = settings["settingsWindowWidth"].as_f64().unwrap_or(620.0).round() as u32;
+    let height = settings["settingsWindowHeight"].as_f64().unwrap_or(760.0).round() as u32;
+    window.set_size(tauri::PhysicalSize::new(width, height)).map_err(|error| error.to_string())?;
+    restore_auxiliary_position(&window, &settings, "settingsWindowX", "settingsWindowY")?;
+    window
+  };
   window.show().map_err(|error| error.to_string())?;
   window.set_focus().map_err(|error| error.to_string())?;
   window.emit("settings:open", ()).map_err(|error| error.to_string())
@@ -1434,37 +1423,47 @@ fn position_speech(app: &AppHandle, state: &AppState) -> Result<(), String> {
   Ok(())
 }
 
+fn present_speech(app: &AppHandle, state: &AppState, window: &WebviewWindow, payload: Value) -> Result<(), String> {
+  let visible = payload.get("visible").and_then(Value::as_bool).unwrap_or(true);
+  if visible { position_speech(app, state)?; }
+  window.emit("speech:content", payload).map_err(|error| error.to_string())?;
+  if visible { show_speech_window(window) } else { window.hide().map_err(|error| error.to_string()) }
+}
+
 #[tauri::command]
-fn speech_ready(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-  let pending = {
-    let mut ready = state.speech_ready.lock().map_err(|_| "对话框状态不可用".to_string())?;
-    *ready = true;
-    drop(ready);
-    state.pending_speech.lock().map_err(|_| "对话框状态不可用".to_string())?.take()
-  };
-  if let Some(payload) = pending {
-    let window = ensure_speech_window(&app)?;
-    position_speech(&app, &state)?;
-    window.emit("speech:content", payload.clone()).map_err(|error| error.to_string())?;
-    if payload.get("visible").and_then(Value::as_bool) == Some(false) { let _ = window.hide(); } else { show_speech_window(&window)?; }
+async fn speech_ready(app: AppHandle) -> Result<(), String> {
+  let state = app.state::<AppState>();
+  let mut playback = state.speech_playback.lock().await;
+  playback.ready = true;
+  if let Some(payload) = playback.pending.take() {
+    let window = app.get_webview_window("speech").ok_or_else(|| "对话框尚未初始化".to_string())?;
+    present_speech(&app, &state, &window, payload)?;
   }
   Ok(())
 }
 
 #[tauri::command]
-fn show_speech(app: AppHandle, state: State<'_, AppState>, payload: Value) -> Result<(), String> {
+async fn show_speech(app: AppHandle, payload: Value) -> Result<(), String> {
+  let state = app.state::<AppState>();
   let visible = payload.get("visible").and_then(Value::as_bool).unwrap_or(true);
-  if visible { edge_hide_restore(&app, &state, EDGE_HIDE_SETTLE); }
-  let ready = *state.speech_ready.lock().map_err(|_| "对话框状态不可用".to_string())?;
-  if !ready {
-    *state.pending_speech.lock().map_err(|_| "对话框状态不可用".to_string())? = Some(payload);
+  let mut playback = state.speech_playback.lock().await;
+  let window = if let Some(window) = app.get_webview_window("speech") {
+    window
+  } else if visible {
+    let settings = state.settings.lock().map_err(|_| "设置状态不可用".to_string())?.clone();
+    let window = create_auxiliary_window(&app, "speech")?;
+    restore_auxiliary_position(&window, &settings, "speechX", "speechY")?;
+    window
+  } else {
     return Ok(());
+  };
+  if visible { edge_hide_restore(&app, &state, EDGE_HIDE_SETTLE); }
+  if playback.ready {
+    present_speech(&app, &state, &window, payload)
+  } else {
+    playback.pending = Some(payload);
+    Ok(())
   }
-  let window = ensure_speech_window(&app)?;
-  position_speech(&app, &state)?;
-  window.emit("speech:content", payload).map_err(|error| error.to_string())?;
-  if visible { show_speech_window(&window)?; } else { window.hide().map_err(|error| error.to_string())?; }
-  Ok(())
 }
 
 #[tauri::command]
@@ -1511,8 +1510,9 @@ fn pet_move_by(app: AppHandle, state: State<'_, AppState>, window: Window, delta
   if !state.drag_active.lock().ok().map(|active| *active).unwrap_or(false) {
     begin_pet_drag(&app, &state, &window)?;
   }
-  let x = x_value.round() as i32;
-  let y = y_value.round() as i32;
+  let scale = window.scale_factor().map_err(|error| error.to_string())?;
+  let x = (x_value * scale).round() as i32;
+  let y = (y_value * scale).round() as i32;
   let position = window.outer_position().map_err(|error| error.to_string())?;
   let next = tauri::PhysicalPosition::new(position.x + x, position.y + y);
   window.set_position(tauri::Position::Physical(next)).map_err(|error| error.to_string())?;
@@ -1718,7 +1718,12 @@ fn handle_context_menu_event(app: &AppHandle, event: &tauri::menu::MenuEvent) {
       let visible = window.is_visible().unwrap_or(false);
       let _ = if visible { window.hide() } else { window.show() };
     }
-    "context-settings" => { let _ = open_settings(app.clone(), app.state::<AppState>()); }
+    "context-settings" => {
+      let app = app.clone();
+      tauri::async_runtime::spawn(async move {
+        if let Err(error) = open_settings(app).await { log::error!("无法打开设置：{error}"); }
+      });
+    }
     "context-pin" => {
       let state = app.state::<AppState>();
       let enabled = state.settings.lock().ok().and_then(|settings| settings.get("bottomPinned").and_then(Value::as_bool)).unwrap_or(false);
@@ -2010,8 +2015,15 @@ fn apply_direct_native_region(_state: &AppState, window: &Window) -> Result<(), 
 fn set_pointer_region(state: State<'_, AppState>, window: Window, rects: Vec<Value>) -> Result<(), String> {
   validate_rects(&rects, 512)?;
   *state.pointer_region.lock().map_err(|_| "点击区域状态不可用".to_string())? = rects;
+  #[cfg(target_os = "windows")]
+  if let Some(pet) = window.get_webview_window("main") {
+    if let (Ok(position), Some((x, y)), Ok(settings)) = (pet.outer_position(), cursor_screen_position(&pet), state.settings.lock()) {
+      update_cursor_hit(&pet, &state, &settings, x - position.x as f64, y - position.y as f64);
+    }
+  }
+  #[cfg(not(target_os = "windows"))]
   reconcile_cursor_events(&state, &window)?;
-  apply_direct_native_region(&state, &window)
+  Ok(())
 }
 
 #[tauri::command]
@@ -2107,38 +2119,19 @@ fn clear_speech_font(app: AppHandle, state: State<'_, AppState>) -> Result<Value
 }
 
 #[cfg(test)]
-mod toolkit_tests {
+mod tests {
   use super::*;
 
   #[test]
-  fn parses_crlf_json_response() {
-    let response = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"cpuTemperatureC\":55,\"cpuPowerW\":19.5,\"gpuTemperatureC\":43,\"gpuPowerW\":11.5,\"fan1Rpm\":2521,\"fan2Rpm\":2007,\"performanceMode\":\"Performance\",\"extra\":true}";
-    let snapshot = parse_toolkit_http_response(response).expect("response should parse");
-    assert_eq!(snapshot["connected"], Value::Bool(true));
-    assert_eq!(snapshot["cpuTemperatureC"], Value::from(55));
-    assert_eq!(snapshot["fan2Rpm"], Value::from(2007));
-    assert_eq!(snapshot["performanceMode"], Value::String("Performance".into()));
-    assert!(snapshot.get("extra").is_none());
-  }
-
-  #[test]
-  fn rejects_non_success_status() {
-    let error = parse_toolkit_http_response(b"HTTP/1.1 503 Service Unavailable\r\n\r\n{}").unwrap_err();
-    assert!(error.contains("HTTP 503"));
-  }
-
-  #[test]
-  fn rejects_literal_backslash_delimiter() {
-    let error = parse_toolkit_http_response(b"HTTP/1.1 200 OK\\r\\n\\r\\n{}").unwrap_err();
-    assert!(error.contains("头部结束标记"));
-  }
-
-  #[test]
-  fn missing_telemetry_is_null() {
-    let snapshot = parse_toolkit_http_response(b"HTTP/1.1 200 OK\r\n\r\n{\"performanceMode\":\"Balanced\"}").expect("response should parse");
-    assert!(snapshot["cpuTemperatureC"].is_null());
-    assert!(snapshot["fan1Rpm"].is_null());
-    assert_eq!(snapshot["performanceMode"], Value::String("Balanced".into()));
+  fn legacy_hardware_settings_are_discarded() {
+    let settings = sanitize_settings(serde_json::json!({
+      "toolkitEnabled": true,
+      "toolkitWindowEnabled": true,
+      "toolkitPort": 2975,
+      "speechEnabled": false,
+    }));
+    assert!(!settings.as_object().unwrap().keys().any(|key| key.starts_with("toolkit")));
+    assert_eq!(settings["speechEnabled"], false);
   }
 
   #[test]
@@ -2343,13 +2336,15 @@ pub fn run() {
       follow_save_at: AtomicU64::new(0),
       drag_started_at: AtomicU64::new(0),
       wander: Mutex::new(serde_json::json!({ "nextAt": 0 })),
-      speech_ready: Mutex::new(false),
-      pending_speech: Mutex::new(None),
+      speech_playback: AsyncMutex::new(SpeechPlayback::default()),
       speech_follow_offset: Mutex::new(None),
+      settings_open: AsyncMutex::new(()),
       main_renderer_ready: Mutex::new(false),
       wander_generation: AtomicU64::new(0),
       settings_revision: AtomicU64::new(0),
       avatar_generation: AtomicU64::new(0),
+      save_lock: Mutex::new(()),
+      shutting_down: AtomicBool::new(false),
     })
     .setup(|app| {
       let state = app.state::<AppState>();
@@ -2387,22 +2382,6 @@ pub fn run() {
         }
         let _ = window.set_ignore_cursor_events(effective_click_through(&settings, false));
       }
-      if let Some(window) = app.get_webview_window("settings") {
-        let width = settings.get("settingsWindowWidth").and_then(Value::as_f64).unwrap_or(620.0).clamp(500.0, 1400.0);
-        let height = settings.get("settingsWindowHeight").and_then(Value::as_f64).unwrap_or(760.0).clamp(560.0, 1200.0);
-        let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(width.round() as u32, height.round() as u32)));
-        if let (Some(x), Some(y)) = (settings.get("settingsWindowX").and_then(Value::as_i64), settings.get("settingsWindowY").and_then(Value::as_i64)) {
-          let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x as i32, y as i32)));
-        }
-      }
-      if let Some(window) = app.get_webview_window("speech") {
-        let width = settings.get("speechWidth").and_then(Value::as_f64).unwrap_or(300.0).clamp(40.0, 414.0);
-        let height = settings.get("speechHeight").and_then(Value::as_f64).unwrap_or(150.0).clamp(28.0, 594.0);
-        let _ = window.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(width.round() as u32, height.round() as u32)));
-        if let (Some(x), Some(y)) = (settings.get("speechX").and_then(Value::as_i64), settings.get("speechY").and_then(Value::as_i64)) {
-          let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x as i32, y as i32)));
-        }
-      }
       let initial_settings = state.settings.lock().map(|value| value.clone()).unwrap_or(settings.clone());
       publish_initial_settings(&state);
       emit_settings(&app.handle(), &initial_settings);
@@ -2410,7 +2389,6 @@ pub fn run() {
       app.on_menu_event(|app, event| handle_context_menu_event(app, &event));
       let focus_app = app.handle().clone();
       thread::spawn(move || {
-        let mut toolkit_ticks = 0u8;
         let mut interaction_ticks = 0u8;
         let mut follow_elapsed = Duration::ZERO;
         let mut next_edge_hide = Instant::now();
@@ -2441,12 +2419,6 @@ pub fn run() {
             tick_focus(&focus_app);
             interaction_tick(&focus_app);
             wander_tick(&focus_app);
-            toolkit_ticks = toolkit_ticks.wrapping_add(1);
-            if toolkit_ticks >= if follow { 36 } else { 40 } {
-              toolkit_ticks = 0;
-              let app_for_toolkit = focus_app.clone();
-              thread::spawn(move || toolkit_tick(&app_for_toolkit));
-            }
           }
         }
       });
@@ -2493,7 +2465,6 @@ pub fn run() {
       clear_speech_background,
       choose_speech_font,
       clear_speech_font,
-      toolkit_status
     ])
     .on_window_event(|window, event| {
       match event {
@@ -2514,7 +2485,7 @@ pub fn run() {
           let pinned = settings.as_ref().and_then(|value| value.get("bottomPinned").and_then(Value::as_bool)).unwrap_or(false);
           let idle_snap = state.idle.lock().ok().and_then(|value| value.get("snapApplied").and_then(Value::as_bool)).unwrap_or(false);
           let wander = state.wander.lock().ok().and_then(|value| value.get("active").and_then(Value::as_bool)).unwrap_or(false);
-          if !follow && !pinned && !drag_active && !hidden && !idle_snap && !wander { 
+          if !follow && !pinned && !drag_active && !hidden && !idle_snap && !wander {
             if let Ok(mut current) = state.settings.lock() {
               current["x"] = Value::from(position.x);
               current["y"] = Value::from(position.y);
@@ -2552,6 +2523,19 @@ pub fn run() {
         _ => {}
       }
     })
-    .run(tauri::generate_context!())
-    .expect("error while running Tauri application");
+    .build(tauri::generate_context!())
+    .expect("error while building Tauri application")
+    .run(|app, event| {
+      if let tauri::RunEvent::ExitRequested { .. } = event {
+        let state = app.state::<AppState>();
+        state.shutting_down.store(true, Ordering::Release);
+        state.settings_revision.fetch_add(1, Ordering::SeqCst);
+        let snapshot = state.settings.lock().ok().map(|settings| settings.clone());
+        if let Some(settings) = snapshot {
+          if let Err(error) = save_settings(app, &settings) {
+            log::error!("退出时保存设置失败：{error}");
+          }
+        }
+      }
+    });
 }

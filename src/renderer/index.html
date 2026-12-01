@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>TB 姬桌宠</title>
+  <link rel="icon" href="data:," />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -11,7 +12,10 @@
     <div id="speech" class="speech" aria-live="polite" aria-hidden="true"></div>
     <div id="drop-zone" class="drop-zone" aria-hidden="true"><strong>交给 TB 姬？</strong><span id="drop-count"></span></div>
     <button id="character" class="character" aria-label="TB 姬，左键互动，右键打开菜单">
-      <span id="character-visual"><span id="character-image-layer"><img src="../assets/tb-ji.png" alt="TB 姬" draggable="false" /></span></span>
+      <span id="character-visual"><span id="character-image-layer"><span id="character-media">
+        <img src="../assets/tb-ji-idle.webp" alt="TB 姬" draggable="false" crossorigin="anonymous" />
+        <video muted loop playsinline aria-hidden="true"></video>
+      </span></span></span>
     </button>
     <button id="settings-toggle" class="settings-toggle" aria-label="打开 TB 姬设置">⚙</button>
     <section id="confirm" class="confirm" aria-live="polite" hidden>

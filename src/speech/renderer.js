@@ -33,8 +33,7 @@ window.tbPet.onSpeechChanged(payload => {
   currentPayload = { ...currentPayload, ...payload };
   apply(currentPayload);
 });
-window.tbPet.speechReady();
-window.tbPet.onSettingsChanged(settings => {
+function applySettings(settings) {
   speechFollowPet = Boolean(settings.speechFollowPet);
   speechPositionLocked = Boolean(settings.speechPositionLocked);
   if ((speechFollowPet || speechPositionLocked) && drag) stopDrag();
@@ -51,7 +50,10 @@ window.tbPet.onSettingsChanged(settings => {
     textY: settings.speechTextY,
   };
   apply(currentPayload);
-});
+}
+window.tbPet.onSettingsChanged(applySettings);
+applySettings(await window.tbPet.getSettings());
+await window.tbPet.speechReady();
 speech.addEventListener('pointerdown', event => {
   if (event.button !== 0 || !speech.classList.contains('visible') || speechFollowPet || speechPositionLocked) return;
   event.preventDefault();
