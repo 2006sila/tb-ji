@@ -1,10 +1,13 @@
 import { clampSpeechPosition } from '../shared/speech-layout.js';
+import { createIdlePlayback } from './pet-motion.js';
 
 const pet = document.querySelector('#pet');
 const character = document.querySelector('#character');
 const characterImage = character.querySelector('img');
 const characterImageLayer = document.querySelector('#character-image-layer');
 const characterVisual = document.querySelector('#character-visual');
+const characterMedia = document.querySelector('#character-media');
+const motion = createIdlePlayback(characterImage, characterMedia.querySelector('video'), schedulePointerRegionUpdate);
 const speech = document.querySelector('#speech');
 const dropZone = document.querySelector('#drop-zone');
 const dropCount = document.querySelector('#drop-count');
@@ -47,12 +50,15 @@ let speechWindowVisible = false;
 let avatarRequest = 0;
 let avatarRetryTimer;
 let avatarRetryCount = 0;
-const builtInAvatarUrl = '../assets/tb-ji.png';
+const builtInAvatarUrl = characterImage.getAttribute('src');
 let moveDirection = 0;
 let pointerRegionFrame = 0;
 let pointerRegionGeneration = 0;
 let pointerRegionInFlight = false;
 let pointerRegionPending = false;
+const pointerCanvas = document.createElement('canvas');
+const pointerContext = pointerCanvas.getContext('2d', { willReadFrequently: true });
+let idleAlpha;
 
 function intersectRects(a, b) {
   const x = Math.max(a.x, b.x);
@@ -72,9 +78,13 @@ function refreshAvatar() {
   window.tbPet.getAvatarUrl().then(url => {
     if (request !== avatarRequest) return;
     characterImage.dataset.avatarSource = url || builtInAvatarUrl;
-    characterImage.src = characterImage.dataset.avatarSource === builtInAvatarUrl
-      ? builtInAvatarUrl
-      : `${characterImage.dataset.avatarSource}${characterImage.dataset.avatarSource.includes('?') ? '&' : '?'}v=${request}`;
+    if (characterImage.dataset.avatarSource === builtInAvatarUrl) {
+      if (characterImage.getAttribute('src') !== builtInAvatarUrl) characterImage.src = builtInAvatarUrl;
+      motion.setEnabled(true);
+    } else {
+      const source = characterImage.dataset.avatarSource;
+      characterImage.src = `${source}${source.includes('?') ? '&' : '?'}v=${request}`;
+    }
   }).catch(error => {
     if (request !== avatarRequest) return;
     console.warn('[TB 姬] 头像刷新失败', error);
@@ -87,6 +97,7 @@ function refreshAvatar() {
     } else {
       characterImage.dataset.avatarSource = builtInAvatarUrl;
       characterImage.src = builtInAvatarUrl;
+      motion.setEnabled(true);
     }
   });
 }
@@ -98,7 +109,10 @@ function applySettings(next) {
   }
   const avatarChanged = settings?.avatarPath !== next.avatarPath;
   settings = next;
-  if (avatarChanged) refreshAvatar();
+  if (avatarChanged) {
+    if (settings.avatarPath) motion.setEnabled(false);
+    refreshAvatar();
+  }
   document.body.classList.toggle('mirror-on-move', settings.mirrorOnMove);
   characterImageLayer.classList.toggle('facing-left', settings.mirrorOnMove && moveDirection < 0);
   if (!settings.idleStateEnabled) {
@@ -150,44 +164,62 @@ function pressLines() {
 }
 
 function buildPointerRects() {
-  if (!characterImage.complete || !characterImage.naturalWidth) return [];
-  const host = character.getBoundingClientRect();
-  const contained = Math.min(host.width / characterImage.naturalWidth, host.height / characterImage.naturalHeight);
-  const renderedWidth = characterImage.naturalWidth * contained;
-  const renderedHeight = characterImage.naturalHeight * contained;
-  const left = (host.width - renderedWidth) / 2;
-  const top = host.height - renderedHeight;
+  const source = motion.source;
+  const isImage = source === characterImage;
+  if (isImage && !source.complete) return [];
+  const width = isImage ? source.naturalWidth : source.videoWidth;
+  const height = isImage ? source.naturalHeight : source.videoHeight;
+  if (!width || !height) return [];
+  const host = characterMedia.getBoundingClientRect();
+  const layoutWidth = characterMedia.clientWidth;
+  const layoutHeight = characterMedia.clientHeight;
+  const contained = Math.min(layoutWidth / width, layoutHeight / height);
+  const renderedWidth = width * contained * host.width / layoutWidth;
+  const renderedHeight = height * contained * host.height / layoutHeight;
+  const left = host.left + (host.width - renderedWidth) / 2;
+  const top = host.bottom - renderedHeight;
   const step = 5;
   const rects = [];
-  if (settings?.avatarImportMode === 'direct') {
+  if (isImage && settings?.avatarImportMode === 'direct' && source.getAttribute('src') !== builtInAvatarUrl) {
     rects.push({ x: left, y: top, width: renderedWidth, height: renderedHeight });
   } else {
-    const canvas = document.createElement('canvas');
-    canvas.width = characterImage.naturalWidth;
-    canvas.height = characterImage.naturalHeight;
-    const context = canvas.getContext('2d', { willReadFrequently: true });
-    context.drawImage(characterImage, 0, 0);
-    const alpha = context.getImageData(0, 0, canvas.width, canvas.height).data;
-  for (let y = 0; y < renderedHeight; y += step) {
-    const sourceY = Math.min(canvas.height - 1, Math.floor((y / renderedHeight) * canvas.height));
-    let first = -1;
-    let last = -1;
-    for (let x = 0; x < renderedWidth; x += step) {
-      const sourceX = Math.min(canvas.width - 1, Math.floor((x / renderedWidth) * canvas.width));
-      if (alpha[(sourceY * canvas.width + sourceX) * 4 + 3] > 28) {
-        if (first < 0) first = x;
-        last = x;
+    const sampleScale = isImage ? 1 : Math.min(1, 160 / Math.max(width, height));
+    const sampleWidth = Math.round(width * sampleScale);
+    const sampleHeight = Math.round(height * sampleScale);
+    let alpha = isImage ? undefined : idleAlpha;
+    if (!alpha) {
+      if (pointerCanvas.width !== sampleWidth || pointerCanvas.height !== sampleHeight) {
+        pointerCanvas.width = sampleWidth;
+        pointerCanvas.height = sampleHeight;
+      }
+      pointerContext.clearRect(0, 0, sampleWidth, sampleHeight);
+      pointerContext.drawImage(source, 0, 0, sampleWidth, sampleHeight);
+      alpha = pointerContext.getImageData(0, 0, sampleWidth, sampleHeight).data;
+      // The idle clip holds one pose. Reuse its first frame for hit testing.
+      if (!isImage) idleAlpha = alpha;
+    }
+    const mirrored = settings?.mirrorOnMove && moveDirection < 0;
+    for (let y = 0; y < renderedHeight; y += step) {
+      const sourceY = Math.floor(y * sampleHeight / renderedHeight);
+      let first = -1;
+      let last = -1;
+      for (let x = 0; x < renderedWidth; x += step) {
+        const column = Math.floor(x * sampleWidth / renderedWidth);
+        const sourceX = mirrored ? sampleWidth - 1 - column : column;
+        if (alpha[(sourceY * sampleWidth + sourceX) * 4 + 3] > 28) {
+          if (first < 0) first = x;
+          last = x;
+        }
+      }
+      if (first >= 0) {
+        rects.push({
+          x: Math.max(0, left + first - 3),
+          y: Math.max(0, top + y - 2),
+          width: Math.min(host.width, last - first + step + 6),
+          height: step + 4,
+        });
       }
     }
-    if (first >= 0) {
-      rects.push({
-        x: Math.max(0, left + first - 3),
-        y: Math.max(0, top + y - 2),
-        width: Math.min(host.width, last - first + step + 6),
-        height: step + 4,
-      });
-    }
-  }
   }
   const settingsButton = document.querySelector('#settings-toggle');
   if (settingsButton && !settingsButton.hidden && getComputedStyle(settingsButton).display !== 'none') {
@@ -212,7 +244,7 @@ async function updatePointerRegion() {
     while (pointerRegionPending) {
       pointerRegionPending = false;
       const generation = ++pointerRegionGeneration;
-      if (settings?.avatarImportMode === 'direct' && (!characterImage.complete || !characterImage.naturalWidth)) return;
+      if (motion.source === characterImage && (!characterImage.complete || !characterImage.naturalWidth)) return;
       const rects = buildPointerRects();
       if (generation !== pointerRegionGeneration) continue;
       if (!rects.length && settings?.avatarImportMode === 'direct') return;
@@ -282,10 +314,8 @@ function positionOverlays() {
   const speechPosition = settings.speechFollowPet
     ? clampSpeechPosition(followedPosition.x, followedPosition.y, speechWidth, speechHeight, viewportWidth, viewportHeight)
     : savedPosition;
-  const speechLeft = speechPosition.x;
-  const speechTop = speechPosition.y;
-  speech.style.left = `${speechLeft}px`;
-  speech.style.top = `${speechTop}px`;
+  speech.style.left = `${speechPosition.x}px`;
+  speech.style.top = `${speechPosition.y}px`;
   const panelWidth = Math.min(300, viewportWidth - 16);
   const panelLeft = Math.max(8, Math.min(viewportWidth - panelWidth - 8, visual.left + visual.width / 2 - panelWidth / 2));
   confirmPanel.style.left = `${panelLeft}px`;
@@ -411,8 +441,8 @@ function cancelPressSquash() {
   pressTimer = 0;
   pressSequenceToken += 1;
   character.classList.remove('pressed', 'held', 'wobble', 'wobble-combo');
-  characterImage.style.removeProperty('animation-duration');
-  characterImage.getAnimations().forEach(animation => animation.cancel());
+  characterMedia.style.removeProperty('animation-duration');
+  characterMedia.getAnimations().forEach(animation => animation.cancel());
 }
 
 function playPressSquash() {
@@ -434,7 +464,7 @@ function playPressSquash() {
   const playNext = () => {
     if (token !== pressSequenceToken || isDragging || dragMoved || (!squashLeft && !wobbleLeft)) return;
     character.classList.remove('pressed', 'wobble', 'wobble-combo');
-    void characterImage.offsetWidth;
+    void characterMedia.offsetWidth;
     let effect;
     let duration;
     if (squashLeft && wobbleLeft) {
@@ -451,7 +481,7 @@ function playPressSquash() {
       duration = 720 / settings.pressWobbleSpeed;
       wobbleLeft -= 1;
     }
-    characterImage.style.animationDuration = `${duration}ms`;
+    characterMedia.style.animationDuration = `${duration}ms`;
     character.classList.add(effect);
     pressTimer = setTimeout(() => {
       if (token !== pressSequenceToken) return;
@@ -474,7 +504,7 @@ function stopHeldSquash() {
 }
 
 character.addEventListener('animationend', event => {
-  if (!pressTimer) event.target.parentElement?.classList.remove('pressed', 'wobble', 'wobble-combo');
+  if (event.target === characterMedia && !pressTimer) character.classList.remove('pressed', 'wobble', 'wobble-combo');
 });
 character.addEventListener('pointerdown', event => {
   if (event.button !== 0 || settings.followMouse) return;
@@ -665,6 +695,7 @@ document.querySelector('#settings-toggle').addEventListener('click', () => {
   window.tbPet.openSettings().catch(error => console.warn('[TB 姬] 设置窗口打开失败', error));
 });
 characterImage.addEventListener('load', () => {
+  characterVisual.classList.toggle('custom-avatar', characterImage.getAttribute('src') !== builtInAvatarUrl);
   schedulePointerRegionUpdate();
   refreshOverlayShape();
 });
@@ -680,6 +711,7 @@ characterImage.addEventListener('error', () => {
   } else if (characterImage.dataset.avatarSource !== builtInAvatarUrl) {
     characterImage.dataset.avatarSource = builtInAvatarUrl;
     characterImage.src = builtInAvatarUrl;
+    motion.setEnabled(true);
   }
   schedulePointerRegionUpdate();
 });
@@ -719,6 +751,7 @@ window.tbPet.onMoveDirectionChanged(state => {
   if (!state?.direction) return;
   moveDirection = state.direction < 0 ? -1 : 1;
   characterImageLayer.classList.toggle('facing-left', settings?.mirrorOnMove && moveDirection < 0);
+  schedulePointerRegionUpdate();
 });
 window.tbPet.onProximityChanged(state => {
   const near = Boolean(state?.near) && !settings?.followMouse && settings.proximityReactionAmplitude > 0;

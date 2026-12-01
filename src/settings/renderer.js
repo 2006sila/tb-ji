@@ -81,41 +81,8 @@ const controls = {
   recycleDropEnabled: document.querySelector('#recycle-drop-enabled'),
   recycleDropSkipConfirmation: document.querySelector('#recycle-drop-skip-confirmation'),
   launchAtLogin: document.querySelector('#launch-at-login'),
-  toolkitEnabled: document.querySelector('#toolkit-enabled'),
-  toolkitPort: document.querySelector('#toolkit-port'),
   saveSettings: document.querySelector('#save-settings'),
 };
-const toolkitFields = {
-  status: document.querySelector('#toolkit-status'),
-  cpuTemperature: document.querySelector('#toolkit-cpu-temperature'),
-  cpuPower: document.querySelector('#toolkit-cpu-power'),
-  gpuTemperature: document.querySelector('#toolkit-gpu-temperature'),
-  gpuPower: document.querySelector('#toolkit-gpu-power'),
-  fan1: document.querySelector('#toolkit-fan-1'),
-  fan2: document.querySelector('#toolkit-fan-2'),
-  mode: document.querySelector('#toolkit-mode'),
-};
-function applyToolkitStatus(snapshot) {
-  const value = snapshot && typeof snapshot === 'object' ? snapshot : {};
-  const connected = value.connected === true;
-  const disabled = value.disabled === true;
-  const error = typeof value.error === 'string' && value.error.trim() ? value.error.trim() : null;
-  toolkitFields.status.textContent = disabled ? 'ThinkBookToolkit 已禁用' : connected ? '已连接' : error ? `ThinkBookToolkit 未连接：${error}` : 'ThinkBookToolkit 未连接';
-  const telemetry = key => connected && value[key] !== undefined && value[key] !== null ? value[key] : '--';
-  const withUnit = (key, unit) => {
-    const raw = telemetry(key);
-    if (raw === '--') return raw;
-    const numeric = Number(raw);
-    return `${Number.isFinite(numeric) ? Math.round(numeric) : raw} ${unit}`;
-  };
-  toolkitFields.cpuTemperature.textContent = withUnit('cpuTemperatureC', '°C');
-  toolkitFields.cpuPower.textContent = withUnit('cpuPowerW', 'W');
-  toolkitFields.gpuTemperature.textContent = withUnit('gpuTemperatureC', '°C');
-  toolkitFields.gpuPower.textContent = withUnit('gpuPowerW', 'W');
-  toolkitFields.fan1.textContent = withUnit('fan1Rpm', 'RPM');
-  toolkitFields.fan2.textContent = withUnit('fan2Rpm', 'RPM');
-  toolkitFields.mode.textContent = telemetry('performanceMode');
-}
 
 const CUSTOM_WANDER_MODES = new Set(['custom1', 'custom2', 'custom3', 'custom']);
 
@@ -192,6 +159,7 @@ let liveUpdateTimer;
 let liveUpdatePatch = {};
 let liveUpdateInFlight = false;
 let liveUpdateNeedsFlush = false;
+let liveUpdateDone = Promise.resolve();
 
 function showStatus(message, persistent = false) {
   status.textContent = message;
@@ -219,22 +187,29 @@ function queueLiveUpdate(patch, immediate = false) {
   }
 }
 
-async function flushLiveUpdate() {
-  if (liveUpdateInFlight) return;
+function flushLiveUpdate() {
+  if (liveUpdateInFlight) return liveUpdateDone;
   const patch = liveUpdatePatch;
   liveUpdatePatch = {};
   liveUpdateTimer = undefined;
   liveUpdateNeedsFlush = false;
-  if (!Object.keys(patch).length) return;
+  if (!Object.keys(patch).length) return liveUpdateDone;
   liveUpdateInFlight = true;
-  try {
-    applySettings(await window.tbPet.updateSettings(patch));
-  } catch (error) {
-    showStatus(`即时应用失败：${error.message || '请稍后重试。'}`);
-  } finally {
-    liveUpdateInFlight = false;
-    if (liveUpdateNeedsFlush || Object.keys(liveUpdatePatch).length) flushLiveUpdate();
-  }
+  liveUpdateDone = (async () => {
+    let failed = false;
+    try {
+      applySettings(await window.tbPet.updateSettings(patch));
+    } catch (error) {
+      failed = true;
+      liveUpdatePatch = { ...patch, ...liveUpdatePatch };
+      liveUpdateNeedsFlush = false;
+      showStatus(`即时应用失败：${error.message || '请稍后重试。'}`);
+    } finally {
+      liveUpdateInFlight = false;
+      if (!failed && (liveUpdateNeedsFlush || Object.keys(liveUpdatePatch).length)) await flushLiveUpdate();
+    }
+  })();
+  return liveUpdateDone;
 }
 
 function applySettings(settings) {
@@ -339,9 +314,6 @@ function applySettings(settings) {
   controls.recycleDropEnabled.checked = settings.recycleDropEnabled;
   controls.recycleDropSkipConfirmation.checked = settings.recycleDropSkipConfirmation;
   controls.launchAtLogin.checked = settings.launchAtLogin;
-  controls.toolkitEnabled.checked = settings.toolkitEnabled;
-  controls.toolkitPort.value = settings.toolkitPort;
-  controls.toolkitPort.disabled = !settings.toolkitEnabled;
   controls.focusTimerEnabled.checked = settings.focusTimerEnabled;
   controls.focusDuration.value = settings.focusDurationMinutes;
   controls.breakDuration.value = settings.breakDurationMinutes;
@@ -368,6 +340,11 @@ function applySettings(settings) {
 async function saveSettings() {
   controls.saveSettings.disabled = true;
   try {
+    clearTimeout(liveUpdateTimer);
+    liveUpdateNeedsFlush = true;
+    await flushLiveUpdate();
+    liveUpdateNeedsFlush = false;
+    if (Object.keys(liveUpdatePatch).length) throw new Error('即时更新尚未成功，请重试保存。');
     await window.tbPet.updateSettings({
       scale: Number(controls.scale.value),
       petSizeLocked: controls.petSizeLocked.checked,
@@ -435,8 +412,6 @@ async function saveSettings() {
       recycleDropEnabled: controls.recycleDropEnabled.checked,
       recycleDropSkipConfirmation: controls.recycleDropSkipConfirmation.checked,
       launchAtLogin: controls.launchAtLogin.checked,
-      toolkitEnabled: controls.toolkitEnabled.checked,
-      toolkitPort: Number(controls.toolkitPort.value),
       focusTimerEnabled: controls.focusTimerEnabled.checked,
       focusDurationMinutes: Number(controls.focusDuration.value),
       breakDurationMinutes: Number(controls.breakDuration.value),
@@ -650,15 +625,6 @@ for (const [control, field, output] of [[controls.focusDuration, 'focusDurationM
   control.addEventListener('change', () => flushLiveUpdate());
 }
 controls.focusNotifyWindows.addEventListener('change', () => queueLiveUpdate({ focusNotifyWindows: controls.focusNotifyWindows.checked }, true));
-controls.toolkitEnabled.addEventListener('change', () => {
-  controls.toolkitPort.disabled = !controls.toolkitEnabled.checked;
-  queueLiveUpdate({ toolkitEnabled: controls.toolkitEnabled.checked }, true);
-  window.setTimeout(() => window.tbPet.getToolkitStatus().then(applyToolkitStatus).catch(() => applyToolkitStatus(null)), 120);
-});
-controls.toolkitPort.addEventListener('change', () => {
-  queueLiveUpdate({ toolkitPort: Number(controls.toolkitPort.value) }, true);
-  window.setTimeout(() => window.tbPet.getToolkitStatus().then(applyToolkitStatus).catch(() => applyToolkitStatus(null)), 120);
-});
 controls.focusStart.addEventListener('click', async () => applyFocusState(await window.tbPet.focusAction('start')));
 controls.focusPause.addEventListener('click', async () => applyFocusState(await window.tbPet.focusAction(controls.focusPause.textContent === '继续' ? 'resume' : 'pause')));
 controls.focusStop.addEventListener('click', async () => applyFocusState(await window.tbPet.focusAction('stop')));
@@ -670,11 +636,12 @@ let settingsVisible = false;
 let focusPollTimer;
 function refreshVisibleSettings() {
   if (!settingsVisible) return;
-  window.tbPet.getToolkitStatus().then(applyToolkitStatus).catch(() => applyToolkitStatus(null));
   window.tbPet.getFocusState().then(applyFocusState).catch(() => {});
 }
 function setSettingsVisible(visible) {
+  if (settingsVisible === visible) return;
   settingsVisible = visible;
+  if (visible) window.tbPet.getSettings().then(applySettings).catch(() => {});
   clearInterval(focusPollTimer);
   focusPollTimer = undefined;
   if (!visible) return;
@@ -686,9 +653,7 @@ function setSettingsVisible(visible) {
 window.tbPet.onFocusStateChanged(applyFocusState);
 window.tbPet.onSettingsFocusStateChanged(applyFocusState);
 window.tbPet.onSettingsChanged(applySettings);
-window.tbPet.onToolkitStatus(snapshot => { if (settingsVisible) applyToolkitStatus(snapshot); });
 window.tbPet.onSettingsOpen(() => setSettingsVisible(true));
 window.tbPet.onSettingsClose(() => setSettingsVisible(false));
 selectSection('welcome');
-applySettings(await window.tbPet.getSettings());
-applyFocusState(await window.tbPet.getFocusState());
+setSettingsVisible(await window.__TAURI__.window.getCurrentWindow().isVisible());

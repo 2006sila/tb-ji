@@ -38,8 +38,6 @@ h2 { font-size: 17px; font-weight: 600; }
 .status { margin: 14px 42px 0; border: 1px solid #f1c36d; border-radius: 4px; padding: 8px 10px; color: #77520d; background: #fff8e8; font-size: 12px; }
 .focus-status { display: flex; align-items: center; justify-content: space-between; margin: 14px 0 4px; border: 1px solid #dce3ea; border-radius: 5px; padding: 11px 13px; background: #f7f9fb; }
 .focus-status span { color: #126eb6; font-size: 22px; font-variant-numeric: tabular-nums; }
-.toolkit-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; margin-top: 12px; color: #68717b; font-size: 12px; }
-.toolkit-grid strong { color: #20252b; font-weight: 600; }
 .content-scroll { min-height: 0; overflow-y: auto; padding: 28px 42px 44px; }
 .settings-section { display: none; max-width: 760px; }
 .settings-section.active { display: block; }
