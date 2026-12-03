@@ -1,12 +1,10 @@
-node_modules/
-.DS_Store
-*.log
-
-# Rust/Tauri build output
-src-tauri/target/
+# Rust build output
+tb-ji-native/target/
 
 # Local runtime data and imported assets
 settings.json
+settings.json.bak
+settings.json.assets/
 avatar*.png
 avatar*.jpg
 avatar*.jpeg
@@ -15,7 +13,8 @@ avatar*.gif
 speech-font.*
 speech-background.*
 
-# Local editor and OS files
+# Local logs, editor and OS files
+*.log
 .vscode/
 .idea/
 NUL

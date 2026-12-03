@@ -1,0 +1,18 @@
+{
+  "idle": "idle",
+  "fallback": {
+    "path": "idle.png",
+    "canvas": [640, 640],
+    "foot": [320, 616]
+  },
+  "actions": [
+    {
+      "id": "idle",
+      "label": "待机",
+      "path": "idle.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "loop"
+    }
+  ]
+}
