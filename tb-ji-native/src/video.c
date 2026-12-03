@@ -1,0 +1,199 @@
+#include <limits.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/pixdesc.h>
+#include <libswscale/swscale.h>
+
+typedef struct {
+    AVFormatContext *format;
+    AVCodecContext *codec;
+    AVPacket *packet;
+    AVFrame *frame;
+    struct SwsContext *scale;
+    int input_width;
+    int input_height;
+    int pixel_format;
+    enum AVColorSpace color_space;
+    enum AVColorRange color_range;
+    int stream;
+    int canvas;
+    int source_width;
+    int source_height;
+    int still;
+    int draining;
+    AVRational time_base;
+    int64_t fallback_duration;
+} Decoder;
+
+static int fail(char *error, size_t capacity, const char *action, int result) {
+    char detail[AV_ERROR_MAX_STRING_SIZE];
+    av_strerror(result, detail, sizeof detail);
+    snprintf(error, capacity, "%s: %s", action, detail);
+    return -1;
+}
+
+void tbji_video_close(Decoder *video) {
+    sws_freeContext(video->scale);
+    av_frame_free(&video->frame);
+    av_packet_free(&video->packet);
+    avcodec_free_context(&video->codec);
+    avformat_close_input(&video->format);
+    free(video);
+}
+
+Decoder *tbji_video_open(const char *path, int width, int height, int still,
+                         char *error, size_t capacity) {
+    Decoder *video = calloc(1, sizeof *video);
+    if (!video) {
+        fail(error, capacity, "allocate decoder", AVERROR(ENOMEM));
+        return NULL;
+    }
+    const char *action = "open media file";
+    const AVInputFormat *input = av_find_input_format(still ? "png_pipe" : "matroska");
+    int result = input ? avformat_open_input(&video->format, path, input, NULL) : AVERROR_DEMUXER_NOT_FOUND;
+    if (result < 0) goto failed;
+    action = "read media stream information";
+    result = avformat_find_stream_info(video->format, NULL);
+    if (result < 0) goto failed;
+    result = av_find_best_stream(video->format, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
+    if (result < 0) goto failed;
+    video->stream = result;
+    video->source_width = width;
+    video->source_height = height;
+    video->still = still;
+    AVStream *stream = video->format->streams[video->stream];
+    if (stream->codecpar->codec_id != (still ? AV_CODEC_ID_PNG : AV_CODEC_ID_VP9)) {
+        snprintf(error, capacity, "unexpected media codec");
+        tbji_video_close(video);
+        return NULL;
+    }
+    action = "find media decoder";
+    const AVCodec *codec = avcodec_find_decoder_by_name(still ? "png" : "libvpx-vp9");
+    result = AVERROR_DECODER_NOT_FOUND;
+    if (!codec) goto failed;
+    action = "allocate video buffers";
+    result = AVERROR(ENOMEM);
+    video->codec = avcodec_alloc_context3(codec);
+    video->packet = av_packet_alloc();
+    video->frame = av_frame_alloc();
+    if (!video->codec || !video->packet || !video->frame) goto failed;
+    action = "copy stream options";
+    result = avcodec_parameters_to_context(video->codec, stream->codecpar);
+    if (result < 0) goto failed;
+    action = "open media decoder";
+    video->codec->pkt_timebase = stream->time_base;
+    video->codec->thread_count = 1;
+    result = avcodec_open2(video->codec, codec, NULL);
+    if (result < 0) goto failed;
+    video->time_base = stream->time_base;
+    AVRational rate = av_guess_frame_rate(video->format, stream, NULL);
+    if (rate.num > 0 && rate.den > 0) {
+        video->fallback_duration = av_rescale_q(1, av_inv_q(rate), AV_TIME_BASE_Q);
+    }
+    return video;
+
+failed:
+    fail(error, capacity, action, result);
+    tbji_video_close(video);
+    return NULL;
+}
+
+static int scale_frame(Decoder *video, int canvas, uint8_t *pixels, char *error, size_t capacity) {
+    AVFrame *frame = video->frame;
+    if (frame->width != video->source_width || frame->height != video->source_height) {
+        snprintf(error, capacity, "frame is %dx%d, manifest declares %dx%d", frame->width,
+            frame->height, video->source_width, video->source_height);
+        return -1;
+    }
+    const AVPixFmtDescriptor *format = av_pix_fmt_desc_get(frame->format);
+    if (!format || !(format->flags & AV_PIX_FMT_FLAG_ALPHA)) {
+        snprintf(error, capacity, "frame has no alpha channel");
+        return -1;
+    }
+    int longest = frame->width > frame->height ? frame->width : frame->height;
+    int width = (int)av_rescale(frame->width, canvas, longest);
+    int height = (int)av_rescale(frame->height, canvas, longest);
+    if (width < 1) width = 1;
+    if (height < 1) height = 1;
+    if (!video->scale || video->canvas != canvas || video->input_width != frame->width || video->input_height != frame->height ||
+        video->pixel_format != frame->format || video->color_space != frame->colorspace ||
+        video->color_range != frame->color_range) {
+        video->scale = sws_getCachedContext(video->scale, frame->width, frame->height,
+            frame->format, width, height, AV_PIX_FMT_BGRA, SWS_BILINEAR, NULL, NULL, NULL);
+        if (!video->scale) return fail(error, capacity, "create color converter", AVERROR(EINVAL));
+        int matrix = SWS_CS_DEFAULT;
+        if (frame->colorspace == AVCOL_SPC_BT709) matrix = SWS_CS_ITU709;
+        if (frame->colorspace == AVCOL_SPC_BT2020_NCL) matrix = SWS_CS_BT2020;
+        if (frame->colorspace == AVCOL_SPC_FCC) matrix = SWS_CS_FCC;
+        if (frame->colorspace == AVCOL_SPC_SMPTE240M) matrix = SWS_CS_SMPTE240M;
+        const int *coefficients = sws_getCoefficients(matrix);
+        int result = sws_setColorspaceDetails(video->scale, coefficients, frame->color_range == AVCOL_RANGE_JPEG,
+            coefficients, 1, 0, 1 << 16, 1 << 16);
+        if (result < 0) return fail(error, capacity, "apply video color space", result);
+        video->canvas = canvas;
+        video->input_width = frame->width;
+        video->input_height = frame->height;
+        video->pixel_format = frame->format;
+        video->color_space = frame->colorspace;
+        video->color_range = frame->color_range;
+    }
+
+    int stride = canvas * 4;
+    if (width != canvas || height != canvas) memset(pixels, 0, (size_t)stride * canvas);
+    uint8_t *top = pixels + (canvas - height) * stride + ((canvas - width) / 2) * 4;
+    uint8_t *planes[4] = { top };
+    int strides[4] = { stride };
+    int result = sws_scale(video->scale, (const uint8_t *const *)frame->data, frame->linesize,
+        0, frame->height, planes, strides);
+    if (result != height) return fail(error, capacity, "convert BGRA frame", result < 0 ? result : AVERROR_INVALIDDATA);
+    for (int row = 0; row < height; ++row) {
+        uint8_t *pixel = top + row * stride;
+        for (int column = 0; column < width; ++column, pixel += 4) {
+            unsigned alpha = pixel[3];
+            pixel[0] = (uint8_t)((pixel[0] * alpha + 127) / 255);
+            pixel[1] = (uint8_t)((pixel[1] * alpha + 127) / 255);
+            pixel[2] = (uint8_t)((pixel[2] * alpha + 127) / 255);
+        }
+    }
+    return 1;
+}
+
+int tbji_video_read(Decoder *video, int canvas, uint8_t *pixels, int64_t *pts, int64_t *duration,
+                    char *error, size_t capacity) {
+    for (;;) {
+        int result = avcodec_receive_frame(video->codec, video->frame);
+        if (result == AVERROR_EOF) return 0;
+        if (result >= 0) break;
+        if (result != AVERROR(EAGAIN) || video->draining) return fail(error, capacity, "decode frame", result);
+        do {
+            result = av_read_frame(video->format, video->packet);
+            if (result < 0 || video->packet->stream_index == video->stream) break;
+            av_packet_unref(video->packet);
+        } while (1);
+        if (result == AVERROR_EOF) {
+            video->draining = 1;
+            result = avcodec_send_packet(video->codec, NULL);
+        } else if (result >= 0) {
+            result = avcodec_send_packet(video->codec, video->packet);
+            av_packet_unref(video->packet);
+        } else {
+            return fail(error, capacity, "read media packet", result);
+        }
+        if (result < 0) return fail(error, capacity, "submit media packet", result);
+    }
+    int64_t timestamp = video->frame->best_effort_timestamp;
+    *pts = timestamp == AV_NOPTS_VALUE ? INT64_MIN : av_rescale_q(timestamp, video->time_base, AV_TIME_BASE_Q);
+    *duration = video->still ? 1 : (video->frame->duration > 0
+        ? av_rescale_q(video->frame->duration, video->time_base, AV_TIME_BASE_Q)
+        : video->fallback_duration);
+    if (*duration <= 0) return fail(error, capacity, "read frame duration", AVERROR_INVALIDDATA);
+    int result = scale_frame(video, canvas, pixels, error, capacity);
+    av_frame_unref(video->frame);
+    return result;
+}
+

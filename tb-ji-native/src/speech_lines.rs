@@ -1,0 +1,183 @@
+//! Speech lines: validation of the custom list and choice of what to say.
+//!
+//! Ports `sanitizeSettings`' handling of `customLines` and
+//! `pressSquashLines` (`src/shared/settings.js:269-274`), the `colorOr`
+//! strict `#rrggbb` check (`src/shared/settings.js:129`), and the choice
+//! between the custom list and the archived built-ins (`lines()` and
+//! `pressLines()`, `src/renderer/renderer.js:158-164`).
+//!
+//! The built-in idle lines are `DEFAULT_LINES`
+//! (`src/shared/settings.js:1-8`) and the renderer's `builtInLines`
+//! (`src/renderer/renderer.js:18-25`); the click lines are the renderer's
+//! `builtInPressLines` (`src/renderer/renderer.js:156`). Both are kept
+//! verbatim so a settings file with no custom lines speaks the same words
+//! as the old build.
+
+use std::borrow::Cow;
+
+/// Most custom lines kept, from `.slice(0, 50)`.
+const MAX_LINES: usize = 50;
+
+/// `DEFAULT_LINES`: what the pet says on its own when the user added none.
+const BUILT_IN_LINES: [&str; 6] = [
+    "摸摸头可以，但不要把我拖丢哦。",
+    "今天也要把待办清掉一点点。",
+    "盯屏幕太久了，记得活动一下。",
+    "文件交给我前，要先确认哦。",
+    "追鼠标模式开启后，我会努力跟上。",
+    "我在这里陪你写代码。",
+];
+
+/// `builtInPressLines`: the reaction when the character is pressed.
+const BUILT_IN_PRESS_LINES: [&str; 3] = ["呀？", "摸到了。", "嘿嘿。"];
+
+/// Parses the legacy strict `#rrggbb` colour into `0xRRGGBB`.
+///
+/// Mirrors `colorOr`'s `/^#[0-9a-f]{6}$/i` test exactly: seven bytes, a
+/// leading `#`, six ASCII hex digits in either case. Anything else is
+/// rejected rather than repaired.
+pub(super) fn rgb(value: &str) -> Option<u32> {
+    let bytes = value.as_bytes();
+    if bytes.len() != 7
+        || bytes[0] != b'#'
+        || !bytes[1..].iter().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    u32::from_str_radix(&value[1..], 16).ok()
+}
+
+/// Trims every entry in place, drops the ones left empty, and keeps the
+/// first [`MAX_LINES`].
+///
+/// Matches `.map(line => String(line).trim()).filter(Boolean).slice(0, 50)`
+/// in `sanitizeSettings`. Trim and drain edit the strings in place, so a
+/// list that is already clean costs no allocation.
+pub(super) fn clean(lines: &mut Vec<String>) {
+    for line in lines.iter_mut() {
+        line.truncate(line.trim_end().len());
+        let leading = line.len() - line.trim_start().len();
+        line.drain(..leading);
+    }
+    lines.retain(|line| !line.is_empty());
+    lines.truncate(MAX_LINES);
+}
+
+/// Picks the line to speak: an owned copy from `lines` when the user has
+/// custom lines, otherwise a borrowed archived built-in.
+///
+/// `click` selects the press reaction list instead of the idle list, and
+/// `sample` is a normalised draw in `0..=1` bucketed like the renderer's
+/// `Math.floor(Math.random() * choices.length)`; `1.0` therefore selects
+/// the final entry. `lines` is expected to be already [`clean`]ed.
+pub(super) fn choose(lines: &[String], click: bool, sample: f64) -> Cow<'static, str> {
+    if !lines.is_empty() {
+        return Cow::Owned(lines[pick_index(lines.len(), sample)].clone());
+    }
+    if click {
+        Cow::Borrowed(BUILT_IN_PRESS_LINES[pick_index(BUILT_IN_PRESS_LINES.len(), sample)])
+    } else {
+        Cow::Borrowed(BUILT_IN_LINES[pick_index(BUILT_IN_LINES.len(), sample)])
+    }
+}
+
+/// Maps a `0..=1` draw onto `0..len`, with `1.0` clamped to the last entry.
+fn pick_index(len: usize, sample: f64) -> usize {
+    ((sample * len as f64).floor() as usize).min(len - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lines(items: &[&str]) -> Vec<String> {
+        items.iter().map(|item| (*item).to_owned()).collect()
+    }
+
+    #[test]
+    fn colour_accepts_exactly_six_hex_digits() {
+        assert_eq!(rgb("#2c1f3b"), Some(0x2c_1f3b));
+        assert_eq!(rgb("#FFFFFF"), Some(0xff_ffff));
+        assert_eq!(rgb("#000000"), Some(0));
+        assert_eq!(rgb("#abcdef"), Some(0xab_cdef));
+        for bad in [
+            "", "#", "#fff", "#12345", "#1234567", "2c1f3b", "#2c1f3g", "# 2c1f3", "#2c1f3 ",
+            "#+12345", "##2c1f3",
+        ] {
+            assert_eq!(rgb(bad), None, "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn clean_trims_and_drops_blanks_in_place() {
+        let mut list = lines(&["  摸摸头  ", "", "\t \u{3000}", "第二行", "  "]);
+        clean(&mut list);
+        assert_eq!(list, lines(&["摸摸头", "第二行"]));
+    }
+
+    #[test]
+    fn clean_keeps_the_first_fifty_survivors() {
+        let mut list = vec![String::new(), "   ".to_owned()];
+        list.extend((0..60).map(|index| format!("  line {index}  ")));
+        clean(&mut list);
+        assert_eq!(list.len(), 50);
+        assert_eq!(list.first().map(String::as_str), Some("line 0"));
+        assert_eq!(list.last().map(String::as_str), Some("line 49"));
+    }
+
+    #[test]
+    fn empty_list_falls_back_to_the_idle_built_ins() {
+        assert_eq!(choose(&[], false, 0.0).as_ref(), BUILT_IN_LINES[0]);
+        assert_eq!(choose(&[], false, 0.5).as_ref(), BUILT_IN_LINES[3]);
+        assert_eq!(
+            choose(&[], false, 1.0).as_ref(),
+            BUILT_IN_LINES[BUILT_IN_LINES.len() - 1]
+        );
+        assert!(matches!(choose(&[], false, 0.0), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn click_switches_to_the_press_built_ins() {
+        assert_eq!(choose(&[], true, 0.0).as_ref(), "呀？");
+        assert_eq!(choose(&[], true, 0.5).as_ref(), "摸到了。");
+        assert_eq!(
+            choose(&[], true, 1.0).as_ref(),
+            BUILT_IN_PRESS_LINES[BUILT_IN_PRESS_LINES.len() - 1]
+        );
+        assert!(matches!(choose(&[], true, 0.0), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn custom_lines_win_over_both_built_in_groups() {
+        let custom = lines(&["自定义", "再来一句"]);
+        for click in [false, true] {
+            assert_eq!(choose(&custom, click, 0.0).as_ref(), "自定义");
+            assert_eq!(choose(&custom, click, 1.0).as_ref(), "再来一句");
+            assert!(matches!(choose(&custom, click, 0.0), Cow::Owned(_)));
+        }
+    }
+
+    #[test]
+    fn unicode_lines_survive_clean_and_selection() {
+        let mut list = lines(&["  こんにちは、世界！  ", "🐾 𠮷 𐐷", " e\u{301} "]);
+        clean(&mut list);
+        assert_eq!(list, lines(&["こんにちは、世界！", "🐾 𠮷 𐐷", "e\u{301}"]));
+        assert_eq!(choose(&list, false, 0.0).as_ref(), "こんにちは、世界！");
+        assert_eq!(choose(&list, false, 1.0).as_ref(), "e\u{301}");
+    }
+
+    #[test]
+    fn sample_one_always_selects_the_last_entry() {
+        let list = lines(&["a", "b", "c", "d"]);
+        assert_eq!(choose(&list, false, 1.0).as_ref(), "d");
+        assert_eq!(pick_index(list.len(), 1.0), list.len() - 1);
+        assert_eq!(
+            pick_index(BUILT_IN_LINES.len(), 1.0),
+            BUILT_IN_LINES.len() - 1
+        );
+        assert_eq!(
+            pick_index(BUILT_IN_PRESS_LINES.len(), 1.0),
+            BUILT_IN_PRESS_LINES.len() - 1
+        );
+    }
+}

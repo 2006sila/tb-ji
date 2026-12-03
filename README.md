@@ -1,59 +1,212 @@
-# TB 姬桌宠（Tauri 版）
+# TB 姬桌宠（Windows 原生版）
 
-Windows 10/11 本地桌面宠物，使用 Tauri 2、Rust 和 WebView2 构建。
+Windows 10/11 x64 的本地桌面宠物。0.5 起使用 Rust 和 Win32 原生窗口，角色、气泡、托盘与设置窗不再依赖 WebView2；透明 VP9 Alpha WebM 由进程内 FFmpeg（`libvpx-vp9`）解码。
 
-## 环境要求
+> 本版在**单屏 150% DPI** 的 Windows 实机上验收。干净 Windows 环境、真实注销后重新登录仍未验证，详见[验证范围](#验证范围)。
 
-- Windows 10/11
-- Rust stable 和 Visual Studio C++ Build Tools
-- Node.js 24
-- WebView2 Runtime
+## 下载与首次运行
 
-## 开发与构建
+- 发布页：<https://github.com/2006sila/tb-ji/releases/tag/0.5>
+- Windows x64 便携包：<https://github.com/2006sila/tb-ji/releases/download/0.5/TB-Ji-Pet-Windows-x64-0.5.zip>
 
-```powershell
-npm ci
-npm run dev
+完整解压 ZIP，双击 `TB-Ji-Pet.exe`。不要把 EXE 单独移出目录：程序从 EXE 旁的 `assets\motion` 读取动作清单，并从同目录加载 FFmpeg DLL。
+
+首次运行使用独立试用配置 `%APPDATA%\com.tbji.desktop-pet.native\settings.json`，不读取或修改旧版配置，也不创建登录启动项。删除该目录即可回到初始状态。
+
+官方包未做代码签名，SmartScreen 可能提示「未知发布者」。可先用包内 `SHA256SUMS.txt` 核对文件，或按[从源码构建](#从源码构建)自行编译。
+
+### 便携包内容
+
+```text
+TB-Ji-Pet.exe
+avcodec-62.dll
+avformat-62.dll
+avutil-60.dll
+swscale-9.dll
+assets\motion\actions.json
+assets\motion\idle.webm
+assets\motion\idle.png
+使用说明.md
+LICENSE
+SHA256SUMS.txt
+ffmpeg\                     FFmpeg/libvpx/zlib 许可、源码和构建记录
 ```
 
-构建 Windows release：
-
-```powershell
-npm run build
-```
-
-运行测试：
-
-```powershell
-npm test
-cd src-tauri
-cargo test
-```
-
-`npm run prepare-assets` 根据 `assets/tb-ji-source.png` 生成透明角色图 `assets/tb-ji.png`。桌宠默认使用仓库内的透明待机视频 `src/assets/motion/idle.webm`，首帧就绪前显示 `src/assets/tb-ji-idle.webp`。
+DLL 与 `assets` 必须和 EXE 保持相对位置。`idle.webm` 缺失时用同目录 `idle.png` 显示静态待机；动作清单缺失时会报告路径并以错误退出。
 
 ## 功能
 
-- 左键互动和拖拽移动
-- 右键菜单、设置窗口和托盘菜单
-- 鼠标跟随、点击穿透、边缘吸附和自动窥视
-- 透明 WebM 待机、对话气泡、专注计时和待机状态
-- 将拖入的文件/文件夹移入 Windows 回收站（带确认）
-- 自定义头像、气泡背景、字体和多项行为设置
+### 角色与桌面
+
+- 左键点按触发按压反馈，拖动移动角色；Q 弹、不倒翁、组合或关闭动画可选，并支持长按压扁、随机模式和随机次数。
+- 角色、托盘右键菜单提供点播、隐藏、镜像、随机自言自语、贴底、贴边吸附和整窗鼠标穿透。穿透后从托盘菜单恢复。
+- 自动贴边半隐藏：吸附到工作区边缘后鼠标移开即收起，露出宽度和唤回距离以物理像素计；鼠标碰到露出部分或靠近边缘会唤回。
+- 鼠标跟随、看向/躲避/轻微移动三种靠近反应、松手吸附和回贴原边；拖拽落位后解除贴底并保存位置。
+- 自主巡游支持预设、自定义档位和旧版档位；发呆、睡眠、专注提示和拖入回收期间按规则暂停。
+- 逗猫棒模式、空闲发呆、睡眠贴边和系统输入唤醒；直接点角色也能唤醒。
+- 重复启动会唤出已有角色，并把已打开的设置窗带到前台。Explorer 重建任务栏后托盘图标会自动恢复。
+
+### 气泡、台词与专注
+
+- 透明待机动画、跟随角色的对话框、点击台词和 1–120 分钟随机自言自语；隐藏和睡眠期间暂停随机台词。
+- 气泡可调背景色、文字色、系统字体、宽高、左上文字偏移、透明度和常驻；可锁定尺寸或位置。关闭跟随后可单独拖动，重新开启时保留相对位置。
+- 专注计时与角色、托盘菜单共用同一会话，可开始、暂停、继续和结束。到期后可直接在气泡选择休息、再专注 5 分钟或跳过；关闭设置或隐藏角色时计时继续，重启后恢复。
+- 专注结束和文件回收结果使用 Windows 通知，同时显示在角色气泡中。
+
+### 文件回收
+
+把文件或文件夹拖到角色上会高亮并显示待处理数量。松手后角色旁出现确认卡片，只有点击确认按钮才会送入 Windows 回收站；Enter 或 Esc 都会取消，文件留在原处。松手前移开只会结束拖放预览。等待确认期间动画和专注计时继续。「文件回收」可关闭拖入，或改为直接放入回收站。
+
+### 设置、任务栏与导入
+
+点击角色齿轮，或从角色、托盘右键菜单打开同一个 Win32 设置窗。设置窗有独立任务栏按钮，可从任务栏切回；用 Tab / Shift+Tab 浏览可见控件，Esc 关闭。窗口记住上次大小和位置，右侧即时预览角色与气泡。
+
+左侧有欢迎页和 10 个分类：外观、按压效果、对话框、桌面行为、空闲与睡眠、自主巡游、专注计时、文件回收、台词、系统。
+
+- 头像支持 PNG、JPEG、WebP、GIF；默认导入会保留透明区或去除与边缘相连的纯色背景，勾选「保留原图」可循环播放 GIF、动态 WebP 和 APNG。
+- 气泡背景取图片首帧并按气泡尺寸居中裁切；字体支持 TTF、OTF、WOFF、WOFF2。
+- 导入的头像、背景和字体复制到配置旁的 `settings.json.assets` 目录，旧配置中的本地路径和 `file:///` 路径可直接读取。
+- 「系统」页管理当前 Windows 用户的登录启动项；试用配置下该开关不可用。
+
+## 试用、正式接管与回退
+
+试用版（不带参数）使用独立配置，适合先体验；不会碰旧版数据。可选用 `--settings <文件>` 指定试用配置，再用 `--import-settings <旧配置副本>` 初始化。
+
+从 0.4 或更早的 Tauri 版升级时：
+
+1. 从托盘退出旧版 TB 姬。
+2. 在解压目录运行 `.\TB-Ji-Pet.exe --production`。
+3. 程序沿用 `%APPDATA%\com.tbji.desktop-pet` 的正式配置，在同目录创建 `before-native` 快照，并按配置更新 `TBJiPet` 登录启动项；「系统」页可继续开关。自行创建的正式版快捷方式也要带 `--production`。
+
+`--production` 不能与 `--settings` 或 `--import-settings` 同时使用。旧配置引用的头像、背景或字体已删除时，接管会提示并清除失效引用。
+
+回退前先从托盘退出原生正式版，再指定旧版 EXE：
+
+```powershell
+.\TB-Ji-Pet.exe --rollback "D:\实际路径\旧版\TB-Ji-Pet.exe"
+```
+
+回退会恢复切换前的配置、导入素材和登录启动目标，并把本次回退记录存档；看到成功提示后再启动旧版。
+
+### 命令行
+
+| 参数 | 用途 |
+| --- | --- |
+| `--manifest <路径>` | 动作清单；默认是 `<EXE 所在目录>\assets\motion\actions.json` |
+| `--size <像素>` | 角色画布边长，64–1024 物理像素 |
+| `--settings <路径>` | 指定试用配置 |
+| `--import-settings <路径>` | 从旧配置副本初始化试用配置 |
+| `--production` | 接管旧版正式配置和登录启动项 |
+| `--rollback <旧版 EXE>` | 恢复切换前配置、素材和登录启动目标 |
+
+## 动作清单与素材
+
+`assets\motion\actions.json` 记录动作 ID、菜单标签、相对路径、源画布、脚底坐标和播放方式：
+
+- `loop`：自身循环，适合待机。
+- `once`：播完回到待机。
+- `next`：播放结束后接指定动作。
+
+随包清单只包含已确认的待机片。点播素材缺失时保留当前画面；WebM 无法解码时从同目录加载 `idle.png`，并向 stderr 报告路径和原因。新动作只需把文件放进 `assets\motion` 并补充清单，不需要重新编译。
+
+## 验证范围
+
+本版发布包在单屏、150% DPI（工作区 2560 × 1528；默认角色 439 × 439 物理像素）的 Windows 实机上完成以下验收：
+
+- 启动/退出、透明待机、静态 PNG 回退、缺失 WebM 和缺失清单的报错行为。
+- 点按、拖拽、按压效果、镜像、托盘与右键菜单、设置窗欢迎页与 10 个分类、任务栏切回及 Tab / Shift+Tab 导航。
+- 整窗穿透、贴边吸附、半隐藏、露出条唤回、鼠标跟随和靠近反应。
+- 专注会话、空闲/睡眠、巡游、逗猫棒、文件拖入回收和 Windows 通知。
+- 头像、背景和字体导入，以及设置保存后的重启恢复。
+- 旧配置接管、切换前快照、登录启动项更新与回退；迁移和回退在隔离配置副本及测试注册表键中演练。
+
+以下项目**尚未验证，不计入本版结论**：
+
+- 未安装 Visual Studio、VC++ 运行库和 FFmpeg 的干净 Windows 环境。
+- 实际注销并重新登录后的登录启动行为。
+- 长期运行和不同硬件/电源模式下的性能基准。
+
+## 已知限制
+
+- 随包动作只有待机片，尚未附带吃饭、打招呼等点播成片。
+- 本版按单屏场景验收；跨屏坐标逻辑存在，但混合缩放的多屏实机仍待验证。
+- 官方 ZIP 为免安装便携版，不提供自动更新或安装程序。
+- FFmpeg DLL 必须与 EXE 同目录；替换为其他版本前需自行验证 ABI 兼容性。
+
+## 从源码构建
+
+### 工具链矩阵
+
+| 组件 | 本版验证环境 |
+| --- | --- |
+| 系统 | Windows 10/11 x64，单屏 150% DPI |
+| Rust | `stable-x86_64-pc-windows-msvc`，rustc / cargo 1.100.1 |
+| Visual Studio | Build Tools 2026（VS 18），MSVC 14.51.36231，Windows SDK 10.0.26100.0 |
+| FFmpeg | 8.1 x64 shared，`release/8.1` 提交 `945159fc5b`（`n8.1.3-1018-g945159fc5b`） |
+| FFmpeg 源码构建（可选） | MSYS2 UCRT64 GCC 16.2.0、binutils 2.47、NASM 3.02、GNU Make 4.4.1 |
+
+需要安装 Visual Studio 的「使用 C++ 的桌面开发」工作负载，并确保 `rc.exe`、`lib.exe` 和 `link.exe` 可用。请从 **Developer PowerShell for Visual Studio**（或 x64 Native Tools 命令提示符）运行构建命令；普通 PowerShell 即使能找到 `cargo`，也可能找不到 `rc.exe`。
+
+Rust 通过 [rustup](https://rustup.rs/) 安装，默认工具链选择 `stable-x86_64-pc-windows-msvc`。
+
+### 获取代码
+
+```powershell
+git clone https://github.com/2006sila/tb-ji.git
+cd tb-ji
+```
+
+无需 Node.js、npm 或 WebView2。
+
+### 准备 FFmpeg 8.1 SDK
+
+`build.rs` 要求 SDK 同时提供头文件和 **MSVC 导入库**：`include\libavcodec\avcodec.h` 及 `lib\avcodec.lib`、`avformat.lib`、`avutil.lib`、`swscale.lib`。把 `FFMPEG_DIR` 指向解压后的 SDK 根目录，其下应有 `include`、`lib` 和 `bin`。
+
+**方式一：BtbN 预编译 SDK（较快）**
+
+下载与发布验证一致的 FFmpeg 8.1 构建：
+
+- 资产：`ffmpeg-n8.1.3-1018-g945159fc5b-win64-lgpl-shared-8.1.zip`
+- 来源：<https://github.com/BtbN/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45>
+- SHA-256：`ee25bbe9f737686b2184ff119cada3f3db3371e73d9a5839c63feaee84537d4e`
+
+BtbN 的 `lib` 目录已包含 `avcodec.lib`、`avformat.lib`、`avutil.lib`、`swscale.lib` 和 `swresample.lib`，可直接供 MSVC 链接，不需要另行生成导入库。BtbN 为完整构建，运行时除四个应用导入的 DLL 外还需要 `swresample-6.dll`；打包时五个都要放在 EXE 旁。
+
+**方式二：从发布包内源码构建（与官方 DLL 一致）**
+
+Windows 发布 ZIP 的 `ffmpeg\` 目录包含 `BUILD.md`、`build-media.sh`、精确版本的 FFmpeg / libvpx / zlib 源码归档、`config.h`、`config.mak` 和 `toolchain.txt`。按 `BUILD.md` 在 MSYS2 UCRT64 中执行 `build-media.sh`，再用 `lib.exe` 从生成的 DLL 导出表建立 MSVC `.lib`。该路径产出官方包使用的四个 DLL：
+
+```text
+avcodec-62.dll  avformat-62.dll  avutil-60.dll  swscale-9.dll
+```
+
+两种方式使用同一 FFmpeg 提交和相同的 `avcodec-62` / `avformat-62` / `avutil-60` / `swscale-9` ABI。
+
+### 编译与运行
+
+```powershell
+$env:FFMPEG_DIR = 'C:\sdk\ffmpeg-8.1-win64-shared'
+cargo build --release --locked --manifest-path tb-ji-native/Cargo.toml
+$env:Path = "$env:FFMPEG_DIR\bin;$env:Path"
+.\tb-ji-native\target\release\tb-ji-native.exe --manifest .\assets\motion\actions.json
+```
+
+`--manifest` 是必需的，除非先把 `assets\motion` 复制到 EXE 旁；不带参数时程序只查找 `<EXE 目录>\assets\motion\actions.json`。
+
+做便携目录时，把 `tb-ji-native\target\release\tb-ji-native.exe` 改名为 `TB-Ji-Pet.exe`，与 `assets\motion` 及所需 FFmpeg DLL 放在同一目录。运行测试（同样需要 `FFMPEG_DIR`）：
+
+```powershell
+cargo test --locked --manifest-path tb-ji-native/Cargo.toml
+```
 
 ## 项目结构
 
-- `src/renderer/`：桌宠主界面
-- `src/settings/`：设置窗口
-- `src/speech/`：语音气泡窗口
-- `src/shared/`：共享设置和布局逻辑
-- `src-tauri/src/`：Rust/Tauri 后端
-- `src-tauri/tauri.conf.json`：Tauri 窗口和构建配置
-- `assets/`：源角色图片和构建输入资源
-- `test/`：Node 测试
-
-本仓库只包含 Tauri 实现，不包含 Electron 入口或 Electron 打包配置。
+- `tb-ji-native\`：Rust 原生桌宠 crate；Win32 窗口、托盘、设置、气泡、回收和 FFmpeg 封装均在 `src\`。
+- `tb-ji-native\assets\icon.ico`：EXE 与托盘图标。
+- `assets\motion\`：运行时动作清单、待机 WebM 和静态回退图。
+- `assets\tb-ji-source.png`：角色源图，供后续动作素材使用。
+- `LICENSE`：应用许可（MIT）。
 
 ## 许可证
 
-MIT
+应用代码采用 MIT。发布包 `ffmpeg\` 目录随附 FFmpeg（LGPLv3）、libvpx（BSD）和 zlib 的许可文本、对应源码及构建脚本；FFmpeg 以独立 DLL 动态链接，可由用户替换。细节见包内 `ffmpeg\BUILD.md`、`ffmpeg\NOTICE.md` 和 `SHA256SUMS.txt`。

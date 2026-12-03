@@ -1,0 +1,534 @@
+use std::{
+    ffi::c_void,
+    io, mem, ptr,
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+};
+
+mod notifications;
+
+use windows_sys::Win32::{
+    Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+    Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetMonitorInfoW,
+        MonitorFromPoint, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BI_RGB,
+        BLENDFUNCTION, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, MONITORINFO,
+        MONITOR_DEFAULTTONEAREST,
+    },
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        Shell::{
+            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
+            NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICON_VERSION_4,
+        },
+        WindowsAndMessaging::*,
+    },
+};
+
+pub const TITLE: &str = "TB 姬原生";
+pub const SHOW_PET: u32 = WM_APP + 2;
+pub const TRAY: u32 = WM_APP + 3;
+pub const CAPTURE_LOST: u32 = WM_APP + 4;
+pub const DISPLAY_CHANGED: u32 = WM_APP + 5;
+// Normalized shell event in wParam and the packed screen anchor in lParam.
+pub const TRAY_EVENT: u32 = WM_APP + 11;
+pub const TRAY_RESTORE: u32 = WM_APP + 12;
+pub const TRAY_TITLE: &str = "TB 姬桌宠";
+
+pub const ACTION_BASE: u32 = 100;
+pub const TOGGLE: u32 = 2;
+pub const EXIT: u32 = 3;
+pub const CLICK_THROUGH: u32 = 4;
+pub const MIRROR: u32 = 5;
+pub const SPEECH: u32 = 6;
+pub const SNAP: u32 = 7;
+pub const SETTINGS: u32 = 8;
+pub const WANDER: u32 = 9;
+pub const FOLLOW: u32 = 10;
+pub const PEEK: u32 = 17;
+pub const PROXIMITY: u32 = 18;
+pub const PIN: u32 = 19;
+
+const TRAY_ICON_ID: u32 = 1;
+const APP_ICON_ID: u16 = 1;
+/// `NOTIFYICON_VERSION_4` reports a keyboard activation as `NIN_KEYSELECT`,
+/// which `windows-sys` 0.61 does not bind.
+const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
+
+/// Explorer broadcasts this registered message after recreating the taskbar.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static DRAGGING: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn tray_anchor(packed: LPARAM) -> POINT {
+    POINT {
+        x: packed as i16 as i32,
+        y: (packed >> 16) as i16 as i32,
+    }
+}
+
+pub(crate) fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+unsafe extern "system" fn window_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if message == WM_SETCURSOR && ((lparam as u32) & 0xFFFF) == HTCLIENT {
+        let cursor = if DRAGGING.load(Ordering::Relaxed) {
+            IDC_SIZEALL
+        } else {
+            IDC_HAND
+        };
+        unsafe {
+            SetCursor(LoadCursorW(ptr::null_mut(), cursor));
+        }
+        return 1;
+    }
+    if message == WM_CLOSE {
+        unsafe {
+            PostQuitMessage(0);
+        }
+        return 0;
+    }
+    let taskbar_created = TASKBAR_CREATED.load(Ordering::Relaxed);
+    if taskbar_created != 0 && message == taskbar_created {
+        // The icon is owned by the UI loop; rebuild it there and keep the message pump responsive.
+        unsafe {
+            PostMessageW(hwnd, TRAY_RESTORE, 0, 0);
+        }
+        return 0;
+    }
+    // NOTIFYICON_VERSION_4 packs the event in LOWORD(lParam) and the icon ID in
+    // HIWORD. In particular a right click arrives as WM_CONTEXTMENU instead of
+    // WM_RBUTTONUP, which the message loop does not consume.
+    if message == TRAY {
+        let forwarded = match (lparam as u32) & 0xFFFF {
+            NIN_SELECT | NIN_KEYSELECT => WM_LBUTTONUP,
+            WM_CONTEXTMENU => WM_CONTEXTMENU,
+            _ => return 0,
+        };
+        if forwarded == WM_CONTEXTMENU {
+            // TrackPopupMenu needs the owner to be foreground. The shell grants
+            // that while it hands over the click, not when the posted message runs.
+            unsafe {
+                SetForegroundWindow(hwnd);
+            }
+        }
+        unsafe {
+            PostMessageW(hwnd, TRAY_EVENT, forwarded as usize, wparam as isize);
+        }
+        return 0;
+    }
+    // Capture loss is sent synchronously to the procedure by the OS.
+    if message == WM_CAPTURECHANGED || message == WM_CANCELMODE {
+        unsafe {
+            PostMessageW(hwnd, CAPTURE_LOST, usize::from(message == WM_CANCELMODE), 0);
+        }
+        return 0;
+    }
+    if message == WM_DPICHANGED
+        || message == WM_DISPLAYCHANGE
+        || (message == WM_SETTINGCHANGE && wparam == SPI_SETWORKAREA as usize)
+    {
+        // The suggested RECT has callback lifetime. Recompute geometry about the feet in the UI loop.
+        unsafe {
+            PostMessageW(hwnd, DISPLAY_CHANGED, 0, 0);
+        }
+        return 0;
+    }
+    if message == WM_TIMECHANGE
+        || (message == WM_POWERBROADCAST && wparam == PBT_APMRESUMEAUTOMATIC as usize)
+    {
+        // Wake the message loop to compare the saved focus deadline to the wall clock.
+        unsafe {
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+        }
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+pub fn create(canvas: u32) -> io::Result<HWND> {
+    let class_name = wide("TBJiNativePet");
+    let title = wide(TITLE);
+    let instance = unsafe { GetModuleHandleW(ptr::null()) };
+    let mut class: WNDCLASSW = unsafe { mem::zeroed() };
+    class.lpfnWndProc = Some(window_proc);
+    class.hInstance = instance;
+    class.hCursor = unsafe { LoadCursorW(ptr::null_mut(), IDC_HAND) };
+    class.hIcon = unsafe { LoadIconW(instance, usize::from(APP_ICON_ID) as *const u16) };
+    if class.hIcon.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    class.lpszClassName = class_name.as_ptr();
+    if unsafe { RegisterClassW(&class) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let taskbar_created = unsafe { RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) };
+    if taskbar_created == 0 {
+        return Err(io::Error::other("注册 TaskbarCreated 消息失败"));
+    }
+    TASKBAR_CREATED.store(taskbar_created, Ordering::Relaxed);
+    let mut area = RECT::default();
+    if unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0) } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let size = canvas as i32;
+    let x = area.left + (area.right - area.left - size).max(0) / 2;
+    let y = area.top + (area.bottom - area.top - size).max(0) / 2;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_POPUP,
+            x,
+            y,
+            size,
+            size,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            instance,
+            ptr::null(),
+        )
+    };
+    if hwnd.is_null() {
+        Err(io::Error::last_os_error())
+    } else {
+        // UIPI filters a lower-integrity Explorer's broadcast when the pet is elevated.
+        let taskbar_created = TASKBAR_CREATED.load(Ordering::Relaxed);
+        let mut filter = CHANGEFILTERSTRUCT {
+            cbSize: mem::size_of::<CHANGEFILTERSTRUCT>() as u32,
+            ExtStatus: 0,
+        };
+        if unsafe { ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, &mut filter) }
+            == 0
+        {
+            let error = io::Error::last_os_error();
+            unsafe {
+                DestroyWindow(hwnd);
+            }
+            return Err(io::Error::other(format!(
+                "允许 TaskbarCreated 消息失败：{error}"
+            )));
+        }
+        Ok(hwnd)
+    }
+}
+
+pub fn work_area(point: POINT) -> io::Result<RECT> {
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(info.rcWork)
+}
+
+pub struct Bitmap {
+    pub(crate) dc: HDC,
+    bitmap: HBITMAP,
+    original: HGDIOBJ,
+    pixels: *mut u8,
+    pub width: i32,
+    pub height: i32,
+}
+
+impl Bitmap {
+    pub fn new(width: i32, height: i32) -> io::Result<Self> {
+        let mut info: BITMAPINFO = unsafe { mem::zeroed() };
+        let header = &mut info.bmiHeader;
+        header.biSize = mem::size_of_val(header) as u32;
+        header.biWidth = width;
+        header.biHeight = -height;
+        header.biPlanes = 1;
+        header.biBitCount = 32;
+        header.biCompression = BI_RGB;
+        let dc = unsafe { CreateCompatibleDC(ptr::null_mut()) };
+        if dc.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let mut pixels: *mut c_void = ptr::null_mut();
+        let bitmap =
+            unsafe { CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut pixels, ptr::null_mut(), 0) };
+        if bitmap.is_null() {
+            let error = io::Error::last_os_error();
+            unsafe {
+                DeleteDC(dc);
+            }
+            return Err(error);
+        }
+        let original = unsafe { SelectObject(dc, bitmap) };
+        if original.is_null() || original as isize == -1 {
+            let error = io::Error::last_os_error();
+            unsafe {
+                DeleteObject(bitmap);
+                DeleteDC(dc);
+            }
+            return Err(error);
+        }
+        Ok(Self {
+            dc,
+            bitmap,
+            original,
+            pixels: pixels.cast(),
+            width,
+            height,
+        })
+    }
+
+    pub fn pixels_mut(&mut self) -> &mut [[u8; 4]] {
+        // CreateDIBSection owns a contiguous, top-down 32-bit buffer with no row padding.
+        unsafe {
+            std::slice::from_raw_parts_mut(self.pixels.cast(), (self.width * self.height) as usize)
+        }
+    }
+
+    pub fn pixels(&self) -> &[[u8; 4]] {
+        unsafe {
+            std::slice::from_raw_parts(self.pixels.cast(), (self.width * self.height) as usize)
+        }
+    }
+
+    pub fn present(&self, hwnd: HWND, rect: RECT, origin: POINT) -> io::Result<()> {
+        let position = POINT {
+            x: rect.left,
+            y: rect.top,
+        };
+        let size = SIZE {
+            cx: rect.right - rect.left,
+            cy: rect.bottom - rect.top,
+        };
+        let blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: 255,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        unsafe {
+            if UpdateLayeredWindow(
+                hwnd,
+                ptr::null_mut(),
+                &position,
+                &size,
+                self.dc,
+                &origin,
+                0,
+                &blend,
+                ULW_ALPHA,
+            ) == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Bitmap {
+    fn drop(&mut self) {
+        unsafe {
+            SelectObject(self.dc, self.original);
+            DeleteObject(self.bitmap);
+            DeleteDC(self.dc);
+        }
+    }
+}
+
+pub struct Tray {
+    icon: NOTIFYICONDATAW,
+    notifier: Option<notifications::Notifier>,
+}
+
+impl Tray {
+    pub fn add(hwnd: HWND) -> Self {
+        let mut data: NOTIFYICONDATAW = unsafe { mem::zeroed() };
+        data.cbSize = mem::size_of_val(&data) as u32;
+        data.hWnd = hwnd;
+        data.uID = TRAY_ICON_ID;
+        data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP;
+        data.uCallbackMessage = TRAY;
+        data.hIcon = unsafe { GetClassLongPtrW(hwnd, GCLP_HICON) as HICON };
+        for (slot, unit) in data.szTip.iter_mut().zip(TRAY_TITLE.encode_utf16()) {
+            *slot = unit;
+        }
+        let mut tray = Self {
+            icon: data,
+            notifier: None,
+        };
+        if let Err(error) = tray.install() {
+            eprintln!("托盘图标注册失败，等待资源管理器重建托盘：{error}");
+        }
+        tray
+    }
+
+    fn install(&mut self) -> io::Result<()> {
+        if unsafe { Shell_NotifyIconW(NIM_ADD, &self.icon) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut version = self.icon;
+        version.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        if unsafe { Shell_NotifyIconW(NIM_SETVERSION, &version) } == 0 {
+            let error = io::Error::last_os_error();
+            unsafe {
+                Shell_NotifyIconW(NIM_DELETE, &version);
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn restore(&mut self) -> io::Result<()> {
+        // After an Explorer restart the shell no longer knows this icon, so deleting is best effort.
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &self.icon);
+        }
+        self.install()
+    }
+
+    pub fn notify(&mut self, title: &str, message: &str) -> crate::Result<()> {
+        let notifier = match self.notifier.take() {
+            Some(notifier) => notifier,
+            None => notifications::Notifier::new()?,
+        };
+        let result = notifier.notify(title, message);
+        self.notifier = Some(notifier);
+        result
+    }
+}
+
+impl Drop for Tray {
+    fn drop(&mut self) {
+        unsafe {
+            Shell_NotifyIconW(NIM_DELETE, &self.icon);
+        }
+    }
+}
+
+pub fn set_drag_cursor(hwnd: HWND, dragging: bool) {
+    if DRAGGING.swap(dragging, Ordering::Relaxed) == dragging {
+        return;
+    }
+    let mut point = POINT::default();
+    let mut rect = RECT::default();
+    let inside = unsafe { IsWindowVisible(hwnd) } != 0
+        && unsafe { GetCursorPos(&mut point) } != 0
+        && unsafe { GetWindowRect(hwnd, &mut rect) } != 0
+        && point.x >= rect.left
+        && point.x < rect.right
+        && point.y >= rect.top
+        && point.y < rect.bottom;
+    if dragging || inside {
+        let cursor = if dragging { IDC_SIZEALL } else { IDC_HAND };
+        unsafe {
+            SetCursor(LoadCursorW(ptr::null_mut(), cursor));
+        }
+    }
+}
+
+pub fn set_click_through(hwnd: HWND, enabled: bool) -> io::Result<()> {
+    // The window always has layered and tool-window styles, so a previous value of zero is an error.
+    let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let transparent = WS_EX_TRANSPARENT as isize;
+    let next = if enabled {
+        style | transparent
+    } else {
+        style & !transparent
+    };
+    if next == style {
+        return Ok(());
+    }
+    if unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn menu<'a>(
+    hwnd: HWND,
+    anchor: Option<POINT>,
+    visible: bool,
+    toggles: [bool; 9],
+    actions: impl Iterator<Item = (u32, &'a str)>,
+    focus: &[(u32, String, bool)],
+) -> u32 {
+    let popup = unsafe { CreatePopupMenu() };
+    if popup.is_null() {
+        return 0;
+    }
+    let mut cursor = anchor.unwrap_or_default();
+    let mut choice = 0;
+    if anchor.is_some() || unsafe { GetCursorPos(&mut cursor) } != 0 {
+        let toggle = if visible {
+            "隐藏桌宠"
+        } else {
+            "显示桌宠"
+        };
+        let action_flags = if visible {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        for (id, label) in actions {
+            unsafe {
+                AppendMenuW(popup, action_flags, id as usize, wide(label).as_ptr());
+            }
+        }
+        for (id, label, enabled) in focus {
+            let flags = if *enabled {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            unsafe {
+                AppendMenuW(popup, flags, *id as usize, wide(label).as_ptr());
+            }
+        }
+        let check = |checked| if checked { MF_CHECKED } else { MF_UNCHECKED };
+        let [through, mirror, speech, snap, wander, follow, peek, proximity, pin] = toggles;
+        for (id, label, flags) in [
+            (TOGGLE, toggle, 0),
+            (
+                CLICK_THROUGH,
+                "整窗鼠标穿透",
+                check(through) | if follow { MF_GRAYED } else { 0 },
+            ),
+            (MIRROR, "镜像角色", check(mirror)),
+            (SPEECH, "随机自言自语", check(speech)),
+            (SNAP, "贴近边缘时吸附", check(snap)),
+            (PIN, "贴底", check(pin) | if follow { MF_GRAYED } else { 0 }),
+            (WANDER, "自主巡游", check(wander)),
+            (FOLLOW, "逗猫棒模式：追随鼠标", check(follow)),
+            (PEEK, "自动贴边半隐藏", check(peek)),
+            (PROXIMITY, "鼠标靠近反应", check(proximity)),
+            (SETTINGS, "打开设置", 0),
+            (EXIT, "退出", 0),
+        ] {
+            unsafe {
+                AppendMenuW(popup, MF_STRING | flags, id as usize, wide(label).as_ptr());
+            }
+        }
+        unsafe {
+            SetForegroundWindow(hwnd);
+            choice = TrackPopupMenu(
+                popup,
+                TPM_RETURNCMD | TPM_RIGHTBUTTON,
+                cursor.x,
+                cursor.y,
+                0,
+                hwnd,
+                ptr::null(),
+            ) as u32;
+            PostMessageW(hwnd, WM_NULL, 0, 0);
+        }
+    }
+    unsafe {
+        DestroyMenu(popup);
+    }
+    choice
+}

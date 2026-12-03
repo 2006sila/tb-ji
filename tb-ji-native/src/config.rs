@@ -1,0 +1,777 @@
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::{self, File, OpenOptions},
+    io::{self, Write},
+    os::windows::ffi::OsStrExt,
+    path::{Path, PathBuf},
+    ptr,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use windows_sys::Win32::Storage::FileSystem::ReplaceFileW;
+
+use crate::Result;
+
+pub const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AvatarMode {
+    #[default]
+    Transparent,
+    Direct,
+}
+
+impl<'de> Deserialize<'de> for AvatarMode {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        // The old sanitizer folded every value outside `direct` into the
+        // default, so a hand-edited mode must not make the store unreadable.
+        Ok(match Value::deserialize(deserializer)?.as_str() {
+            Some("direct") => Self::Direct,
+            _ => Self::Transparent,
+        })
+    }
+}
+
+fn press_effect_mode<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<crate::press_motion::Mode>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use crate::press_motion::Mode;
+    // The old sanitizer folded every unrecognised mode into `squash`; only a
+    // missing field may stay empty and fall back to the legacy toggle flags.
+    Ok(Some(match Value::deserialize(deserializer)?.as_str() {
+        Some("wobble") => Mode::Wobble,
+        Some("combo") => Mode::Combo,
+        _ => Mode::Squash,
+    }))
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct Settings {
+    pub scale: f64,
+    pub pet_size_locked: bool,
+    pub squash_strength: f64,
+    pub press_squash_enabled: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "press_effect_mode"
+    )]
+    pub press_effect_mode: Option<crate::press_motion::Mode>,
+    pub press_squash_hold: bool,
+    pub press_squash_count: f64,
+    pub press_squash_speed: f64,
+    pub press_wobble_enabled: bool,
+    pub press_wobble_count: f64,
+    pub press_wobble_speed: f64,
+    pub press_combo_speed: f64,
+    pub press_random_enabled: bool,
+    pub press_random_count_enabled: bool,
+    pub click_through: bool,
+    pub follow_mouse: bool,
+    pub follow_mouse_interval_ms: f64,
+    pub auto_peek_enabled: bool,
+    pub peek_visible_pixels: f64,
+    pub peek_trigger_distance: f64,
+    pub proximity_reaction_enabled: bool,
+    pub proximity_reaction_distance: f64,
+    pub proximity_reaction_amplitude: f64,
+    pub proximity_reaction_mode: crate::proximity::Mode,
+    pub mirrored: bool,
+    pub mirror_on_move: bool,
+    pub avatar_path: Option<PathBuf>,
+    pub avatar_import_mode: AvatarMode,
+    pub speech_background_image: Option<PathBuf>,
+    pub speech_font_path: Option<PathBuf>,
+    pub speech_font_name: String,
+    pub speech_font_family: String,
+    pub speech_enabled: bool,
+    pub speech_always_visible: bool,
+    pub speech_opacity: f64,
+    pub speech_background: String,
+    pub speech_text_color: String,
+    pub speech_width: f64,
+    pub speech_height: f64,
+    pub speech_text_x: f64,
+    pub speech_text_y: f64,
+    pub speech_size_locked: bool,
+    pub speech_follow_pet: bool,
+    /// Offset in logical device-independent pixels from the pet's foot to the
+    /// full bubble's top-left corner while the bubble follows the pet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speech_follow_offset: Option<[f64; 2]>,
+    pub speech_position_locked: bool,
+    pub speech_x: i32,
+    pub speech_y: i32,
+    pub speech_interval_minutes: f64,
+    pub custom_lines: Vec<String>,
+    pub press_squash_lines: Vec<String>,
+    pub focus_timer_enabled: bool,
+    pub focus_duration_minutes: f64,
+    pub break_duration_minutes: f64,
+    pub focus_notify_windows: bool,
+    pub focus_session: crate::focus::Session,
+    pub recycle_drop_enabled: bool,
+    pub recycle_drop_skip_confirmation: bool,
+    pub wander_enabled: bool,
+    pub idle_state_enabled: bool,
+    pub idle_delay_seconds: f64,
+    pub sleep_delay_seconds: f64,
+    pub idle_snap_enabled: bool,
+    pub idle_wake_on_input: bool,
+    pub edge_snap_enabled: bool,
+    pub edge_snap_distance: f64,
+    pub drag_return_to_edge_enabled: bool,
+    pub bottom_pinned: bool,
+    pub x: Option<i32>,
+    pub y: Option<i32>,
+    pub settings_window_x: Option<i32>,
+    pub settings_window_y: Option<i32>,
+    pub settings_window_width: Option<f64>,
+    pub settings_window_height: Option<f64>,
+    pub settings_button_hidden: bool,
+    pub launch_at_login: bool,
+    #[serde(flatten)]
+    pub other: BTreeMap<String, Value>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            scale: 0.72,
+            pet_size_locked: false,
+            squash_strength: 45.,
+            press_squash_enabled: true,
+            press_effect_mode: None,
+            press_squash_hold: false,
+            press_squash_count: 1.,
+            press_squash_speed: 1.,
+            press_wobble_enabled: false,
+            press_wobble_count: 1.,
+            press_wobble_speed: 1.,
+            press_combo_speed: 1.,
+            press_random_enabled: false,
+            press_random_count_enabled: false,
+            click_through: false,
+            follow_mouse: false,
+            follow_mouse_interval_ms: 16.,
+            auto_peek_enabled: false,
+            peek_visible_pixels: 72.,
+            peek_trigger_distance: 48.,
+            proximity_reaction_enabled: true,
+            proximity_reaction_distance: 180.,
+            proximity_reaction_amplitude: 100.,
+            proximity_reaction_mode: crate::proximity::Mode::default(),
+            mirrored: false,
+            mirror_on_move: false,
+            avatar_path: None,
+            avatar_import_mode: AvatarMode::default(),
+            speech_background_image: None,
+            speech_font_path: None,
+            speech_font_name: String::new(),
+            speech_font_family: crate::font::DEFAULT_FAMILY.into(),
+            speech_enabled: true,
+            speech_always_visible: false,
+            speech_opacity: 0.93,
+            speech_background: "#2c1f3b".into(),
+            speech_text_color: "#ffffff".into(),
+            speech_width: 300.,
+            speech_height: 150.,
+            speech_text_x: 0.,
+            speech_text_y: 0.,
+            speech_size_locked: false,
+            speech_follow_pet: true,
+            speech_follow_offset: None,
+            speech_position_locked: false,
+            speech_x: 8,
+            speech_y: 80,
+            speech_interval_minutes: 8.,
+            custom_lines: Vec::new(),
+            press_squash_lines: Vec::new(),
+            focus_timer_enabled: true,
+            focus_duration_minutes: 25.,
+            break_duration_minutes: 5.,
+            focus_notify_windows: true,
+            focus_session: crate::focus::Session::default(),
+            recycle_drop_enabled: true,
+            recycle_drop_skip_confirmation: false,
+            wander_enabled: false,
+            idle_state_enabled: false,
+            idle_delay_seconds: 120.,
+            sleep_delay_seconds: 600.,
+            idle_snap_enabled: false,
+            idle_wake_on_input: true,
+            edge_snap_enabled: false,
+            edge_snap_distance: 24.,
+            drag_return_to_edge_enabled: false,
+            bottom_pinned: true,
+            x: None,
+            y: None,
+            settings_window_x: None,
+            settings_window_y: None,
+            settings_window_width: None,
+            settings_window_height: None,
+            settings_button_hidden: false,
+            launch_at_login: false,
+            other: BTreeMap::new(),
+        }
+    }
+}
+
+impl Settings {
+    pub(super) fn press_mode(&self) -> Option<crate::press_motion::Mode> {
+        use crate::press_motion::Mode;
+        self.press_effect_mode.or(
+            match (self.press_squash_enabled, self.press_wobble_enabled) {
+                (true, true) => Some(Mode::Combo),
+                (true, false) => Some(Mode::Squash),
+                (false, true) => Some(Mode::Wobble),
+                (false, false) => None,
+            },
+        )
+    }
+
+    pub(super) fn read(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path)?;
+        let mut settings: Self = serde_json::from_slice(&bytes)?;
+        settings.scale = settings.scale.clamp(0.15, 1.4);
+        settings.squash_strength = settings.squash_strength.clamp(0., 100.);
+        settings.press_squash_count = settings.press_squash_count.round().clamp(1., 10.);
+        settings.press_wobble_count = settings.press_wobble_count.round().clamp(1., 10.);
+        settings.press_squash_speed = settings.press_squash_speed.clamp(0.25, 3.);
+        settings.press_wobble_speed = settings.press_wobble_speed.clamp(0.25, 3.);
+        settings.press_combo_speed = settings.press_combo_speed.clamp(0.25, 3.);
+        settings.speech_opacity = settings.speech_opacity.clamp(0.35, 1.);
+        settings.speech_width = settings.speech_width.clamp(40., 414.);
+        settings.speech_height = settings.speech_height.clamp(28., 594.);
+        settings.speech_text_x = settings.speech_text_x.clamp(-80., 160.);
+        settings.speech_text_y = settings.speech_text_y.clamp(-50., 200.);
+        // Same bounds the Tauri sanitizer applied to the saved speech window origin.
+        settings.speech_x = settings.speech_x.clamp(-100_000, 100_000);
+        settings.speech_y = settings.speech_y.clamp(-100_000, 100_000);
+        settings.speech_interval_minutes = settings.speech_interval_minutes.clamp(1., 120.);
+        for (color, fallback) in [
+            (&mut settings.speech_background, "#2c1f3b"),
+            (&mut settings.speech_text_color, "#ffffff"),
+        ] {
+            if crate::speech_lines::rgb(color).is_none() {
+                *color = fallback.into();
+            }
+        }
+        crate::speech_lines::clean(&mut settings.custom_lines);
+        crate::speech_lines::clean(&mut settings.press_squash_lines);
+        settings.focus_duration_minutes = settings.focus_duration_minutes.clamp(5., 180.);
+        settings.break_duration_minutes = settings.break_duration_minutes.clamp(1., 60.);
+        settings.edge_snap_distance = settings.edge_snap_distance.clamp(0., 160.);
+        settings.follow_mouse_interval_ms = settings.follow_mouse_interval_ms.clamp(1., 100.);
+        settings.idle_delay_seconds = settings.idle_delay_seconds.clamp(30., 1800.);
+        settings.sleep_delay_seconds = settings.sleep_delay_seconds.clamp(60., 3600.);
+        settings.peek_visible_pixels = settings.peek_visible_pixels.clamp(24., 180.);
+        settings.peek_trigger_distance = settings.peek_trigger_distance.clamp(8., 240.);
+        settings.proximity_reaction_distance =
+            settings.proximity_reaction_distance.clamp(60., 480.);
+        settings.proximity_reaction_amplitude =
+            settings.proximity_reaction_amplitude.clamp(0., 500.);
+        if settings.follow_mouse {
+            settings.click_through = false;
+            settings.bottom_pinned = false;
+        }
+        for asset in [
+            &mut settings.avatar_path,
+            &mut settings.speech_background_image,
+            &mut settings.speech_font_path,
+        ] {
+            normalize_asset(asset)?;
+        }
+        settings.other.retain(|key, _| !key.starts_with("toolkit"));
+        Ok(settings)
+    }
+}
+
+/// The old sanitizer treated a blank asset value as "no asset" and decoded
+/// `file:///` URLs; a leftover `""` would otherwise read as an import that
+/// fails every load.
+fn normalize_asset(asset: &mut Option<PathBuf>) -> Result<()> {
+    let Some(path) = asset.as_mut() else {
+        return Ok(());
+    };
+    if path.to_string_lossy().trim().is_empty() {
+        *asset = None;
+        return Ok(());
+    }
+    if let Some(url) = path
+        .to_str()
+        .and_then(|value| value.strip_prefix("file:///"))
+    {
+        let mut remaining = url.as_bytes();
+        let mut bytes = Vec::with_capacity(remaining.len());
+        while let Some((&first, rest)) = remaining.split_first() {
+            let escape = first == b'%' && rest.len() >= 2;
+            let decoded = escape
+                .then(|| {
+                    std::str::from_utf8(&rest[..2])
+                        .ok()
+                        .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                })
+                .flatten();
+            if let Some(byte) = decoded {
+                bytes.push(byte);
+                remaining = &rest[2..];
+            } else {
+                bytes.push(first);
+                remaining = rest;
+            }
+        }
+        *path = PathBuf::from(String::from_utf8(bytes)?);
+    }
+    Ok(())
+}
+
+// Unique copies keep the previous settings backup usable after another import.
+pub fn import_asset<T>(
+    source: &Path,
+    directory: &Path,
+    extension: &str,
+    load: impl FnOnce(&Path) -> Result<T>,
+) -> Result<(T, PathBuf)> {
+    let mut input = File::open(source)?;
+    let metadata = input.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_ASSET_BYTES {
+        return Err("素材文件过大或不可用".into());
+    }
+    fs::create_dir_all(directory)?;
+    let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let path = directory.join(format!("asset-{time}.{extension}"));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    let copied = io::copy(&mut input, &mut file).and_then(|_| file.sync_all());
+    drop(file);
+    let result = copied.map_err(Into::into).and_then(|_| load(&path));
+    if result.is_err() {
+        if let Err(error) = fs::remove_file(&path) {
+            eprintln!("{}: {error}", path.display());
+        }
+    }
+    result.map(|asset| (asset, path))
+}
+
+pub struct Store {
+    pub settings: Settings,
+    pub dirty: bool,
+    pub recovered_from: Option<PathBuf>,
+    path: PathBuf,
+}
+
+impl Store {
+    pub fn asset_dir(&self) -> PathBuf {
+        let mut name = self.path.as_os_str().to_os_string();
+        name.push(".assets");
+        PathBuf::from(name)
+    }
+
+    pub fn backup_path(&self) -> PathBuf {
+        sibling(&self.path, ".bak")
+    }
+
+    pub fn open(path: PathBuf, import: Option<PathBuf>) -> Result<Self> {
+        if path.file_name().is_none() {
+            return Err("settings path must name a file".into());
+        }
+        let backup = sibling(&path, ".bak");
+        let mut dirty = false;
+        let mut recovered_from = None;
+        let settings = match Settings::read(&path) {
+            Ok(settings) if import.is_none() => settings,
+            Ok(_) => return Err(import_conflict(&path)),
+            Err(error) if missing(&error) || error.is::<serde_json::Error>() => {
+                match Settings::read(&backup) {
+                    Ok(_) if import.is_some() => return Err(import_conflict(&backup)),
+                    Ok(settings) => {
+                        write_settings(&path, &settings, false)?;
+                        recovered_from = Some(backup);
+                        settings
+                    }
+                    Err(backup_error) if missing(&error) && missing(&backup_error) => {
+                        match import {
+                            Some(source) => {
+                                dirty = true;
+                                Settings::read(&source)
+                                    .map_err(|error| format!("{}: {error}", source.display()))?
+                            }
+                            None => Settings::default(),
+                        }
+                    }
+                    Err(backup_error) => {
+                        return Err(format!(
+                            "{}: {error}；备份 {}: {backup_error}",
+                            path.display(),
+                            backup.display()
+                        )
+                        .into())
+                    }
+                }
+            }
+            Err(error) => return Err(format!("{}: {error}", path.display()).into()),
+        };
+        let mut store = Self {
+            settings,
+            dirty,
+            recovered_from,
+            path,
+        };
+        store.save()?;
+        Ok(store)
+    }
+
+    pub fn save(&mut self) -> Result<()> {
+        if !self.dirty {
+            return Ok(());
+        }
+        write_settings(&self.path, &self.settings, true)?;
+        self.dirty = false;
+        Ok(())
+    }
+}
+
+pub(super) fn settings_path(requested: Option<PathBuf>, production: bool) -> Result<PathBuf> {
+    let roaming = PathBuf::from(env::var_os("APPDATA").ok_or("APPDATA is unavailable")?);
+    let legacy = roaming.join("com.tbji.desktop-pet/settings.json");
+    if production {
+        return Ok(legacy);
+    }
+    let Some(path) = requested else {
+        return Ok(roaming.join("com.tbji.desktop-pet.native/settings.json"));
+    };
+    let path = std::path::absolute(path)?;
+    if path
+        .as_os_str()
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&legacy.as_os_str().to_string_lossy())
+        || (path.is_file()
+            && legacy.is_file()
+            && fs::canonicalize(&path)? == fs::canonicalize(&legacy)?)
+    {
+        return Err("正式配置需要使用 --production 打开".into());
+    }
+    Ok(path)
+}
+
+fn import_conflict(path: &Path) -> Box<dyn std::error::Error> {
+    format!("{}: 请为导入指定一个新的原生设置文件", path.display()).into()
+}
+
+pub(super) fn missing(error: &Box<dyn std::error::Error>) -> bool {
+    error
+        .downcast_ref::<io::Error>()
+        .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+pub(super) fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_name().unwrap().to_os_string();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+fn write_settings(path: &Path, settings: &Settings, keep_previous: bool) -> Result<()> {
+    let write = || {
+        fs::create_dir_all(path.parent().unwrap())?;
+        let temp = sibling(path, ".tmp");
+        let mut file = File::create(&temp)?;
+        serde_json::to_writer_pretty(&mut file, settings)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        Settings::read(&temp)?;
+        let backup = keep_previous.then(|| sibling(path, ".bak"));
+        replace(path, &temp, backup.as_deref())?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    write().map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
+pub(super) fn replace(path: &Path, temp: &Path, backup: Option<&Path>) -> io::Result<()> {
+    if path.try_exists()? {
+        let target = absolute_wide(path);
+        let source = absolute_wide(temp);
+        let backup = backup.map(absolute_wide);
+        if unsafe {
+            ReplaceFileW(
+                target.as_ptr(),
+                source.as_ptr(),
+                backup.as_ref().map_or(ptr::null(), |value| value.as_ptr()),
+                0,
+                ptr::null(),
+                ptr::null(),
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    } else {
+        fs::rename(temp, path)?;
+    }
+    Ok(())
+}
+
+fn absolute_wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain([0]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = env::temp_dir().join(format!(
+                "tb-ji-config-{}-{name}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        fn settings(&self) -> PathBuf {
+            self.0.join("settings.json")
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn store(path: &Path) -> Result<Store> {
+        Store::open(path.to_path_buf(), None)
+    }
+
+    fn write(path: &Path, value: &Value) {
+        fs::write(path, serde_json::to_vec(value).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn folds_invalid_modes_and_blank_assets_like_the_old_sanitizer() {
+        let temp = Temp::new("modes");
+        let path = temp.settings();
+        write(
+            &path,
+            &json!({
+                "avatarImportMode": "auto",
+                "pressEffectMode": "spin",
+                "proximityReactionMode": "spin",
+                "avatarPath": "   ",
+                "speechFontPath": "",
+                "speechBackgroundImage": "file:///C:/Users/Test%20User/bg.png",
+            }),
+        );
+        let settings = Settings::read(&path).unwrap();
+        assert_eq!(settings.avatar_import_mode, AvatarMode::Transparent);
+        assert_eq!(
+            settings.press_effect_mode,
+            Some(crate::press_motion::Mode::Squash)
+        );
+        assert_eq!(
+            settings.proximity_reaction_mode,
+            crate::proximity::Mode::Look
+        );
+        assert_eq!(settings.avatar_path, None);
+        assert_eq!(settings.speech_font_path, None);
+        assert_eq!(
+            settings
+                .speech_background_image
+                .as_deref()
+                .and_then(Path::to_str),
+            Some("C:/Users/Test User/bg.png")
+        );
+    }
+
+    #[test]
+    fn keeps_valid_modes_and_asset_paths() {
+        let temp = Temp::new("valid");
+        let path = temp.settings();
+        write(
+            &path,
+            &json!({
+                "avatarImportMode": "direct",
+                "pressEffectMode": "wobble",
+                "proximityReactionMode": "move",
+                "avatarPath": "C:\\pets\\cat.png",
+            }),
+        );
+        let settings = Settings::read(&path).unwrap();
+        assert_eq!(settings.avatar_import_mode, AvatarMode::Direct);
+        assert_eq!(
+            settings.press_effect_mode,
+            Some(crate::press_motion::Mode::Wobble)
+        );
+        assert_eq!(
+            settings.proximity_reaction_mode,
+            crate::proximity::Mode::Move
+        );
+        assert_eq!(
+            settings.avatar_path,
+            Some(PathBuf::from("C:\\pets\\cat.png"))
+        );
+    }
+
+    #[test]
+    fn missing_press_mode_still_follows_the_legacy_toggles() {
+        let temp = Temp::new("legacy-toggles");
+        let path = temp.settings();
+        write(
+            &path,
+            &json!({"pressSquashEnabled": false, "pressWobbleEnabled": true}),
+        );
+        let settings = Settings::read(&path).unwrap();
+        assert_eq!(settings.press_effect_mode, None);
+        assert_eq!(
+            settings.press_mode(),
+            Some(crate::press_motion::Mode::Wobble)
+        );
+    }
+
+    #[test]
+    fn reads_an_unrecognised_primary_instead_of_the_backup() {
+        let temp = Temp::new("primary");
+        let path = temp.settings();
+        write(
+            &path,
+            &json!({
+                "avatarImportMode": "hacked",
+                "pressEffectMode": "spin",
+                "scale": 0.9,
+            }),
+        );
+        write(&sibling(&path, ".bak"), &json!({"scale": 1.3}));
+        let store = store(&path).unwrap();
+        assert_eq!(store.settings.scale, 0.9);
+        assert!(store.recovered_from.is_none());
+    }
+
+    #[test]
+    fn recovers_from_a_backup_only_when_the_primary_is_unreadable() {
+        let temp = Temp::new("recover");
+        let path = temp.settings();
+        fs::write(&path, b"{").unwrap();
+        let backup = sibling(&path, ".bak");
+        write(&backup, &json!({"scale": 1.3}));
+        let store = store(&path).unwrap();
+        assert_eq!(store.settings.scale, 1.3);
+        assert_eq!(store.recovered_from.as_deref(), Some(backup.as_path()));
+        // The recovery writes the backup's contents back as the primary.
+        let restored: Settings = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(restored.scale, 1.3);
+    }
+
+    #[test]
+    fn reports_both_files_when_primary_and_backup_are_corrupt() {
+        let temp = Temp::new("corrupt-both");
+        let path = temp.settings();
+        fs::write(&path, b"{").unwrap();
+        let backup = sibling(&path, ".bak");
+        fs::write(&backup, b"[").unwrap();
+        let message = store(&path).err().unwrap().to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(message.contains(&backup.display().to_string()), "{message}");
+    }
+
+    #[test]
+    fn reports_a_corrupt_primary_without_a_backup() {
+        let temp = Temp::new("corrupt-primary");
+        let path = temp.settings();
+        fs::write(&path, b"{").unwrap();
+        let message = store(&path).err().unwrap().to_string();
+        assert!(message.contains(&path.display().to_string()), "{message}");
+        assert!(
+            message.contains(&sibling(&path, ".bak").display().to_string()),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn keeps_existing_speech_position_settings_and_writes_tauri_keys() {
+        let temp = Temp::new("speech-position");
+        let path = temp.settings();
+        write(
+            &path,
+            &json!({
+                "speechFollowPet": false,
+                "speechPositionLocked": true,
+                "speechX": 278,
+                "speechY": 140,
+            }),
+        );
+        let settings = Settings::read(&path).unwrap();
+        assert!(!settings.speech_follow_pet);
+        assert_eq!(settings.speech_follow_offset, None);
+        assert!(settings.speech_position_locked);
+        assert_eq!(settings.speech_x, 278);
+        assert_eq!(settings.speech_y, 140);
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved["speechFollowPet"], json!(false));
+        assert!(saved.get("speechFollowOffset").is_none());
+        assert_eq!(saved["speechPositionLocked"], json!(true));
+        assert_eq!(saved["speechX"], json!(278));
+        assert_eq!(saved["speechY"], json!(140));
+
+        write(
+            &path,
+            &json!({
+                "speechFollowOffset": [-12.5, 3.75],
+            }),
+        );
+        let offset = Settings::read(&path).unwrap();
+        assert_eq!(offset.speech_follow_offset, Some([-12.5, 3.75]));
+        let saved = serde_json::to_value(&offset).unwrap();
+        assert_eq!(saved["speechFollowOffset"], json!([-12.5, 3.75]));
+
+        write(&path, &json!({"speechFollowOffset": [0, 0]}));
+        let zero = Settings::read(&path).unwrap();
+        assert_eq!(zero.speech_follow_offset, Some([0., 0.]));
+        let saved = serde_json::to_value(&zero).unwrap();
+        assert_eq!(saved["speechFollowOffset"], json!([0., 0.]));
+
+        write(&path, &json!({}));
+        let defaults = Settings::read(&path).unwrap();
+        assert!(defaults.speech_follow_pet);
+        assert_eq!(defaults.speech_follow_offset, None);
+        assert!(!defaults.speech_position_locked);
+        assert_eq!(defaults.speech_x, 8);
+        assert_eq!(defaults.speech_y, 80);
+    }
+
+    #[test]
+    fn migration_snapshot_skips_blank_asset_paths() {
+        let temp = Temp::new("capture");
+        let path = temp.settings();
+        write(
+            &path,
+            &json!({"avatarPath": "", "speechFontPath": "  ", "scale": 0.8}),
+        );
+        crate::migration::capture(&path).unwrap();
+        let snapshot = temp.0.join("before-native").join("settings.json");
+        let saved = Settings::read(&snapshot).unwrap();
+        assert_eq!(saved.scale, 0.8);
+        assert_eq!(saved.avatar_path, None);
+        assert_eq!(saved.speech_font_path, None);
+    }
+}
