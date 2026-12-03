@@ -128,6 +128,10 @@ impl Session {
         }
     }
 
+    fn cancel(self) -> Option<Self> {
+        (self.state != Phase::Idle).then(Self::default)
+    }
+
     fn apply(
         self,
         command: u32,
@@ -232,11 +236,7 @@ impl Pet {
             settings.focus_duration_minutes.round() as u64,
             settings.break_duration_minutes.round() as u64,
         ) {
-            self.update_focus(next);
-            if previous.state == Phase::Decision {
-                self.dirty = true;
-                self.apply_click_through()?;
-            }
+            self.transition_focus(previous, next)?;
             match id {
                 START | RESUME => {
                     self.say("专注开始，加油。", now, crate::speech::Priority::Notice)?
@@ -251,6 +251,34 @@ impl Pet {
             }
         }
         Ok(())
+    }
+
+    fn transition_focus(&mut self, previous: Session, next: Session) -> Result<()> {
+        self.update_focus(next);
+        if previous.state == Phase::Decision {
+            self.dirty = true;
+            self.apply_click_through()?;
+        }
+        Ok(())
+    }
+
+    /// Clears any saved focus session while the timer is disabled. Called when
+    /// the setting changes and at startup, so a session saved while the timer
+    /// was off cannot resume.
+    pub(super) fn cancel_disabled_focus(&mut self) -> Result<()> {
+        if self.store.settings.focus_timer_enabled {
+            return Ok(());
+        }
+        let previous = self.store.settings.focus_session;
+        if let Some(next) = previous.cancel() {
+            self.transition_focus(previous, next)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_focus_enabled(&mut self, enabled: bool) -> Result<()> {
+        self.store.settings.focus_timer_enabled = enabled;
+        self.cancel_disabled_focus()
     }
 
     fn update_focus(&mut self, session: Session) {
@@ -337,5 +365,31 @@ mod tests {
             Some(Session::default())
         );
         assert_eq!(Session::default().apply(START, NOW, false, 25, 5), None);
+    }
+
+    #[test]
+    fn cancel_clears_every_live_phase() {
+        let live = [
+            Session::timed(Phase::Focusing, NOW, 1_500),
+            Session {
+                state: Phase::Paused,
+                end_at: None,
+                remaining_seconds: 1_420,
+            },
+            Session::timed(Phase::Breaking, NOW, 300),
+            Session {
+                state: Phase::Decision,
+                ..Session::default()
+            },
+        ];
+        for session in live {
+            assert_eq!(
+                session.cancel(),
+                Some(Session::default()),
+                "{:?} should cancel to idle",
+                session.state
+            );
+        }
+        assert_eq!(Session::default().cancel(), None);
     }
 }

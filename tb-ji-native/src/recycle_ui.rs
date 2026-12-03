@@ -15,12 +15,15 @@ use windows_sys::Win32::{
 use crate::{font::DEFAULT_FAMILY, scene, window::Bitmap};
 
 const WIDTH: i32 = 300;
-const ASK_HEIGHT: i32 = 150;
+const ASK_HEIGHT: i32 = 166;
+const ASK_OVERFLOW_HEIGHT: i32 = 200;
 const RESULT_HEIGHT: i32 = 88;
+const RESULT_OVERFLOW_HEIGHT: i32 = 112;
 const PADDING: i32 = 14;
 const BUTTON_WIDTH: i32 = 84;
 const BUTTON_HEIGHT: i32 = 30;
 const GAP: i32 = 8;
+const ASK_SECONDS: u64 = 30;
 const RESULT_SECONDS: u64 = 5;
 const CARD: [u8; 4] = [69, 39, 48, 255];
 const BUTTON: [u8; 4] = [120, 72, 89, 255];
@@ -28,8 +31,15 @@ const ACCENT: [u8; 4] = [152, 94, 110, 255];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Stage {
-    Ask(u32),
-    Result { succeeded: u32, failed: u32 },
+    Ask {
+        count: usize,
+        overflow: usize,
+    },
+    Result {
+        succeeded: usize,
+        failed: usize,
+        overflow: usize,
+    },
 }
 
 /// The modeless recycle confirmation and its result card.
@@ -49,19 +59,26 @@ pub(super) struct Card {
 }
 
 impl Card {
-    pub(super) fn ask(&mut self, count: u32) {
-        self.stage = Some(Stage::Ask(count));
-        self.until = None;
+    pub(super) fn ask(&mut self, count: usize, overflow: usize, now: Instant) {
+        self.stage = Some(Stage::Ask { count, overflow });
+        self.until = Some(now + Duration::from_secs(ASK_SECONDS));
         self.built = None;
         self.image = None;
     }
 
     /// Result feedback is only used while the focus decision occupies the speech
     /// area; otherwise the usual speaking bubble reports the outcome.
-    pub(super) fn result(&mut self, succeeded: usize, failed: usize, now: Instant) {
+    pub(super) fn result(
+        &mut self,
+        succeeded: usize,
+        failed: usize,
+        overflow: usize,
+        now: Instant,
+    ) {
         self.stage = Some(Stage::Result {
-            succeeded: succeeded as u32,
-            failed: failed as u32,
+            succeeded,
+            failed,
+            overflow,
         });
         self.until = Some(now + Duration::from_secs(RESULT_SECONDS));
         self.built = None;
@@ -84,7 +101,7 @@ impl Card {
     }
 
     pub(super) fn pending(&self) -> bool {
-        matches!(self.stage, Some(Stage::Ask(_)))
+        matches!(self.stage, Some(Stage::Ask { .. }))
     }
 
     pub(super) fn next(&self) -> Option<Instant> {
@@ -119,7 +136,7 @@ impl Card {
         let bounds = place(body, area, width, height, dpi, focus);
         self.bounds = bounds;
         self.focus = focus;
-        if matches!(stage, Stage::Ask(_)) {
+        if matches!(stage, Stage::Ask { .. }) {
             let (cancel, confirm) = buttons(width, height, dpi);
             self.cancel = offset(cancel, bounds);
             self.confirm = offset(confirm, bounds);
@@ -139,7 +156,7 @@ impl Card {
         if self.focus.is_some_and(|rect| scene::contains(rect, point)) {
             return None;
         }
-        if !matches!(self.stage, Some(Stage::Ask(_))) {
+        if !matches!(self.stage, Some(Stage::Ask { .. })) {
             return None;
         }
         if scene::contains(self.cancel, point) {
@@ -154,8 +171,10 @@ impl Card {
 
 fn size(stage: Stage, area: RECT, dpi: u32) -> (i32, i32) {
     let height = match stage {
-        Stage::Ask(_) => ASK_HEIGHT,
-        Stage::Result { .. } => RESULT_HEIGHT,
+        Stage::Ask { overflow: 0, .. } => ASK_HEIGHT,
+        Stage::Ask { .. } => ASK_OVERFLOW_HEIGHT,
+        Stage::Result { overflow: 0, .. } => RESULT_HEIGHT,
+        Stage::Result { .. } => RESULT_OVERFLOW_HEIGHT,
     };
     (
         scene::physical(WIDTH, dpi)
@@ -264,6 +283,22 @@ fn fill(image: &mut Bitmap, bounds: RECT, color: [u8; 4]) {
     }
 }
 
+/// Confirmation preview: the accepted count, the per-batch limit (or the unique
+/// overflow beyond it), and the auto-cancel deadline.
+fn ask_detail(count: usize, overflow: usize) -> String {
+    let limit = if overflow == 0 {
+        format!("单次上限 {} 项。", crate::recycle::MAX_ITEMS)
+    } else {
+        format!(
+            "另有 {overflow} 个项目超出单次 {} 项上限，不会处理。",
+            crate::recycle::MAX_ITEMS
+        )
+    };
+    format!(
+        "将把 {count} 个项目送入 Windows 回收站。\n{limit}\n{ASK_SECONDS} 秒内未选择将自动取消。\n可从回收站还原。"
+    )
+}
+
 fn build(stage: Stage, width: i32, height: i32, dpi: u32) -> io::Result<Bitmap> {
     let mut image = Bitmap::new(width, height)?;
     image.pixels_mut().fill(CARD);
@@ -275,7 +310,7 @@ fn build(stage: Stage, width: i32, height: i32, dpi: u32) -> io::Result<Bitmap> 
         bottom: scene::physical(36, dpi),
     };
     match stage {
-        Stage::Ask(count) => {
+        Stage::Ask { count, overflow } => {
             let (cancel, confirm) = buttons(width, height, dpi);
             let detail = RECT {
                 left: padding,
@@ -294,7 +329,7 @@ fn build(stage: Stage, width: i32, height: i32, dpi: u32) -> io::Result<Bitmap> 
             draw(
                 &mut image,
                 detail,
-                &format!("将把 {count} 个项目送入 Windows 回收站。\n可从回收站还原。"),
+                &ask_detail(count, overflow),
                 DEFAULT_FAMILY,
                 scene::physical(13, dpi),
                 DT_LEFT | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
@@ -312,7 +347,11 @@ fn build(stage: Stage, width: i32, height: i32, dpi: u32) -> io::Result<Bitmap> 
                 )?;
             }
         }
-        Stage::Result { succeeded, failed } => {
+        Stage::Result {
+            succeeded,
+            failed,
+            overflow,
+        } => {
             let heading = if failed == 0 {
                 "回收完成"
             } else {
@@ -335,7 +374,7 @@ fn build(stage: Stage, width: i32, height: i32, dpi: u32) -> io::Result<Bitmap> 
             draw(
                 &mut image,
                 detail,
-                &crate::recycle::summary(succeeded as usize, failed as usize),
+                &crate::recycle::summary(succeeded, failed, overflow),
                 DEFAULT_FAMILY,
                 scene::physical(13, dpi),
                 DT_CENTER | DT_TOP | DT_WORDBREAK | DT_NOPREFIX,
@@ -463,7 +502,10 @@ mod tests {
     #[test]
     fn hit_maps_ask_buttons_and_ignores_result_card() {
         let mut card = Card {
-            stage: Some(Stage::Ask(2)),
+            stage: Some(Stage::Ask {
+                count: 2,
+                overflow: 0,
+            }),
             bounds: RECT {
                 left: 100,
                 top: 150,
@@ -501,15 +543,107 @@ mod tests {
         });
         assert_eq!(card.hit(POINT { x: 350, y: 215 }), None);
         card.focus = None;
-        card.result(1, 0, Instant::now());
+        card.result(1, 0, 0, Instant::now());
         assert_eq!(card.hit(POINT { x: 350, y: 215 }), None);
+    }
+
+    #[test]
+    fn confirmation_reports_unique_overflow_beyond_the_cap() {
+        assert_eq!(
+            ask_detail(30, 0),
+            "将把 30 个项目送入 Windows 回收站。\n单次上限 30 项。\n30 秒内未选择将自动取消。\n可从回收站还原。"
+        );
+        let detail = ask_detail(30, 5);
+        assert!(detail.contains("将把 30 个项目送入 Windows 回收站。"));
+        assert!(detail.contains("另有 5 个项目超出单次 30 项上限，不会处理。"));
+        assert!(detail.contains("30 秒内未选择将自动取消。"));
+        assert!(detail.ends_with("可从回收站还原。"));
+    }
+
+    #[test]
+    fn confirmation_auto_cancels_at_the_deadline() {
+        let now = Instant::now();
+        let mut card = Card::default();
+        card.ask(2, 0, now);
+        assert!(card.pending());
+        assert_eq!(card.next(), Some(now + Duration::from_secs(ASK_SECONDS)));
+        assert!(!card.expired(now + Duration::from_secs(ASK_SECONDS - 1)));
+        assert!(card.pending());
+        assert!(card.expired(now + Duration::from_secs(ASK_SECONDS)));
+        assert!(!card.pending());
+        assert!(!card.showing());
+        assert_eq!(card.next(), None);
+    }
+
+    #[test]
+    fn ask_card_keeps_clear_of_focus_before_the_deadline() {
+        let now = Instant::now();
+        let mut card = Card::default();
+        card.ask(2, 0, now);
+        let stage = Stage::Ask {
+            count: 2,
+            overflow: 0,
+        };
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let body = RECT {
+            left: 800,
+            top: 400,
+            right: 1100,
+            bottom: 700,
+        };
+        let focus = RECT {
+            left: 795,
+            top: 306,
+            right: 1105,
+            bottom: 388,
+        };
+        let (width, height) = size(stage, area, 96);
+        let bounds = place(body, area, width, height, 96, Some(focus));
+        assert!(!intersects(bounds, focus));
+        assert!(!card.expired(now + Duration::from_secs(ASK_SECONDS - 1)));
+        assert!(card.showing());
+    }
+
+    #[test]
+    fn overflow_stages_reserve_more_text_height() {
+        let area = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let plain = Stage::Ask {
+            count: 30,
+            overflow: 0,
+        };
+        let overflow = Stage::Ask {
+            count: 30,
+            overflow: 5,
+        };
+        assert!(size(overflow, area, 96).1 > size(plain, area, 96).1);
+        let plain = Stage::Result {
+            succeeded: 30,
+            failed: 0,
+            overflow: 0,
+        };
+        let overflow = Stage::Result {
+            succeeded: 30,
+            failed: 0,
+            overflow: 5,
+        };
+        assert!(size(overflow, area, 96).1 > size(plain, area, 96).1);
     }
 
     #[test]
     fn result_card_expires_on_its_deadline() {
         let now = Instant::now();
         let mut card = Card::default();
-        card.result(2, 0, now);
+        card.result(2, 0, 0, now);
         assert!(card.showing());
         assert!(!card.expired(now));
         assert!(card.expired(now + Duration::from_secs(RESULT_SECONDS + 1)));

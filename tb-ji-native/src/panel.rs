@@ -42,9 +42,10 @@ use windows_sys::Win32::{
 };
 
 use crate::{
-    config::{AvatarMode, Settings},
+    config::{AvatarMode, Settings, PRESS_COUNT_MAX},
     focus,
     scene::physical,
+    video::Frame,
     wander::{DURATIONS, MODES},
     window,
 };
@@ -62,6 +63,7 @@ const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS
 const EX_STYLE: u32 = WS_EX_APPWINDOW;
 const CLOSE: i32 = IDOK;
 const TBM_GETPOS: u32 = WM_USER;
+const CB_GETDROPPEDSTATE: u32 = 0x0157;
 
 pub const SCALE: i32 = 10;
 pub const SQUASH: i32 = 11;
@@ -126,6 +128,8 @@ pub const RETURN_EDGE: i32 = 105;
 pub const SPEECH_INTERVAL: i32 = 106;
 pub const CUSTOM_LINES: i32 = 107;
 pub const CLICK_LINES: i32 = 108;
+const CUSTOM_LINES_STATUS: i32 = 149;
+const CLICK_LINES_STATUS: i32 = 150;
 pub const SPEECH_WIDTH: i32 = 109;
 pub const SPEECH_HEIGHT: i32 = 117;
 pub const SPEECH_X: i32 = 118;
@@ -167,6 +171,11 @@ const WANDER_COMBOS: [(i32, &str); 3] = [
     (WANDER_EDGE, "边缘行为"),
     (WANDER_DURATION, "连续运行时长"),
 ];
+const OTHER_COMBOS: [(i32, &str); 3] = [
+    (PROXIMITY_MODE, "反应方式"),
+    (PRESS_MODE, "按压模式"),
+    (SPEECH_FONT, "系统字体"),
+];
 
 const MEDIA_BUTTONS: [(i32, &str); 6] = [
     (AVATAR_OPEN, "导入头像"),
@@ -206,8 +215,10 @@ const CHECKBOXES: [(i32, &str); 27] = [
     (SPEECH_FOLLOW, "对话框跟随角色"),
     (SPEECH_POSITION_LOCK, "锁定对话框位置"),
 ];
+const SCALE_MIN: i32 = 30;
+const SCALE_MAX: i32 = 140;
 const SLIDERS: [(i32, &str, i32, i32); 23] = [
-    (SCALE, "角色大小", 15, 140),
+    (SCALE, "角色大小", SCALE_MIN, SCALE_MAX),
     (SQUASH, "Q 弹强度", 0, 100),
     (OPACITY, "气泡不透明度", 35, 100),
     (FOCUS_MINUTES, "专注时长", 5, 180),
@@ -219,9 +230,9 @@ const SLIDERS: [(i32, &str, i32, i32); 23] = [
     (PROXIMITY_AMPLITUDE, "反应幅度", 0, 500),
     (IDLE_DELAY, "发呆等待时间", 30, 1800),
     (SLEEP_DELAY, "睡眠等待时间", 60, 3600),
-    (PRESS_SQUASH_COUNT, "Q 弹次数", 1, 10),
+    (PRESS_SQUASH_COUNT, "Q 弹次数", 1, PRESS_COUNT_MAX),
     (PRESS_SQUASH_SPEED, "Q 弹速率", 25, 300),
-    (PRESS_WOBBLE_COUNT, "不倒翁次数", 1, 10),
+    (PRESS_WOBBLE_COUNT, "不倒翁次数", 1, PRESS_COUNT_MAX),
     (PRESS_WOBBLE_SPEED, "不倒翁速率", 25, 300),
     (PRESS_COMBO_SPEED, "组合速率", 25, 300),
     (SNAP_DISTANCE, "吸附距离", 0, 160),
@@ -502,15 +513,14 @@ impl Panel {
                     | ES_WANTRETURN as u32,
             )?;
         }
+        for status in [CUSTOM_LINES_STATUS, CLICK_LINES_STATUS] {
+            panel.control(instance, "STATIC", "", status, 0)?;
+        }
         for id in [SPEECH_BACKGROUND, SPEECH_TEXT_COLOR] {
             panel.control(instance, "BUTTON", "", id, WS_TABSTOP)?;
         }
         panel.control(instance, "STATIC", "", MEDIA_STATUS, 0)?;
-        for (id, label) in WANDER_COMBOS.into_iter().chain([
-            (PROXIMITY_MODE, "反应方式"),
-            (PRESS_MODE, "按压模式"),
-            (SPEECH_FONT, "系统字体"),
-        ]) {
+        for (id, label) in WANDER_COMBOS.into_iter().chain(OTHER_COMBOS) {
             panel.control(instance, "STATIC", label, id + 100, 0)?;
             let combo = panel.control(
                 instance,
@@ -556,6 +566,8 @@ impl Panel {
         )?;
         panel.layout()?;
         panel.refresh(settings, allow_size);
+        panel.set_line_count(CUSTOM_LINES, settings.custom_lines.len(), 0);
+        panel.set_line_count(CLICK_LINES, settings.press_squash_lines.len(), 0);
         pages::show(hwnd, pages::WELCOME);
         unsafe {
             ShowWindow(hwnd, SW_SHOW);
@@ -682,27 +694,53 @@ impl Panel {
         );
     }
 
+    pub(super) fn preview_prepared(&self, id: u64, result: Result<Frame, String>) -> bool {
+        self.preview.borrow_mut().finish_still(id, result)
+    }
+
     pub(super) fn preview_frame_changed(&self) {
         self.preview.borrow_mut().frame_changed();
     }
 
     pub fn bring_to_front(&self) {
         unsafe {
+            if IsIconic(self.hwnd) != 0 {
+                ShowWindow(self.hwnd, SW_RESTORE);
+            }
             SetForegroundWindow(self.hwnd);
         }
+    }
+
+    fn open_dropdown(&self) -> Option<HWND> {
+        WANDER_COMBOS
+            .iter()
+            .chain(OTHER_COMBOS.iter())
+            .map(|(id, _)| self.item(*id))
+            .find(|combo| unsafe { SendMessageW(*combo, CB_GETDROPPEDSTATE, 0, 0) != 0 })
     }
 
     pub fn handles_keyboard(&self, message: &MSG) -> bool {
         unsafe {
             let inside = message.hwnd == self.hwnd || IsChild(self.hwnd, message.hwnd) != 0;
-            if message.message == WM_KEYDOWN && inside {
+            if message.message == WM_KEYDOWN {
                 if message.wParam == VK_ESCAPE as usize {
-                    PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
-                    return true;
+                    if let Some(combo) = self.open_dropdown() {
+                        if message.hwnd == combo || IsChild(combo, message.hwnd) != 0 {
+                            return false;
+                        }
+                        SendMessageW(combo, WM_KEYDOWN, message.wParam, message.lParam);
+                        return true;
+                    }
                 }
-                if message.wParam == VK_TAB as usize && GetKeyState(VK_CONTROL as i32) >= 0 {
-                    focus_tab(self.hwnd, GetKeyState(VK_SHIFT as i32) < 0);
-                    return true;
+                if inside {
+                    if message.wParam == VK_ESCAPE as usize {
+                        PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
+                        return true;
+                    }
+                    if message.wParam == VK_TAB as usize && GetKeyState(VK_CONTROL as i32) >= 0 {
+                        focus_tab(self.hwnd, GetKeyState(VK_SHIFT as i32) < 0);
+                        return true;
+                    }
                 }
             }
             IsDialogMessageW(self.hwnd, message) != 0
@@ -756,6 +794,7 @@ impl Panel {
             (SPEECH_X, settings.speech_text_x.round() as i32),
             (SPEECH_Y, settings.speech_text_y.round() as i32),
         ] {
+            let value = slider_value(id, value);
             let label = if id == SCALE && !allow_size {
                 "固定像素".to_owned()
             } else if matches!(id, FOCUS_MINUTES | BREAK_MINUTES | SPEECH_INTERVAL) {
@@ -957,7 +996,7 @@ impl Panel {
         background_busy: bool,
         status: &str,
     ) {
-        self.preview.borrow_mut().invalidate_assets();
+        self.preview.borrow_mut().update_assets(settings);
         self.refresh_materials(settings);
         unsafe {
             for id in [AVATAR_DIRECT, AVATAR_OPEN] {
@@ -1011,15 +1050,42 @@ impl Panel {
         }
     }
 
-    pub(super) fn lines(&self, field: i32) -> Vec<String> {
+    pub(super) fn read_line_edit(&self, field: i32) -> Vec<String> {
+        let text = self.text(field);
+        let (kept, over) = crate::speech_lines::limits(&text);
+        self.set_line_count(field, kept, over);
+        text.lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .take(kept)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    fn text(&self, field: i32) -> String {
         let control = self.item(field);
         let size = unsafe { GetWindowTextLengthW(control) } + 1;
         let mut units = vec![0; size as usize];
         let copied = unsafe { GetWindowTextW(control, units.as_mut_ptr(), size) };
-        let text = String::from_utf16_lossy(&units[..copied as usize]);
-        let mut lines = text.lines().map(str::to_owned).collect();
-        crate::speech_lines::clean(&mut lines);
-        lines
+        String::from_utf16_lossy(&units[..copied as usize])
+    }
+
+    fn set_line_count(&self, field: i32, kept: usize, over: usize) {
+        let status = if field == CUSTOM_LINES {
+            CUSTOM_LINES_STATUS
+        } else {
+            CLICK_LINES_STATUS
+        };
+        let cap = crate::speech_lines::MAX_LINES;
+        let message = if over == 0 {
+            format!("当前 {kept} 条（上限 {cap} 条）。")
+        } else {
+            format!(
+                "当前 {} 条：保留前 {cap} 条，{over} 条不会保存。",
+                kept + over
+            )
+        };
+        unsafe { SetWindowTextW(self.item(status), window::wide(&message).as_ptr()) };
     }
 
     pub(super) fn pick_color(&self, color: u32) -> io::Result<Option<String>> {
@@ -1089,6 +1155,15 @@ impl Drop for Panel {
     }
 }
 
+/// Saved scales below the slider minimum still use the 180 px character floor.
+fn slider_value(id: i32, value: i32) -> i32 {
+    if id == SCALE {
+        value.clamp(SCALE_MIN, SCALE_MAX)
+    } else {
+        value
+    }
+}
+
 fn layout_dpi(hwnd: HWND) -> u32 {
     let mut area = RECT::default();
     unsafe { GetClientRect(hwnd, &mut area) };
@@ -1152,5 +1227,35 @@ fn new_font(dpi: u32, size: i32, weight: i32) -> io::Result<Font> {
         Err(io::Error::last_os_error())
     } else {
         Ok(Font(font))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        slider_value, PRESS_COUNT_MAX, PRESS_SQUASH_COUNT, PRESS_WOBBLE_COUNT, SCALE, SCALE_MAX,
+        SCALE_MIN, SLIDERS, SQUASH,
+    };
+
+    #[test]
+    fn legacy_scale_values_display_at_the_new_slider_floor() {
+        for percent in 15..SCALE_MIN {
+            assert_eq!(slider_value(SCALE, percent), SCALE_MIN);
+        }
+        assert_eq!(slider_value(SCALE, 72), 72);
+        assert_eq!(slider_value(SCALE, SCALE_MAX + 10), SCALE_MAX);
+        assert_eq!(slider_value(SQUASH, 0), 0);
+    }
+
+    #[test]
+    fn manual_press_count_sliders_reach_twenty() {
+        for id in [PRESS_SQUASH_COUNT, PRESS_WOBBLE_COUNT] {
+            let (_, _, min, max) = SLIDERS
+                .into_iter()
+                .find(|(slider, ..)| *slider == id)
+                .expect("press count slider");
+            assert_eq!(min, 1);
+            assert_eq!(max, PRESS_COUNT_MAX);
+        }
     }
 }

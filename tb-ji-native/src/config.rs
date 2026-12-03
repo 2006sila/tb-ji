@@ -17,6 +17,10 @@ use crate::Result;
 
 pub const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Highest manually selectable Q-bounce or wobble repeat count. Random counts
+/// keep the archived renderer's `Math.floor(Math.random() * 10) + 1` bound.
+pub const PRESS_COUNT_MAX: i32 = 20;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AvatarMode {
@@ -245,8 +249,9 @@ impl Settings {
         let mut settings: Self = serde_json::from_slice(&bytes)?;
         settings.scale = settings.scale.clamp(0.15, 1.4);
         settings.squash_strength = settings.squash_strength.clamp(0., 100.);
-        settings.press_squash_count = settings.press_squash_count.round().clamp(1., 10.);
-        settings.press_wobble_count = settings.press_wobble_count.round().clamp(1., 10.);
+        let count_max = f64::from(PRESS_COUNT_MAX);
+        settings.press_squash_count = settings.press_squash_count.round().clamp(1., count_max);
+        settings.press_wobble_count = settings.press_wobble_count.round().clamp(1., count_max);
         settings.press_squash_speed = settings.press_squash_speed.clamp(0.25, 3.);
         settings.press_wobble_speed = settings.press_wobble_speed.clamp(0.25, 3.);
         settings.press_combo_speed = settings.press_combo_speed.clamp(0.25, 3.);
@@ -631,6 +636,27 @@ mod tests {
             settings.avatar_path,
             Some(PathBuf::from("C:\\pets\\cat.png"))
         );
+    }
+
+    #[test]
+    fn keeps_manual_press_counts_up_to_twenty() {
+        let temp = Temp::new("press-counts");
+        let path = temp.settings();
+        write(
+            &path,
+            &json!({"pressSquashCount": 15, "pressWobbleCount": 20}),
+        );
+        let settings = Settings::read(&path).unwrap();
+        assert_eq!(settings.press_squash_count, 15.);
+        assert_eq!(settings.press_wobble_count, 20.);
+
+        write(
+            &path,
+            &json!({"pressSquashCount": 21.4, "pressWobbleCount": 0.4}),
+        );
+        let clamped = Settings::read(&path).unwrap();
+        assert_eq!(clamped.press_squash_count, 20.);
+        assert_eq!(clamped.press_wobble_count, 1.);
     }
 
     #[test]

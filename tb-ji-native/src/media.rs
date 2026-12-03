@@ -6,6 +6,7 @@ use std::{
 };
 
 use image::RgbaImage;
+use serde_json::Value;
 use windows_sys::Win32::Graphics::Gdi::LOGFONTW;
 
 use crate::{
@@ -367,7 +368,9 @@ impl Pet {
 /// Removes app-owned imports that neither the persisted settings nor its
 /// backup or migration snapshot references. Call only after the settings write
 /// succeeded: the backup must keep pointing at the previous import, while
-/// anything older is safe to delete.
+/// anything older is safe to delete. Completed `before-native.<stamp>` archives
+/// only contribute the asset references they still record; they are not a
+/// restore source.
 pub(super) fn cleanup_imports(store: &Store) -> Result<()> {
     let directory = store.asset_dir();
     match fs::symlink_metadata(&directory) {
@@ -395,11 +398,10 @@ pub(super) fn cleanup_imports(store: &Store) -> Result<()> {
         }
     };
     let snapshots = snapshot_settings(&backup_path)?;
-    let mut keep = vec![&store.settings];
+    let mut live = vec![&store.settings];
     if let Some(backup) = &backup {
-        keep.push(backup);
+        live.push(backup);
     }
-    keep.extend(snapshots.iter());
     for entry in entries {
         let entry =
             entry.map_err(|error| format!("读取素材目录 {} 失败：{error}", directory.display()))?;
@@ -412,7 +414,7 @@ pub(super) fn cleanup_imports(store: &Store) -> Result<()> {
         if !is_import(&path) {
             continue;
         }
-        if keep.iter().any(|settings| references(settings, &path)) {
+        if live.iter().any(|settings| references(settings, &path)) || snapshots.retains(&path) {
             continue;
         }
         fs::remove_file(&path)
@@ -440,19 +442,19 @@ const SNAPSHOT_NESTED: &str = "native-before-rollback";
 const MAX_SNAPSHOT_SETTINGS: usize = 32;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
-fn snapshot_settings(backup_path: &Path) -> Result<Vec<Settings>> {
+fn snapshot_settings(backup_path: &Path) -> Result<SnapshotRefs> {
     let Some(parent) = backup_path
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
     else {
-        return Ok(Vec::new());
+        return Ok(SnapshotRefs::default());
     };
     let entries = match fs::read_dir(parent) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(SnapshotRefs::default()),
         Err(error) => return Err(format!("读取设置目录 {} 失败：{error}", parent.display()).into()),
     };
-    let mut found = Vec::new();
+    let mut found = SnapshotRefs::default();
     for entry in entries {
         let entry =
             entry.map_err(|error| format!("读取设置目录 {} 失败：{error}", parent.display()))?;
@@ -461,18 +463,23 @@ fn snapshot_settings(backup_path: &Path) -> Result<Vec<Settings>> {
         if !name.starts_with("before-native") {
             continue;
         }
+        // The bare `before-native` directory is the pending rollback state and
+        // must stay readable. Only a completed `before-native.<stamp>` archive
+        // is history: the rollback that renamed it already consumed it. Capture
+        // staging and unrelated `before-native*` names stay strict.
+        let archived = archived_snapshot(&name);
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path)
             .map_err(|error| format!("读取迁移快照 {} 失败：{error}", path.display()))?;
         if !plain_directory(&metadata) {
             return Err(format!("迁移快照 {} 不是普通目录，跳过清理", path.display()).into());
         }
-        collect_snapshot(&path, &mut found)?;
+        collect_snapshot(&path, archived, &mut found)?;
     }
     Ok(found)
 }
 
-fn collect_snapshot(directory: &Path, found: &mut Vec<Settings>) -> Result<()> {
+fn collect_snapshot(directory: &Path, archived: bool, found: &mut SnapshotRefs) -> Result<()> {
     for entry in fs::read_dir(directory)
         .map_err(|error| format!("读取迁移快照 {} 失败：{error}", directory.display()))?
     {
@@ -489,9 +496,9 @@ fn collect_snapshot(directory: &Path, found: &mut Vec<Settings>) -> Result<()> {
             {
                 return Err(format!("迁移快照包含未知目录 {}，跳过清理", path.display()).into());
             }
-            collect_snapshot_files(&path, found)?;
+            collect_snapshot_files(&path, archived, found)?;
         } else if plain_file(&metadata) {
-            push_settings(&path, found)?;
+            push_settings(&path, archived, found)?;
         } else {
             return Err(format!("迁移快照包含非普通条目 {}，跳过清理", path.display()).into());
         }
@@ -499,7 +506,11 @@ fn collect_snapshot(directory: &Path, found: &mut Vec<Settings>) -> Result<()> {
     Ok(())
 }
 
-fn collect_snapshot_files(directory: &Path, found: &mut Vec<Settings>) -> Result<()> {
+fn collect_snapshot_files(
+    directory: &Path,
+    archived: bool,
+    found: &mut SnapshotRefs,
+) -> Result<()> {
     for entry in fs::read_dir(directory)
         .map_err(|error| format!("读取迁移快照 {} 失败：{error}", directory.display()))?
     {
@@ -509,7 +520,7 @@ fn collect_snapshot_files(directory: &Path, found: &mut Vec<Settings>) -> Result
         let metadata = fs::symlink_metadata(&path)
             .map_err(|error| format!("读取迁移快照 {} 失败：{error}", path.display()))?;
         if plain_file(&metadata) {
-            push_settings(&path, found)?;
+            push_settings(&path, archived, found)?;
         } else {
             return Err(format!("迁移快照包含非普通条目 {}，跳过清理", path.display()).into());
         }
@@ -517,18 +528,104 @@ fn collect_snapshot_files(directory: &Path, found: &mut Vec<Settings>) -> Result
     Ok(())
 }
 
-fn push_settings(path: &Path, found: &mut Vec<Settings>) -> Result<()> {
+/// Asset references collected from migration snapshots. Active copies must
+/// deserialize as settings; archived copies only contribute the asset
+/// references they still record, so an invalid one can neither block cleanup
+/// nor let its imports be deleted.
+#[derive(Default)]
+struct SnapshotRefs {
+    /// Number of settings copies examined, bounded independently of how many
+    /// references each one yields.
+    copies: usize,
+    settings: Vec<Settings>,
+    /// Path strings read independently from an archived copy whose JSON is valid.
+    recovered: Vec<PathBuf>,
+    /// Raw bytes of archived copies that are not valid JSON; imports named in
+    /// them stay protected.
+    malformed: Vec<Vec<u8>>,
+}
+
+/// The persisted asset keys, independent of the `Settings` schema so a copy
+/// saved by another version still yields its references.
+const ASSET_KEYS: [&str; 3] = ["avatarPath", "speechBackgroundImage", "speechFontPath"];
+
+impl SnapshotRefs {
+    fn retains(&self, candidate: &Path) -> bool {
+        self.settings
+            .iter()
+            .any(|settings| references(settings, candidate))
+            || self
+                .recovered
+                .iter()
+                .any(|path| recovered_reference(path, candidate))
+            || self.malformed.iter().any(|raw| named_in(raw, candidate))
+    }
+
+    /// Reads an archived copy once. Valid JSON yields its asset fields without
+    /// requiring the current schema; malformed bytes keep every import name
+    /// still recognizable in them.
+    fn recover(&mut self, path: &Path) -> Result<()> {
+        let bytes = fs::read(path)
+            .map_err(|error| format!("读取迁移快照 {} 失败：{error}", path.display()))?;
+        match serde_json::from_slice::<Value>(&bytes) {
+            Ok(value) => {
+                self.recovered.extend(
+                    ASSET_KEYS
+                        .iter()
+                        .filter_map(|&key| value.get(key)?.as_str().map(PathBuf::from)),
+                );
+            }
+            Err(error) => {
+                eprintln!(
+                    "迁移快照 {} 无法解析，按其中记录的素材引用清理：{error}",
+                    path.display()
+                );
+                self.malformed.push(bytes);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn push_settings(path: &Path, archived: bool, found: &mut SnapshotRefs) -> Result<()> {
     if !is_settings_copy(path) {
         return Ok(());
     }
-    if found.len() >= MAX_SNAPSHOT_SETTINGS {
+    if found.copies >= MAX_SNAPSHOT_SETTINGS {
         return Err(format!("迁移快照设置数量异常：{}", path.display()).into());
     }
-    found.push(
+    found.copies += 1;
+    if archived {
+        return found.recover(path);
+    }
+    found.settings.push(
         Settings::read(path)
             .map_err(|error| format!("读取迁移快照 {} 失败：{error}", path.display()))?,
     );
     Ok(())
+}
+
+fn archived_snapshot(name: &str) -> bool {
+    name.strip_prefix("before-native.")
+        .is_some_and(|stamp| !stamp.is_empty() && stamp.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Import names carry a unique stamp, and archived legacy copies may store one
+/// as a `file:///` URL or under a previous profile root, so the file name is
+/// the part that still identifies the import. Keeping one extra file is safe;
+/// deleting a live import is not.
+fn recovered_reference(reference: &Path, candidate: &Path) -> bool {
+    reference == candidate || reference.file_name() == candidate.file_name()
+}
+
+fn named_in(raw: &[u8], candidate: &Path) -> bool {
+    candidate
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            raw.windows(name.len())
+                .any(|window| window == name.as_bytes())
+        })
 }
 
 fn plain_directory(metadata: &fs::Metadata) -> bool {
@@ -557,4 +654,143 @@ fn references(settings: &Settings, candidate: &Path) -> bool {
         path.as_path() == candidate
             || (path.exists() && fs::canonicalize(path).ok() == fs::canonicalize(candidate).ok())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::{
+        env,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir =
+                env::temp_dir().join(format!("tb-ji-media-{}-{name}-{stamp}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn store(temp: &Temp) -> (Store, PathBuf) {
+        let store = Store::open(temp.0.join("settings.json"), None).unwrap();
+        let directory = store.asset_dir();
+        fs::create_dir_all(&directory).unwrap();
+        (store, directory)
+    }
+
+    fn import(directory: &Path, name: &str) -> PathBuf {
+        let path = directory.join(name);
+        fs::write(&path, b"media").unwrap();
+        path
+    }
+
+    #[test]
+    fn corrupt_archived_snapshots_keep_their_imports_without_blocking_cleanup() {
+        let temp = Temp::new("archived");
+        let (store, assets) = store(&temp);
+        let valid = import(&assets, "asset-11.img");
+        let url = import(&assets, "asset-22.img");
+        let truncated = import(&assets, "asset-33.img");
+        let stale = import(&assets, "asset-44.img");
+        let archive = temp.0.join("before-native.1700000000000");
+        fs::create_dir(&archive).unwrap();
+        let history = archive.join(SNAPSHOT_NESTED);
+        fs::create_dir(&history).unwrap();
+        fs::write(
+            history.join("settings.json"),
+            serde_json::to_vec(&json!({ "avatarPath": valid.to_string_lossy() })).unwrap(),
+        )
+        .unwrap();
+        // Valid JSON that the current schema rejects, with a legacy `file:///`
+        // asset URL: fields are recovered independently of the schema.
+        fs::write(
+            archive.join("settings.json"),
+            serde_json::to_vec(&json!({
+                "scale": "huge",
+                "speechBackgroundImage": format!(
+                    "file:///{}",
+                    url.to_string_lossy().replace('\\', "/")
+                ),
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        // Not JSON at all, but the truncated tail still names its import.
+        fs::write(
+            archive.join("settings.json.bak"),
+            format!(r#"{{"speechFontPath": "{}"#, truncated.to_string_lossy()),
+        )
+        .unwrap();
+
+        cleanup_imports(&store).unwrap();
+
+        assert!(valid.exists(), "valid archived reference was deleted");
+        assert!(url.exists(), "file URL reference was deleted");
+        assert!(truncated.exists(), "malformed reference was deleted");
+        assert!(!stale.exists(), "unreferenced import survived");
+    }
+
+    #[test]
+    fn corrupt_pending_snapshot_still_blocks_cleanup() {
+        let temp = Temp::new("pending");
+        let (store, assets) = store(&temp);
+        let kept = import(&assets, "asset-11.img");
+        let snapshot = temp.0.join("before-native");
+        fs::create_dir(&snapshot).unwrap();
+        fs::write(snapshot.join("settings.json"), b"{\"avatarPath\": ").unwrap();
+
+        let error = cleanup_imports(&store).unwrap_err();
+        assert!(error.to_string().contains("读取迁移快照"), "{error}");
+        assert!(kept.exists());
+    }
+
+    #[test]
+    fn corrupt_pending_native_history_still_blocks_cleanup() {
+        let temp = Temp::new("history");
+        let (store, assets) = store(&temp);
+        let kept = import(&assets, "asset-11.img");
+        let snapshot = temp.0.join("before-native");
+        let history = snapshot.join(SNAPSHOT_NESTED);
+        fs::create_dir_all(&history).unwrap();
+        fs::write(snapshot.join("settings.json"), b"{}").unwrap();
+        fs::write(history.join("settings.json"), b"{\"scale\": ").unwrap();
+
+        let error = cleanup_imports(&store).unwrap_err();
+        assert!(error.to_string().contains("读取迁移快照"), "{error}");
+        assert!(kept.exists());
+    }
+
+    #[test]
+    fn non_archive_snapshot_names_still_require_readable_settings() {
+        for name in ["before-native.partial", "before-native-notes"] {
+            let temp = Temp::new("strict-name");
+            let (store, assets) = store(&temp);
+            let kept = import(&assets, "asset-11.img");
+            let snapshot = temp.0.join(name);
+            fs::create_dir(&snapshot).unwrap();
+            fs::write(snapshot.join("settings.json"), b"{\"scale\": ").unwrap();
+
+            let error = cleanup_imports(&store).unwrap_err();
+            assert!(
+                error.to_string().contains("读取迁移快照"),
+                "{name}: {error}"
+            );
+            assert!(kept.exists(), "{name}");
+        }
+    }
 }

@@ -7,6 +7,10 @@ use crate::{
 
 pub(super) const HOLD_DELAY: Duration = Duration::from_millis(140);
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// The archived renderer rolled `Math.floor(Math.random() * 10) + 1`, so random
+/// counts keep the 1–10 bound while manual counts reach
+/// [`crate::config::PRESS_COUNT_MAX`].
+const RANDOM_COUNT_MAX: u32 = 10;
 
 pub(super) struct Animation {
     sequence: Sequence,
@@ -31,8 +35,8 @@ impl Pet {
                 mode = Mode::ALL[roll(mode_roll, 3) as usize];
             }
             if settings.press_random_count_enabled {
-                squash_count = 1 + roll(squash_roll, 10);
-                wobble_count = 1 + roll(wobble_roll, 10);
+                squash_count = 1 + roll(squash_roll, RANDOM_COUNT_MAX);
+                wobble_count = 1 + roll(wobble_roll, RANDOM_COUNT_MAX);
             }
         }
         let sequence = Sequence::new(

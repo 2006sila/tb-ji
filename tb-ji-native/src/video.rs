@@ -46,7 +46,7 @@ pub struct Frame {
     pub duration: Duration,
 }
 
-pub(super) fn preview_frame(source: &Source, canvas: u32) -> Result<Frame, String> {
+fn preview_frame(source: &Source, canvas: u32) -> Result<Frame, String> {
     Decoder::open(source, true)?
         .read(canvas, Vec::new())?
         .ok_or_else(|| format!("{}: missing first frame", source.path.display()))
@@ -169,6 +169,7 @@ pub enum Request {
     Prepare(u64, Option<usize>, u32),
     Avatar(u64, ImageRequest, AvatarMode, u32),
     Background(u64, ImageRequest),
+    Preview(u64, Option<(PathBuf, AvatarMode)>),
     Accept(u64),
     Next(u64, u32, Vec<u8>),
     Clear,
@@ -179,6 +180,7 @@ pub enum Response {
     Prepared(u64, Result<Frame, String>),
     Avatar(u64, Result<PreparedAvatar, String>),
     Background(u64, Result<(image::RgbaImage, PathBuf), String>),
+    Preview(u64, Result<Frame, String>),
     Next(u64, Result<Option<Frame>, String>),
 }
 
@@ -238,6 +240,31 @@ impl Worker {
                         Request::Background(id, source) => {
                             Response::Background(id, source.load(images::background))
                         }
+                        Request::Preview(id, avatar) => {
+                            const CANVAS: u32 = 192;
+                            let result = match avatar {
+                                Some((path, mode)) => {
+                                    let preview =
+                                        Avatar::preview(&path, mode == AvatarMode::Direct, CANVAS)
+                                            .map_err(|error| {
+                                                format!("{}: {error}", path.display())
+                                            });
+                                    match preview {
+                                        Ok(frame) => Ok(frame),
+                                        // The desktop falls back to the catalog when a custom
+                                        // avatar is rejected. The settings preview must show the
+                                        // same static frame instead of staying blank, while the
+                                        // original rejection remains visible here.
+                                        Err(error) => {
+                                            eprintln!("头像预览：{error}");
+                                            preview_frame(&catalog.fallback, CANVAS)
+                                        }
+                                    }
+                                }
+                                None => preview_frame(&catalog.fallback, CANVAS),
+                            };
+                            Response::Preview(id, result)
+                        }
                         Request::Accept(id) => {
                             if prepared.as_ref().is_some_and(|(key, _)| *key == id) {
                                 active = prepared.take();
@@ -288,5 +315,128 @@ impl Drop for Worker {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        env, fs,
+        path::{Path, PathBuf},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use image::{Rgba, RgbaImage};
+
+    use super::*;
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir =
+                env::temp_dir().join(format!("tb-ji-video-{}-{name}-{stamp}", std::process::id()));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_png(path: &Path, pixels: RgbaImage) {
+        pixels.save(path).unwrap();
+    }
+
+    fn preview(worker: &Worker, id: u64, avatar: (PathBuf, AvatarMode)) -> Result<Frame, String> {
+        worker
+            .requests
+            .send(Request::Preview(id, Some(avatar)))
+            .unwrap();
+        match worker
+            .responses
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+        {
+            Response::Preview(reply, result) => {
+                assert_eq!(reply, id, "the preview reply must keep its request id");
+                result
+            }
+            _ => panic!("unexpected media response"),
+        }
+    }
+
+    #[test]
+    fn unusable_avatar_preview_falls_back_to_the_static_frame() {
+        let temp = Temp::new("preview-fallback");
+        let fallback = Source {
+            path: temp.0.join("fallback.png"),
+            canvas: [8, 8],
+            foot: [4, 4],
+        };
+        write_png(
+            &fallback.path,
+            RgbaImage::from_pixel(8, 8, Rgba([9, 8, 7, 255])),
+        );
+        let expected = preview_frame(&fallback, 192).unwrap();
+        let worker = Worker::start(
+            0,
+            Arc::new(Catalog {
+                actions: Vec::new(),
+                idle: 0,
+                fallback,
+            }),
+        )
+        .unwrap();
+
+        let frame = preview(&worker, 7, (temp.0.join("missing.png"), AvatarMode::Direct))
+            .expect("a rejected avatar must still produce the static preview");
+
+        assert_eq!(frame.canvas, 192);
+        assert_eq!(frame.pixels, expected.pixels);
+        assert_eq!(
+            (frame.pts, frame.duration),
+            (expected.pts, expected.duration)
+        );
+    }
+
+    #[test]
+    fn usable_avatar_preview_keeps_the_avatar_frame() {
+        let temp = Temp::new("preview-avatar");
+        let avatar = temp.0.join("avatar.png");
+        let mut pixels = RgbaImage::from_pixel(64, 64, Rgba([0, 0, 0, 0]));
+        pixels.put_pixel(32, 32, Rgba([200, 30, 40, 255]));
+        write_png(&avatar, pixels);
+        let expected = Avatar::open(&avatar, false, 192).unwrap().0;
+        let worker = Worker::start(
+            0,
+            Arc::new(Catalog {
+                actions: Vec::new(),
+                idle: 0,
+                fallback: Source {
+                    path: temp.0.join("fallback.png"),
+                    canvas: [8, 8],
+                    foot: [4, 4],
+                },
+            }),
+        )
+        .unwrap();
+
+        let frame = preview(&worker, 9, (avatar, AvatarMode::Transparent))
+            .expect("a usable avatar must preview");
+
+        assert_eq!(frame.canvas, expected.canvas);
+        assert_eq!(frame.pixels, expected.pixels);
+        assert_eq!(
+            (frame.pts, frame.duration),
+            (expected.pts, expected.duration)
+        );
     }
 }
