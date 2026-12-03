@@ -343,6 +343,21 @@ mod tests {
     }
 
     #[test]
+    fn manual_counts_play_every_repeat_up_to_twenty() {
+        let squash = Sequence::new(Mode::Squash, 1., 15, 0, 1., 1., 1.);
+        assert!(squash.pose(ms(15 * 330 - 1)).is_some());
+        assert!(squash.pose(ms(15 * 330)).is_none());
+
+        let wobble = Sequence::new(Mode::Wobble, 1., 0, 20, 1., 1., 1.);
+        assert!(wobble.pose(ms(20 * 720 - 1)).is_some());
+        assert!(wobble.pose(ms(20 * 720)).is_none());
+
+        let combo = Sequence::new(Mode::Combo, 1., 15, 20, 1., 1., 1.);
+        assert!(combo.pose(ms(15 * 900 + 5 * 720 - 1)).is_some());
+        assert!(combo.pose(ms(15 * 900 + 5 * 720)).is_none());
+    }
+
+    #[test]
     fn squash_keyframes_match_the_stylesheet() {
         let sequence = Sequence::new(Mode::Squash, 0.5, 1, 0, 1., 1., 1.);
         assert_pose(sequence.pose(Duration::ZERO), Pose::default());

@@ -25,8 +25,8 @@ pub(super) const LABELS: [(i32, &str); 11] = [
     (HEADING, ""),
     (PREVIEW_LABEL, "即时预览"),
     (AVATAR_GROUP, "角色图片"),
-    (AMBIENT_LABEL, "自定义随机台词（每行一条）"),
-    (CLICK_LABEL, "自定义点击台词（每行一条）"),
+    (AMBIENT_LABEL, "自定义随机台词（每行一条，最多 50 条）"),
+    (CLICK_LABEL, "自定义点击台词（每行一条，最多 50 条）"),
     (
         RECYCLE_NOTE,
         "把文件或文件夹拖到角色上，送入 Windows 回收站。",
@@ -216,10 +216,12 @@ const PAGES: [(&str, &[Placement]); 10] = [
         &[
             control(SPEECH, 185, 100, 286, 28),
             slider(SPEECH_INTERVAL, 185, 137, 286),
-            control(AMBIENT_LABEL, 185, 194, 286, 23),
-            control(CUSTOM_LINES, 185, 221, 286, 86),
-            control(CLICK_LABEL, 185, 321, 286, 23),
-            control(CLICK_LINES, 185, 348, 286, 91),
+            control(AMBIENT_LABEL, 185, 194, 286, 20),
+            control(CUSTOM_LINES, 185, 216, 286, 78),
+            control(CUSTOM_LINES_STATUS, 185, 296, 286, 28),
+            control(CLICK_LABEL, 185, 326, 286, 20),
+            control(CLICK_LINES, 185, 348, 286, 78),
+            control(CLICK_LINES_STATUS, 185, 428, 286, 28),
         ],
     ),
     (

@@ -16,7 +16,7 @@
 use std::borrow::Cow;
 
 /// Most custom lines kept, from `.slice(0, 50)`.
-const MAX_LINES: usize = 50;
+pub(super) const MAX_LINES: usize = 50;
 
 /// `DEFAULT_LINES`: what the pet says on its own when the user added none.
 const BUILT_IN_LINES: [&str; 6] = [
@@ -61,6 +61,17 @@ pub(super) fn clean(lines: &mut Vec<String>) {
     }
     lines.retain(|line| !line.is_empty());
     lines.truncate(MAX_LINES);
+}
+
+/// Counts what [`clean`] keeps from the editor text: non-empty trimmed
+/// lines, capped at [`MAX_LINES`]. Returns `(kept, dropped)` so the panel
+/// can warn before the cap silently discards part of an edit.
+///
+/// `str::lines` already ignores the `\r` of CRLF, so Windows line endings
+/// and lone `\n` count the same.
+pub(super) fn limits(text: &str) -> (usize, usize) {
+    let total = text.lines().filter(|line| !line.trim().is_empty()).count();
+    (total.min(MAX_LINES), total.saturating_sub(MAX_LINES))
 }
 
 /// Picks the line to speak: an owned copy from `lines` when the user has
@@ -123,6 +134,27 @@ mod tests {
         assert_eq!(list.len(), 50);
         assert_eq!(list.first().map(String::as_str), Some("line 0"));
         assert_eq!(list.last().map(String::as_str), Some("line 49"));
+    }
+
+    #[test]
+    fn limits_match_clean_for_blank_lines_and_crlf() {
+        for (text, kept, dropped) in [
+            ("", 0, 0),
+            ("\r\n\r\n  \r\n\t\n\u{3000}\r\n", 0, 0),
+            ("a\r\n\r\n  b  \n\t\nc", 3, 0),
+            (" a \r\n b\r\n\r\nc\n", 3, 0),
+        ] {
+            assert_eq!(limits(text), (kept, dropped), "{text:?}");
+        }
+        let fifty = (0..50).map(|index| index.to_string()).collect::<Vec<_>>();
+        let exact = fifty.join("\r\n");
+        assert_eq!(limits(&exact), (50, 0));
+        let over = format!("{exact}\r\n\r\n  \r\n50\n51");
+        assert_eq!(limits(&over), (50, 2));
+        let mut list = over.lines().map(str::to_owned).collect();
+        clean(&mut list);
+        assert_eq!(list.len(), limits(&over).0);
+        assert_eq!(list.last().map(String::as_str), Some("49"));
     }
 
     #[test]

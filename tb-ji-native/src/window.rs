@@ -1,10 +1,14 @@
 use std::{
+    cell::Cell,
     ffi::c_void,
     io, mem, ptr,
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    time::{Duration, Instant},
 };
 
 mod notifications;
+
+pub(crate) use notifications::remove_production_notification_shortcut;
 
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
@@ -50,6 +54,7 @@ pub const PIN: u32 = 19;
 
 const TRAY_ICON_ID: u32 = 1;
 const APP_ICON_ID: u16 = 1;
+const MENU_TIMER: usize = 1;
 /// `NOTIFYICON_VERSION_4` reports a keyboard activation as `NIN_KEYSELECT`,
 /// which `windows-sys` 0.61 does not bind.
 const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
@@ -57,6 +62,21 @@ const NIN_KEYSELECT: u32 = NIN_SELECT + 1;
 /// Explorer broadcasts this registered message after recreating the taskbar.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static DRAGGING: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    // The earliest focus or recycle deadline while the popup menu is open.
+    static MENU_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+/// Windows timer intervals are whole milliseconds, so round the wait up: a
+/// truncated millisecond would let the timer fire before the deadline and
+/// close the popup while the deadline has not passed yet.
+fn timer_interval(wait: Duration) -> u32 {
+    wait.as_micros().div_ceil(1_000).clamp(
+        u128::from(USER_TIMER_MINIMUM),
+        u128::from(USER_TIMER_MAXIMUM),
+    ) as u32
+}
 
 pub(super) fn tray_anchor(packed: LPARAM) -> POINT {
     POINT {
@@ -89,6 +109,21 @@ unsafe extern "system" fn window_proc(
     if message == WM_CLOSE {
         unsafe {
             PostQuitMessage(0);
+        }
+        return 0;
+    }
+    if message == WM_TIMER && wparam == MENU_TIMER {
+        if let Some(due) = MENU_DEADLINE.get() {
+            let now = Instant::now();
+            if now >= due {
+                unsafe { EndMenu() };
+            } else {
+                // A timer can be dispatched before its interval elapses. Wait
+                // out only the time actually left so the popup never closes
+                // early and the rearm does not restart the full interval.
+                let remaining = timer_interval(due.saturating_duration_since(now));
+                unsafe { SetTimer(hwnd, MENU_TIMER, remaining, None) };
+            }
         }
         return 0;
     }
@@ -141,7 +176,10 @@ unsafe extern "system" fn window_proc(
     if message == WM_TIMECHANGE
         || (message == WM_POWERBROADCAST && wparam == PBT_APMRESUMEAUTOMATIC as usize)
     {
-        // Wake the message loop to compare the saved focus deadline to the wall clock.
+        // Wake the message loop to re-evaluate the open menu's deadline.
+        if MENU_DEADLINE.get().is_some() {
+            unsafe { EndMenu() };
+        }
         unsafe {
             PostMessageW(hwnd, WM_NULL, 0, 0);
         }
@@ -342,11 +380,12 @@ impl Drop for Bitmap {
 
 pub struct Tray {
     icon: NOTIFYICONDATAW,
+    identity: notifications::Identity,
     notifier: Option<notifications::Notifier>,
 }
 
 impl Tray {
-    pub fn add(hwnd: HWND) -> Self {
+    pub fn add(hwnd: HWND, production: bool, settings: std::path::PathBuf) -> Self {
         let mut data: NOTIFYICONDATAW = unsafe { mem::zeroed() };
         data.cbSize = mem::size_of_val(&data) as u32;
         data.hWnd = hwnd;
@@ -359,6 +398,7 @@ impl Tray {
         }
         let mut tray = Self {
             icon: data,
+            identity: notifications::Identity::new(production, &settings),
             notifier: None,
         };
         if let Err(error) = tray.install() {
@@ -394,7 +434,7 @@ impl Tray {
     pub fn notify(&mut self, title: &str, message: &str) -> crate::Result<()> {
         let notifier = match self.notifier.take() {
             Some(notifier) => notifier,
-            None => notifications::Notifier::new()?,
+            None => notifications::Notifier::new(&self.identity)?,
         };
         let result = notifier.notify(title, message);
         self.notifier = Some(notifier);
@@ -456,10 +496,11 @@ pub fn menu<'a>(
     toggles: [bool; 9],
     actions: impl Iterator<Item = (u32, &'a str)>,
     focus: &[(u32, String, bool)],
-) -> u32 {
+    deadline: Option<Instant>,
+) -> io::Result<u32> {
     let popup = unsafe { CreatePopupMenu() };
     if popup.is_null() {
-        return 0;
+        return Err(io::Error::last_os_error());
     }
     let mut cursor = anchor.unwrap_or_default();
     let mut choice = 0;
@@ -513,6 +554,18 @@ pub fn menu<'a>(
                 AppendMenuW(popup, MF_STRING | flags, id as usize, wide(label).as_ptr());
             }
         }
+        if let Some(deadline) = deadline {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if unsafe { SetTimer(hwnd, MENU_TIMER, timer_interval(wait), None) } == 0 {
+                let error = io::Error::last_os_error();
+                unsafe { DestroyMenu(popup) };
+                return Err(error);
+            }
+            // TrackPopupMenu runs its own message loop. End it at the earliest
+            // focus or recycle deadline so the main loop can act on whichever
+            // expired and refresh the menu commands.
+            MENU_DEADLINE.set(Some(deadline));
+        }
         unsafe {
             SetForegroundWindow(hwnd);
             choice = TrackPopupMenu(
@@ -526,9 +579,33 @@ pub fn menu<'a>(
             ) as u32;
             PostMessageW(hwnd, WM_NULL, 0, 0);
         }
+        if deadline.is_some() {
+            MENU_DEADLINE.set(None);
+            unsafe { KillTimer(hwnd, MENU_TIMER) };
+        }
     }
     unsafe {
         DestroyMenu(popup);
     }
-    choice
+    Ok(choice)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timer_intervals_round_up_and_stay_within_limits() {
+        assert_eq!(
+            u128::from(timer_interval(Duration::ZERO)),
+            u128::from(USER_TIMER_MINIMUM)
+        );
+        assert_eq!(timer_interval(Duration::from_micros(10_001)), 11);
+        assert_eq!(
+            u128::from(timer_interval(Duration::from_millis(
+                u64::from(USER_TIMER_MAXIMUM) + 1
+            ))),
+            u128::from(USER_TIMER_MAXIMUM)
+        );
+    }
 }

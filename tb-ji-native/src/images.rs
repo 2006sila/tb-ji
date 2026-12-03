@@ -1,10 +1,14 @@
-use std::{collections::VecDeque, fs::File, io::BufReader, path::Path, time::Duration};
+use std::{
+    collections::VecDeque, fs::File, io::BufReader, iter::Peekable, path::Path, time::Duration,
+};
 
 use image::{
     codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder},
     imageops::{self, FilterType},
     AnimationDecoder, Frames, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage,
 };
+
+use image::Frame as DecodedFrame;
 
 use crate::{config::MAX_ASSET_BYTES, video::Frame, Result};
 
@@ -70,18 +74,38 @@ fn check_avatar_size((width, height): (u32, u32)) -> Result<()> {
 }
 
 pub struct Avatar {
-    frames: Frames<'static>,
+    frames: Peekable<Frames<'static>>,
     pts: i64,
 }
 
 impl Avatar {
     pub fn open(path: &Path, direct: bool, canvas: u32) -> Result<(Frame, Option<Self>)> {
+        Self::load(path, direct, canvas, true)
+    }
+
+    pub(super) fn preview(path: &Path, direct: bool, canvas: u32) -> Result<Frame> {
+        Self::load(path, direct, canvas, false).map(|(frame, _)| frame)
+    }
+
+    fn load(
+        path: &Path,
+        direct: bool,
+        canvas: u32,
+        for_playback: bool,
+    ) -> Result<(Frame, Option<Self>)> {
         let reader = reader(path)?;
         if direct {
             if let Some(frames) = animation(path, reader.format().unwrap())? {
+                let mut frames = frames.peekable();
+                let first = frames.next().transpose()?.ok_or("动图没有可用画面")?;
+                // A container that declares animation but yields a single frame is
+                // a still picture. Playback would otherwise reload and decode this
+                // file again on every frame. A pending decode error still counts as
+                // an animation: the first frame shows, then playback reports it.
+                let animated = for_playback && frames.peek().is_some();
                 let mut avatar = Self { frames, pts: 0 };
-                let frame = avatar.next(canvas, Vec::new())?.ok_or("动图没有可用画面")?;
-                return Ok((frame, Some(avatar)));
+                let frame = avatar.present(first, canvas, Vec::new());
+                return Ok((frame, animated.then_some(avatar)));
             }
         }
         let mut pixels = reader.decode()?.into_rgba8();
@@ -96,21 +120,19 @@ impl Avatar {
         Ok((render(pixels, canvas, Vec::new(), 0, Duration::ZERO), None))
     }
 
-    pub fn next(&mut self, canvas: u32, buffer: Vec<u8>) -> Result<Option<Frame>> {
-        let Some(frame) = self.frames.next().transpose()? else {
-            return Ok(None);
-        };
+    fn present(&mut self, frame: DecodedFrame, canvas: u32, buffer: Vec<u8>) -> Frame {
         let (num, den) = frame.delay().numer_denom_ms();
         let delay = Duration::from_micros((u64::from(num) * 1000 / u64::from(den)).max(20_000));
         let pts = self.pts;
         self.pts = pts.saturating_add(delay.as_micros() as i64);
-        Ok(Some(render(
-            frame.into_buffer(),
-            canvas,
-            buffer,
-            pts,
-            delay,
-        )))
+        render(frame.into_buffer(), canvas, buffer, pts, delay)
+    }
+
+    pub fn next(&mut self, canvas: u32, buffer: Vec<u8>) -> Result<Option<Frame>> {
+        let Some(frame) = self.frames.next().transpose()? else {
+            return Ok(None);
+        };
+        Ok(Some(self.present(frame, canvas, buffer)))
     }
 }
 
@@ -236,9 +258,105 @@ pub fn background(path: &Path) -> Result<RgbaImage> {
 
 #[cfg(test)]
 mod tests {
-    use image::Rgba;
+    use std::{
+        env, fs,
+        path::{Path, PathBuf},
+        time::{Duration, SystemTime, UNIX_EPOCH},
+    };
 
-    use super::remove_background;
+    use image::{codecs::gif::GifEncoder, Delay, Frame as DecodedFrame, Rgba, RgbaImage};
+
+    use super::{remove_background, Avatar};
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = env::temp_dir().join(format!(
+                "tb-ji-images-{}-{name}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn gif_frame(color: [u8; 4], delay_ms: u32) -> DecodedFrame {
+        DecodedFrame::from_parts(
+            RgbaImage::from_pixel(8, 8, Rgba(color)),
+            0,
+            0,
+            Delay::from_numer_denom_ms(delay_ms, 1),
+        )
+    }
+
+    fn write_gif(path: &Path, frames: Vec<DecodedFrame>) {
+        let mut bytes = Vec::new();
+        // The encoder writes the trailer when it drops at the end of the statement.
+        GifEncoder::new(&mut bytes).encode_frames(frames).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn single_frame_gif_opens_as_a_still() {
+        let temp = Temp::new("single");
+        let path = temp.0.join("single.gif");
+        write_gif(&path, vec![gif_frame([0, 200, 0, 255], 80)]);
+
+        let (frame, avatar) = Avatar::open(&path, true, 64).unwrap();
+
+        assert!(
+            avatar.is_none(),
+            "a one-frame GIF must not be scheduled as an animation"
+        );
+        assert_eq!((frame.pts, frame.duration), (0, Duration::from_millis(80)));
+        assert_eq!(frame.canvas, 64);
+    }
+
+    #[test]
+    fn multi_frame_gif_keeps_the_second_frame_for_playback() {
+        let temp = Temp::new("animated");
+        let path = temp.0.join("animated.gif");
+        write_gif(
+            &path,
+            vec![
+                gif_frame([0, 200, 0, 255], 80),
+                gif_frame([200, 0, 0, 255], 120),
+                gif_frame([0, 0, 200, 255], 40),
+            ],
+        );
+
+        let (first, animation) = Avatar::open(&path, true, 64).unwrap();
+        let mut animation = animation.expect("three frames are an animation");
+        assert_eq!((first.pts, first.duration), (0, Duration::from_millis(80)));
+        let preview = Avatar::preview(&path, true, 64).unwrap();
+        assert_eq!(preview.pixels, first.pixels);
+        assert_eq!(preview.duration, first.duration);
+
+        let second = animation.next(64, Vec::new()).unwrap().unwrap();
+        assert_eq!(
+            (second.pts, second.duration),
+            (80_000, Duration::from_millis(120))
+        );
+
+        let third = animation.next(64, Vec::new()).unwrap().unwrap();
+        assert_eq!(
+            (third.pts, third.duration),
+            (200_000, Duration::from_millis(40))
+        );
+
+        assert!(animation.next(64, Vec::new()).unwrap().is_none());
+    }
 
     #[test]
     fn inset_key_background_is_removed_even_with_transparent_corners() {

@@ -6,7 +6,8 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
         WindowsAndMessaging::{
-            GetWindowLongPtrW, GetWindowRect, GWL_EXSTYLE, GWL_STYLE, MINMAXINFO,
+            GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, IsIconic, IsZoomed, GWL_EXSTYLE,
+            GWL_STYLE, MINMAXINFO, WINDOWPLACEMENT,
         },
     },
 };
@@ -58,10 +59,47 @@ pub fn initial(
 }
 
 pub fn record(hwnd: HWND, settings: &mut Settings) -> io::Result<bool> {
-    let mut rect = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let rect = unsafe {
+        // An iconic window's GetWindowRect is its off-screen placeholder, and a
+        // maximized window's rect is the work area, so save the restored rect.
+        if IsIconic(hwnd) != 0 || IsZoomed(hwnd) != 0 {
+            let mut placement = WINDOWPLACEMENT {
+                length: mem::size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
+            if GetWindowPlacement(hwnd, &mut placement) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // Placement rects use workspace coordinates; the saved values are
+            // physical screen coordinates.
+            let mut rect = placement.rcNormalPosition;
+            // An iconic window still reports the monitor of its restored rect.
+            let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            if monitor.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let mut info = MONITORINFO {
+                cbSize: mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(monitor, &mut info) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let dx = info.rcWork.left - info.rcMonitor.left;
+            let dy = info.rcWork.top - info.rcMonitor.top;
+            rect.left += dx;
+            rect.right += dx;
+            rect.top += dy;
+            rect.bottom += dy;
+            rect
+        } else {
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            rect
+        }
+    };
     let width = (rect.right - rect.left) as f64;
     let height = (rect.bottom - rect.top) as f64;
     let changed = settings.settings_window_x != Some(rect.left)

@@ -156,6 +156,22 @@ impl Active {
         self.started + Duration::from_micros(frame.pts.saturating_sub(self.first_pts).max(0) as u64)
     }
 
+    /// Schedules a freshly decoded frame that is ready at `now`. A decoder that
+    /// fell at least one whole frame behind has its timeline rebased, so the
+    /// recovered frame is shown now instead of every later frame being dropped
+    /// as stale while the decoder keeps chasing the original clock.
+    fn record(&mut self, frame: &Frame, now: Instant) {
+        let due = self.due(frame);
+        if now.saturating_duration_since(due) >= frame.duration {
+            self.started = now;
+            self.first_pts = frame.pts;
+            self.last_due = now;
+        } else {
+            self.last_due = due;
+        }
+        self.last_duration = frame.duration;
+    }
+
     fn deadline(&self) -> Option<Instant> {
         if let Some(frame) = &self.next {
             Some(self.due(frame))
@@ -252,7 +268,9 @@ fn character_size(pixels: Option<u32>, scale: f64) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::character_size;
+    use std::time::{Duration, Instant};
+
+    use super::{character_size, Active, Frame};
 
     #[test]
     fn character_canvas_preserves_legacy_physical_dimensions() {
@@ -260,6 +278,61 @@ mod tests {
         assert_eq!(character_size(None, 0.72), 439);
         assert_eq!(character_size(None, 1.4), 854);
         assert_eq!(character_size(Some(64), 0.72), 64);
+    }
+
+    fn active(started: Instant, first_pts: i64) -> Active {
+        Active {
+            id: 0,
+            clip: None,
+            started,
+            first_pts,
+            last_due: started,
+            last_duration: Duration::ZERO,
+            next: None,
+            requested: false,
+            ended: false,
+        }
+    }
+
+    fn frame(pts: i64, millis: u64) -> Frame {
+        Frame {
+            pixels: Vec::new(),
+            canvas: 1,
+            pts,
+            duration: Duration::from_millis(millis),
+        }
+    }
+
+    #[test]
+    fn sustained_late_decoding_rebases_instead_of_starving() {
+        let now = Instant::now();
+        let mut active = active(now - Duration::from_millis(400), 0);
+        let late = frame(200_000, 50);
+        assert!(now.saturating_duration_since(active.due(&late)) >= late.duration);
+
+        active.record(&late, now);
+
+        assert_eq!(active.last_due, now);
+        assert_eq!((active.started, active.first_pts), (now, 200_000));
+        // The following frame waits its own 50 ms instead of inheriting the lag.
+        assert_eq!(
+            active.due(&frame(250_000, 50)),
+            now + Duration::from_millis(50)
+        );
+    }
+
+    #[test]
+    fn on_time_frames_keep_their_original_deadline() {
+        let started = Instant::now();
+        let mut active = active(started, 0);
+        let on_time = frame(100_000, 50);
+        let due = active.due(&on_time);
+
+        active.record(&on_time, due + Duration::from_millis(10));
+
+        assert_eq!((active.started, active.first_pts), (started, 0));
+        assert_eq!(active.last_due, due);
+        assert_eq!(active.last_duration, Duration::from_millis(50));
     }
 }
 
@@ -498,6 +571,11 @@ impl Pet {
                 }
                 Response::Avatar(id, result) => self.avatar_prepared(id, result)?,
                 Response::Background(id, result) => self.background_prepared(id, result)?,
+                Response::Preview(id, result) => {
+                    if let Some(panel) = &self.panel {
+                        self.dirty |= panel.preview_prepared(id, result);
+                    }
+                }
                 Response::Next(id, result) => {
                     let Some(active) = &mut self.active else {
                         continue;
@@ -572,13 +650,10 @@ impl Pet {
             return Ok(());
         }
         if let Some(mut frame) = active.next.take() {
-            active.last_due = due;
-            active.last_duration = frame.duration;
-            if now.saturating_duration_since(due) < frame.duration {
-                let (_, current) = self.displayed.as_mut().unwrap();
-                std::mem::swap(current, &mut frame);
-                self.dirty = true;
-            }
+            active.record(&frame, now);
+            let (_, current) = self.displayed.as_mut().unwrap();
+            std::mem::swap(current, &mut frame);
+            self.dirty = true;
             self.request_next(frame.pixels)?;
         } else if self.pending.is_none() && self.media.avatar_load.is_none() {
             if let Some(clip) = active.clip {
@@ -718,7 +793,7 @@ impl Pet {
             return Ok(());
         }
         if matches!(field, panel::CUSTOM_LINES | panel::CLICK_LINES) {
-            let lines = self.panel.as_ref().unwrap().lines(field);
+            let lines = self.panel.as_ref().unwrap().read_line_edit(field);
             let settings = &mut self.store.settings;
             let target = if field == panel::CUSTOM_LINES {
                 &mut settings.custom_lines
@@ -769,8 +844,14 @@ impl Pet {
             panel::PRESS_HOLD => settings.press_squash_hold = enabled,
             panel::PRESS_RANDOM => settings.press_random_enabled = enabled,
             panel::PRESS_RANDOM_COUNT => settings.press_random_count_enabled = enabled,
-            panel::PRESS_SQUASH_COUNT => settings.press_squash_count = value.clamp(1, 10) as f64,
-            panel::PRESS_WOBBLE_COUNT => settings.press_wobble_count = value.clamp(1, 10) as f64,
+            panel::PRESS_SQUASH_COUNT => {
+                settings.press_squash_count =
+                    value.clamp(1, config::PRESS_COUNT_MAX as isize) as f64
+            }
+            panel::PRESS_WOBBLE_COUNT => {
+                settings.press_wobble_count =
+                    value.clamp(1, config::PRESS_COUNT_MAX as isize) as f64
+            }
             panel::PRESS_SQUASH_SPEED => {
                 settings.press_squash_speed = value.clamp(25, 300) as f64 / 100.
             }
@@ -820,7 +901,7 @@ impl Pet {
             panel::SLEEP_DELAY => settings.sleep_delay_seconds = value.clamp(60, 3600) as f64,
             panel::IDLE_SNAP => settings.idle_snap_enabled = enabled,
             panel::IDLE_WAKE => settings.idle_wake_on_input = enabled,
-            panel::FOCUS_ENABLED => settings.focus_timer_enabled = enabled,
+            panel::FOCUS_ENABLED => self.set_focus_enabled(enabled)?,
             panel::FOCUS_NOTIFY => settings.focus_notify_windows = enabled,
             panel::FOCUS_MINUTES => settings.focus_duration_minutes = value.clamp(5, 180) as f64,
             panel::BREAK_MINUTES => settings.break_duration_minutes = value.clamp(1, 60) as f64,
@@ -1147,8 +1228,12 @@ impl Pet {
             },
         )?;
         if let Some((rect, bubble)) = bubble.filter(|_| !auto_place) {
-            self.floating_speech
-                .show(self.hwnd, bubble, rect, settings.speech_follow_pet)?;
+            self.floating_speech.show(
+                self.hwnd,
+                bubble,
+                rect,
+                settings.click_through || settings.speech_follow_pet,
+            )?;
         } else {
             self.floating_speech.hide();
         }
@@ -1361,7 +1446,19 @@ impl Pet {
         ];
         let settings = &self.store.settings;
         let focus = settings.focus_session.menu(settings.focus_timer_enabled);
-        let id = window::menu(self.hwnd, anchor, self.visible, toggles, choices, &focus);
+        let now = Instant::now();
+        let focus_deadline = settings.focus_session.wait(false).map(|wait| now + wait);
+        let recycle_deadline = self.recycle.next().filter(|_| self.recycle.pending());
+        let menu_deadline = focus_deadline.into_iter().chain(recycle_deadline).min();
+        let id = window::menu(
+            self.hwnd,
+            anchor,
+            self.visible,
+            toggles,
+            choices,
+            &focus,
+            menu_deadline,
+        )?;
         self.command(id)
     }
 
@@ -1454,13 +1551,9 @@ impl Pet {
             }
             WM_KEYDOWN if message.wParam == b'H' as usize => self.command(window::TOGGLE)?,
             WM_KEYDOWN
-                if message.wParam == VK_ESCAPE as usize && message.lParam & (1 << 30) == 0 =>
+                if self.recycle.pending()
+                    && matches!(message.wParam as u16, VK_ESCAPE | VK_RETURN) =>
             {
-                if !self.recycle_confirm(false)? {
-                    self.command(window::EXIT)?;
-                }
-            }
-            WM_KEYDOWN if message.wParam == VK_RETURN as usize && self.recycle.pending() => {
                 self.recycle_confirm(false)?;
             }
             WM_LBUTTONDOWN if self.drag.is_none() => {
@@ -1552,6 +1645,7 @@ impl Pet {
     }
 
     fn run(&mut self, wake: HANDLE) -> Result<()> {
+        self.cancel_disabled_focus()?;
         if let Some(path) = self.store.settings.speech_background_image.clone() {
             self.load_background(path, false)?;
         }
@@ -1647,8 +1741,11 @@ fn run() -> Result<()> {
         {
             return Err("--rollback 需要指定旧版 TB 姬 EXE".into());
         }
-        let archive =
-            migration::rollback(&path, |enabled| startup::sync_legacy(enabled, &executable))?;
+        let archive = migration::rollback(
+            &path,
+            |enabled| startup::sync_legacy(enabled, &executable),
+            window::remove_production_notification_shortcut,
+        )?;
         show_status(
             &format!("已恢复旧版配置。回退记录：{}", archive.display()),
             MB_ICONINFORMATION,
@@ -1659,6 +1756,7 @@ fn run() -> Result<()> {
     if options.production {
         migration::capture(&path)?;
     }
+    let notification_settings = path.clone();
     let mut store = Store::open(path, options.import_settings)?;
     if let Err(error) = media::cleanup_imports(&store) {
         eprintln!("清理过期素材失败：{error}");
@@ -1715,7 +1813,7 @@ fn run() -> Result<()> {
     let work_area = window::work_area(foot)?;
     let worker = Worker::start(hwnd as usize, Arc::clone(&catalog))?;
     let recycle = recycle::Receiver::register(hwnd)?;
-    let tray = window::Tray::add(hwnd);
+    let tray = window::Tray::add(hwnd, options.production, notification_settings);
     let mut pet = Pet {
         hwnd,
         tray,

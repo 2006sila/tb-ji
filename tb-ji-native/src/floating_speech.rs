@@ -93,6 +93,9 @@ impl FloatingSpeech {
         if self.click_through != click_through {
             window::set_click_through(self.hwnd, click_through)?;
             self.click_through = click_through;
+            if click_through {
+                self.cancel_drag();
+            }
         }
         if !self.repaint && self.origin == origin {
             return Ok(());
@@ -127,7 +130,11 @@ impl FloatingSpeech {
         area: RECT,
     ) -> io::Result<bool> {
         match message.message {
-            WM_LBUTTONDOWN if !settings.speech_follow_pet && !settings.speech_position_locked => {
+            WM_LBUTTONDOWN
+                if !settings.click_through
+                    && !settings.speech_follow_pet
+                    && !settings.speech_position_locked =>
+            {
                 if let Some((x, y)) = self.origin {
                     let cursor = cursor_position()?;
                     unsafe { SetCapture(self.hwnd) };

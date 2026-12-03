@@ -76,17 +76,28 @@ pub(super) fn backdrop(hwnd: HWND, dc: HDC) {
     }
 }
 
-pub(super) fn static_color(dc: HDC, control: HWND) -> HBRUSH {
-    let id = unsafe { GetDlgCtrlID(control) };
-    let (text, background) = match id {
+fn is_slider_value(id: i32) -> bool {
+    SLIDERS
+        .iter()
+        .chain(WANDER_SLIDERS.iter())
+        .any(|(slider, ..)| *slider + 200 == id)
+}
+
+fn static_colors(id: i32) -> (u32, u32) {
+    match id {
         pages::BRAND => (INK, SIDEBAR),
         pages::CAPTION => (MUTED, SIDEBAR),
         MEDIA_STATUS | pages::MATERIALS | pages::WELCOME_OVERVIEW | pages::WELCOME_HINT => {
             (MUTED, WHITE)
         }
-        200..=299 => (ACCENT, WHITE),
+        _ if is_slider_value(id) => (ACCENT, WHITE),
         _ => (INK, WHITE),
-    };
+    }
+}
+
+pub(super) fn static_color(dc: HDC, control: HWND) -> HBRUSH {
+    let id = unsafe { GetDlgCtrlID(control) };
+    let (text, background) = static_colors(id);
     unsafe {
         SetTextColor(dc, text);
         SetBkColor(dc, background);
@@ -137,6 +148,25 @@ pub(super) fn button(hwnd: HWND, draw: &DRAWITEMSTRUCT, id: i32) {
         SelectObject(dc, previous);
         if draw.itemState & ODS_FOCUS != 0 {
             DrawFocusRect(dc, &draw.rcItem);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slider_values_past_299_keep_the_accent_color() {
+        for id in [299, 300, 319] {
+            assert_eq!(static_colors(id), (ACCENT, WHITE));
+        }
+    }
+
+    #[test]
+    fn system_font_caption_and_slider_captions_use_dark_text() {
+        for id in [200, 214] {
+            assert_eq!(static_colors(id), (INK, WHITE));
         }
     }
 }
