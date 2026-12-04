@@ -27,6 +27,7 @@ pub(super) struct State {
     started: Option<Instant>,
     last_activity: Option<Instant>,
     edge: Option<Edge>,
+    manual_sleep: bool,
     input_unavailable: bool,
 }
 
@@ -78,6 +79,7 @@ impl Pet {
     }
 
     pub(super) fn reset_idle(&mut self, now: Instant) {
+        self.rest.manual_sleep = false;
         self.set_idle_phase(Phase::Awake, now);
         self.rest.next = None;
     }
@@ -86,6 +88,18 @@ impl Pet {
         if self.store.settings.idle_state_enabled {
             self.rest.last_activity = Some(now);
             self.reset_idle(now);
+        }
+    }
+
+    pub(super) fn toggle_sleep(&mut self, now: Instant) {
+        if self.rest.sleeping() {
+            self.wake_idle(now);
+        } else if self.visible
+            && self.store.settings.idle_state_enabled
+            && !self.store.settings.follow_mouse
+        {
+            self.rest.manual_sleep = true;
+            self.set_idle_phase(Phase::Sleeping, now);
         }
     }
 
@@ -112,8 +126,9 @@ impl Pet {
         let clip = *clip;
         if self.rest.next.is_none_or(|due| now >= due) {
             self.rest.next = Some(now + INPUT_POLL);
-            match input_elapsed() {
-                Ok(elapsed) => {
+            let sample = (!self.rest.manual_sleep).then(input_elapsed);
+            match sample {
+                Some(Ok(elapsed)) => {
                     self.rest.input_unavailable = false;
                     let elapsed = self
                         .rest
@@ -128,11 +143,11 @@ impl Pet {
                     );
                     self.set_idle_phase(phase, now);
                 }
-                Err(error) if !self.rest.input_unavailable => {
+                Some(Err(error)) if !self.rest.input_unavailable => {
                     self.rest.input_unavailable = true;
                     eprintln!("无法读取系统空闲时间：{error}");
                 }
-                Err(_) => {}
+                Some(Err(_)) | None => {}
             }
             let settings = &self.store.settings;
             if self.rest.sleeping() && settings.idle_snap_enabled && !settings.click_through {
@@ -144,7 +159,7 @@ impl Pet {
                 self.dirty = true;
             }
         }
-        let animated = self.rest.sleeping()
+        let animated = (self.rest.sleeping() && !self.sleep_video_on_screen())
             || (self.rest.resting() && self.media.avatar_showing && !self.desktop.peek.is_hidden());
         if animated {
             if self.rest.frame.is_none_or(|due| now >= due) {
@@ -157,7 +172,19 @@ impl Pet {
     }
 
     pub(super) fn idle_pose(&self, now: Instant) -> Option<Pose> {
-        if self.drag.is_some() || self.desktop.peek.is_hidden() {
+        if self.drag.is_some()
+            || self.desktop.peek.is_hidden()
+            || self.catalog.bindings.wander.is_some_and(|clip| {
+                self.held_clip_active(clip)
+                    && self
+                        .displayed
+                        .as_ref()
+                        .is_some_and(|(shown, _)| *shown == Some(clip))
+            })
+        {
+            return None;
+        }
+        if self.sleep_video_on_screen() {
             return None;
         }
         let (motion, start) = match self.rest.phase {

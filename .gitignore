@@ -5,6 +5,7 @@ tb-ji-native/target/
 settings.json
 settings.json.bak
 settings.json.assets/
+settings.json.actions/
 avatar*.png
 avatar*.jpg
 avatar*.jpeg

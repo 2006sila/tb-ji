@@ -11,6 +11,7 @@ use windows_sys::Win32::Graphics::Gdi::LOGFONTW;
 
 use crate::{
     config::{self, AvatarMode, Settings, Store},
+    file_picker::Operation,
     font::{Font, DEFAULT_FAMILY, IMPORTED_FAMILY},
     panel,
     scene::Bubble,
@@ -32,6 +33,7 @@ pub(super) struct Assets {
     pub(super) background: Option<RgbaImage>,
     font: Option<Font>,
     background_load: Option<(u64, bool)>,
+    pub(super) action_importing: bool,
     cleanup: bool,
     status: String,
 }
@@ -74,12 +76,19 @@ impl Pet {
                 .avatar_load
                 .as_ref()
                 .is_some_and(|load| load.change_settings);
+            let status = if self.action_ui.remove_pending.is_some() {
+                "移除选中的动作及其视频副本？"
+            } else {
+                &self.media.status
+            };
             panel.media_status(
                 &self.store.settings,
                 changing_avatar,
                 self.media.background_load.is_some(),
-                &self.media.status,
+                self.media.action_importing || self.action_ui.pack_busy(),
+                status,
             );
+            panel.action_busy(self.media.action_importing || self.action_ui.pack_busy());
         }
     }
 
@@ -90,6 +99,8 @@ impl Pet {
         copy: bool,
         change_settings: bool,
     ) -> Result<()> {
+        self.clear_action_request();
+        self.interrupt_sleep_action();
         self.generation += 1;
         let id = self.generation;
         self.pending = None;
@@ -299,19 +310,48 @@ impl Pet {
         }
     }
 
+    pub(super) fn action_imported(&mut self, result: Result<PathBuf, String>) {
+        self.media.action_importing = false;
+        let status = match result {
+            Ok(path) => {
+                self.catalog.add_imported(path);
+                let action = self.catalog.actions.last().unwrap();
+                let label = action.label.clone();
+                self.refresh_actions(Some(self.catalog.actions.len() - 1));
+                format!("已导入「{label}」，可从右键菜单播放。")
+            }
+            Err(error) => format!("导入动作视频失败：{error}"),
+        };
+        self.set_media_status(status);
+    }
+
+    pub(super) fn asset_picked(&mut self, field: i32, path: PathBuf) -> Result<()> {
+        match field {
+            panel::ACTION_IMPORT => {
+                self.worker
+                    .requests
+                    .send(Request::ImportAction(path, self.store.action_dir()))?;
+                self.media.action_importing = true;
+                self.set_media_status("正在导入动作视频…".into());
+            }
+            panel::AVATAR_OPEN => {
+                self.load_avatar(path, self.store.settings.avatar_import_mode, true, true)?;
+            }
+            panel::FONT_OPEN => self.import_font(&path)?,
+            panel::BACKGROUND_OPEN => self.load_background(path, true)?,
+            _ => unreachable!("unexpected asset selection"),
+        }
+        Ok(())
+    }
+
     pub(super) fn media_field(&mut self, field: i32, value: isize) -> Result<()> {
         match field {
+            panel::ACTION_IMPORT if !self.media.action_importing && !self.action_ui.pack_busy() => {
+                self.open_file_picker(Operation::Asset(field));
+            }
+            panel::ACTION_IMPORT => {}
             panel::AVATAR_OPEN | panel::BACKGROUND_OPEN | panel::FONT_OPEN => {
-                let dialog = self.panel.as_ref().unwrap().pick_asset(field);
-                match dialog {
-                    Ok(Some(path)) if field == panel::AVATAR_OPEN => {
-                        self.load_avatar(path, self.store.settings.avatar_import_mode, true, true)?
-                    }
-                    Ok(Some(path)) if field == panel::FONT_OPEN => self.import_font(&path)?,
-                    Ok(Some(path)) => self.load_background(path, true)?,
-                    Ok(None) => {}
-                    Err(error) => self.set_media_status(error.to_string()),
-                }
+                self.open_file_picker(Operation::Asset(field));
             }
             panel::AVATAR_DIRECT => {
                 let mode = if value != 0 {

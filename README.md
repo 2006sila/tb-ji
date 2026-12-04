@@ -6,8 +6,8 @@ Windows 10/11 x64 的本地桌面宠物。0.5 起使用 Rust 和 Win32 原生窗
 
 ## 下载与首次运行
 
-- 发布页：<https://github.com/2006sila/tb-ji/releases/tag/0.5.1>
-- Windows x64 便携包：<https://github.com/2006sila/tb-ji/releases/download/0.5.1/TB-Ji-Pet-Windows-x64-0.5.1.zip>
+- 发布页：<https://github.com/2006sila/tb-ji/releases/tag/0.5.2>
+- Windows x64 便携包：<https://github.com/2006sila/tb-ji/releases/download/0.5.2/TB-Ji-Pet-Windows-x64-0.5.2.zip>
 
 完整解压 ZIP，双击 `TB-Ji-Pet.exe`。不要把 EXE 单独移出目录：程序从 EXE 旁的 `assets\motion` 读取动作清单，并从同目录加载 FFmpeg DLL。
 
@@ -26,6 +26,10 @@ swscale-9.dll
 assets\motion\actions.json
 assets\motion\idle.webm
 assets\motion\idle.png
+assets\motion\wave.webm
+assets\motion\eat_in.webm
+assets\motion\eat.webm
+assets\motion\eat_out.webm
 使用说明.md
 LICENSE
 SHA256SUMS.txt
@@ -41,7 +45,7 @@ DLL 与 `assets` 必须和 EXE 保持相对位置。`idle.webm` 缺失时用同�
 - 左键点按触发按压反馈，拖动移动角色。可选 Q 弹、不倒翁、组合或关闭动画，支持长按压扁、随机模式和随机次数。手动次数可设为 1–20 次。
 - 角色、托盘右键菜单提供点播、隐藏、镜像、随机自言自语、贴底、贴边吸附和整窗鼠标穿透。穿透同时作用于角色和独立气泡，可从托盘菜单关闭。
 - 自动贴边半隐藏：吸附到工作区边缘后鼠标移开即收起，露出宽度和唤回距离以物理像素计；鼠标碰到露出部分或靠近边缘会唤回。
-- 鼠标跟随、看向/躲避/轻微移动三种靠近反应、松手吸附和回贴原边；拖拽落位后解除贴底并保存位置。
+- 鼠标跟随、看向/躲避/轻微移动三种靠近反应、松手吸附和回贴原边。拖拽落位后解除贴底并保存位置和吸附边，重开应用或播放不同尺寸的动作时仍保持同一条吸附边。
 - 自主巡游支持预设、自定义档位和旧版档位；发呆、睡眠、专注提示和拖入回收期间按规则暂停。
 - 逗猫棒模式、空闲发呆、睡眠贴边和系统输入唤醒；直接点角色也能唤醒。
 - 重复启动会唤出已有角色，并把已打开的设置窗带到前台。Explorer 重建任务栏后托盘图标会自动恢复。
@@ -64,7 +68,7 @@ DLL 与 `assets` 必须和 EXE 保持相对位置。`idle.webm` 缺失时用同�
 
 点击角色齿轮，或从角色、托盘右键菜单打开同一个 Win32 设置窗。设置窗有独立任务栏按钮，可从任务栏切回；用 Tab / Shift+Tab 浏览可见控件，Esc 关闭。窗口记住上次大小和位置，右侧即时预览角色与气泡。
 
-左侧有欢迎页和 10 个分类：外观、按压效果、对话框、桌面行为、空闲与睡眠、自主巡游、专注计时、文件回收、台词、系统。
+左侧有欢迎页和设置分类。「动作」页管理导入的视频、试播和动作包。
 
 - 头像支持 PNG、JPEG、WebP、GIF；默认导入会保留透明区或去除与边缘相连的纯色背景，勾选「保留原图」可循环播放 GIF、动态 WebP 和 APNG。
 - 气泡背景取图片首帧并按气泡尺寸居中裁切；字体支持 TTF、OTF、WOFF、WOFF2。
@@ -108,13 +112,81 @@ DLL 与 `assets` 必须和 EXE 保持相对位置。`idle.webm` 缺失时用同�
 
 ## 动作清单与素材
 
+动作页按顺序显示动作库、动作设置和动作预览。右上角可切换浅色或深色，设置会记住上次选用的主题。窄窗口自动调整卡片位置。
+
+「设置 → 动作」可直接选中内置的挥手和吃饭，预览并应用修改。内置动作的设置随当前配置保存。吃饭的后续动作默认是 `eat`，接着播放 `eat_out`。
+
+在「设置 → 动作」导入带透明通道的 VP9 WebM（最大 64 MiB）。首帧解码通过后，视频复制到当前配置旁的 `settings.json.actions`，动作立即出现在角色和托盘菜单。新动作默认只点播一次并回待机。同名文件需改名后再导入。
+
+- 选择动作即可试播。进度和时间随实际播放更新，预览支持棋盘格、白底、黑底和待机对照。可在保存前试播草稿，调整显示名、脚底坐标（0–1024）和比例（50%–150%），也可保留素材原有朝向。
+- 触发方式可设为菜单点播、点击、空闲、入睡、睡眠循环或醒来。点击和空闲动作按权重挑选，有其他候选时避开上次播放的动作。空闲触发最短间隔为 30 秒。
+- 睡眠只有入睡、循环、醒来各一段时会自动配套。配置多组时，用后继 ID 把入睡、循环、醒来显式串起来。优先使用完整的内置组，同类组按入睡动作 ID 排序并选第一组。唤醒时退出循环并播起身，起身播完后会接力到已设置的后续动作。入睡过程中唤醒则直接回待机。
+- 开启「空闲与睡眠」后，可在右键菜单选「睡觉」或「叫醒」，也可按空闲时长触发。
+- 「导出动作包」备份当前配置的导入视频和设置。超过单包 256 段或 512 MiB 时会自动分卷，第一卷使用选定文件名，后续依次加 `-002`、`-003` 等后缀。同目录已有同名编号卷时，请用新的文件名导出。恢复时用「导入动作包」依次打开同一次备份的各卷 `.tbjactions`。已有同名动作会保留，可在列表里移除导入副本。
+
+制作视频时，建议沿用内置待机的 640 × 640 构图，首尾回到对应衔接姿势，默认站姿脚底放在画面中线、离底约 24 像素。其他画幅按比例缩放、水平居中并贴底。
+
 `assets\motion\actions.json` 记录动作 ID、菜单标签、相对路径、源画布、脚底坐标和播放方式：
 
 - `loop`：自身循环，适合待机。
 - `once`：播完回到待机。
-- `next`：播放结束后接指定动作。
+- `next` 是 `once` 动作可选的后继 ID。填写后播完接指定动作。
 
-随包清单只包含已确认的待机片。点播素材缺失时保留当前画面；WebM 无法解码时从同目录加载 `idle.png`，并向 stderr 报告路径和原因。新动作只需把文件放进 `assets\motion` 并补充清单，不需要重新编译。
+内置点播包含挥手和吃饭。吃饭依次播放端碗、进食和放碗，菜单只显示入口。程序会在当前片段尾帧期间尝试解码已知后继片的首帧。手动点播可以抢占预解码，切换时保留上一张有效画面。
+
+### 接入睡眠、巡游、拖拽和工作完成素材
+
+把透明 VP9 WebM 放进清单所在目录，在 `actions` 里登记各段的 `id`、`label`、`path`、`canvas`、`foot` 和 `playback`，再用清单顶层的可选 `bindings` 按 ID 绑定。用 `--manifest <路径>` 可以试用另一份清单。每种绑定可独立省略，睡眠绑定填写完整三段。
+
+| `bindings` 字段 | 素材配置 | 播放时机 |
+| --- | --- | --- |
+| `sleep`，含 `start`、`loop`、`end` 三个 ID | 入睡和起身用 `once`，呼吸睡姿用 `loop`，三段都设 `hidden: true` | 使用「空闲与睡眠」的菜单或计时入口。循环中唤醒播放起身，入睡时打断直接回待机。当前配置中已配好的导入睡眠套组优先。 |
+| `wander` | `loop`，`hidden: true` | 巡游实际移动期间循环，停顿或取消后回待机。 |
+| `drag` | `loop`，`hidden: true` | 左键拖动超过移动阈值后循环，松手或失去鼠标捕获后回待机。 |
+| `work_done` | `once`，可设 `hidden: true` | 同一 Windows 用户的脚本调用 `--action-event work_done` 后播一次，并返回可查询的播放请求编号。 |
+
+每个绑定使用独立的动作 ID，不能指向待机。绑定动作的后继由程序控制，登记时将 `next` 留空。清单未设置某个绑定时，对应桌面功能继续使用原有表现。巡游和拖拽素材用可循环的姿势，统一脚点与画幅。沿用巡游速度和拖拽位移参数。
+
+例如，下面的 `bindings` 适用于已经在 `actions` 里登记了这六个 ID 的清单。
+
+```json
+{
+  "sleep": { "start": "sleep_in", "loop": "sleep_loop", "end": "sleep_out" },
+  "wander": "step",
+  "drag": "lift",
+  "work_done": "done"
+}
+```
+
+### 本地动作接口
+
+使用 `--action-server` 启动桌宠后，可从同一 Windows 用户用命令行查询和点播动作。接口使用本机命名管道。服务端和客户端如有 `--settings` 或 `--production`，需选择同一配置。
+
+```powershell
+.\TB-Ji-Pet.exe --action-server
+.\TB-Ji-Pet.exe --action-list
+.\TB-Ji-Pet.exe --action-play wave
+.\TB-Ji-Pet.exe --action-status 1
+.\TB-Ji-Pet.exe --action-event work_done
+```
+
+按 `--action-list` 返回的 ID 点播。`--action-play` 返回 JSON 请求编号，查询时使用该编号。状态为 `accepted`、`playing`、`ended`、`failed` 或 `cancelled`。状态针对请求指定的片段，片段接力会按清单继续。最近 64 笔请求保留在本次进程中。
+
+`--action-event work_done` 复用点播回执。未绑定返回 `event_unbound`，未知事件返回 `unknown_event`，默认角色隐藏或正在显示自定义头像时返回 `default_character_unavailable`。默认角色忙于其他动作或桌面交互时返回 `character_busy`，由调用方决定是否重发。
+
+### OMP 工作完成联动
+
+内置清单用挥手片提示工作完成。要在 OMP 启用，从源码仓库根目录运行下列 PowerShell 命令。先从托盘退出同配置的旧实例，确保新的桌宠实例开启了动作服务。
+
+```powershell
+$env:TBJI_EXE = (Resolve-Path '.\tb-ji-native\target\试用版\TB-Ji-Pet.exe').Path
+Start-Process -FilePath $env:TBJI_EXE -ArgumentList '--action-server'
+omp --extension ./.omp/extensions/tbji-work-done.js
+```
+
+使用其他便携目录时，把 `TBJI_EXE` 指到该目录的 `TB-Ji-Pet.exe`。若桌宠通过 `--settings` 指定了配置文件，在启动 OMP 前用 `TBJI_SETTINGS` 指定同一路径。
+
+主会话至少成功执行过一次工具，并在后台工作收尾后正常结束，才会发送一次完成事件。`todo`、`ask` 和 `wait` 不计为执行任务。OMP 状态栏和日志会显示播放编号与结果。角色忙时显示 `character_busy`，该次事件不重发。
 
 ## 验证范围
 
@@ -135,7 +207,7 @@ DLL 与 `assets` 必须和 EXE 保持相对位置。`idle.webm` 缺失时用同�
 
 ## 已知限制
 
-- 随包动作只有待机片，尚未附带吃饭、打招呼等点播成片。
+- 默认睡眠沿用内置桌面表现。导入配套的三段透明成片后可启用视频睡眠。
 - 本版按单屏场景验收；跨屏坐标逻辑存在，但混合缩放的多屏实机仍待验证。
 - 官方 ZIP 为免安装便携版，不提供自动更新或安装程序。
 - FFmpeg DLL 必须与 EXE 同目录；替换为其他版本前需自行验证 ABI 兼容性。

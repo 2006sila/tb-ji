@@ -63,6 +63,11 @@ Decoder *tbji_video_open(const char *path, int width, int height, int still,
     result = av_find_best_stream(video->format, AVMEDIA_TYPE_VIDEO, -1, -1, NULL, 0);
     if (result < 0) goto failed;
     video->stream = result;
+    if ((width == 0) != (height == 0)) {
+        snprintf(error, capacity, "source dimensions must be both zero or both positive");
+        tbji_video_close(video);
+        return NULL;
+    }
     video->source_width = width;
     video->source_height = height;
     video->still = still;
@@ -103,8 +108,26 @@ failed:
     return NULL;
 }
 
+int64_t tbji_video_duration(Decoder *video) {
+    AVStream *stream = video->format->streams[video->stream];
+    if (stream->duration > 0 && stream->time_base.den > 0) {
+        int64_t duration = av_rescale_q(stream->duration, stream->time_base, AV_TIME_BASE_Q);
+        if (duration > 0) return duration;
+    }
+    return video->format->duration > 0 ? video->format->duration : 0;
+}
+
 static int scale_frame(Decoder *video, int canvas, uint8_t *pixels, char *error, size_t capacity) {
     AVFrame *frame = video->frame;
+    if (video->source_width == 0 && video->source_height == 0) {
+        if (frame->width <= 0 || frame->height <= 0 || frame->width > 8192 || frame->height > 8192) {
+            snprintf(error, capacity, "frame is %dx%d, outside the 8192 pixel limit", frame->width,
+                frame->height);
+            return -1;
+        }
+        video->source_width = frame->width;
+        video->source_height = frame->height;
+    }
     if (frame->width != video->source_width || frame->height != video->source_height) {
         snprintf(error, capacity, "frame is %dx%d, manifest declares %dx%d", frame->width,
             frame->height, video->source_width, video->source_height);

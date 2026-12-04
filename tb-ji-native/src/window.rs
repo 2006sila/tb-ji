@@ -38,7 +38,8 @@ pub const TRAY_EVENT: u32 = WM_APP + 11;
 pub const TRAY_RESTORE: u32 = WM_APP + 12;
 pub const TRAY_TITLE: &str = "TB 姬桌宠";
 
-pub const ACTION_BASE: u32 = 100;
+// TrackPopupMenu returns the full command ID, separate from fixed pet commands.
+pub const ACTION_BASE: u32 = 0x1_0000;
 pub const TOGGLE: u32 = 2;
 pub const EXIT: u32 = 3;
 pub const CLICK_THROUGH: u32 = 4;
@@ -51,6 +52,7 @@ pub const FOLLOW: u32 = 10;
 pub const PEEK: u32 = 17;
 pub const PROXIMITY: u32 = 18;
 pub const PIN: u32 = 19;
+pub const SLEEP: u32 = 28;
 
 const TRAY_ICON_ID: u32 = 1;
 const APP_ICON_ID: u16 = 1;
@@ -494,7 +496,7 @@ pub fn menu<'a>(
     anchor: Option<POINT>,
     visible: bool,
     toggles: [bool; 9],
-    actions: impl Iterator<Item = (u32, &'a str)>,
+    actions: impl Iterator<Item = (u32, &'a str, bool)>,
     focus: &[(u32, String, bool)],
     deadline: Option<Instant>,
 ) -> io::Result<u32> {
@@ -510,14 +512,15 @@ pub fn menu<'a>(
         } else {
             "显示桌宠"
         };
-        let action_flags = if visible {
-            MF_STRING
-        } else {
-            MF_STRING | MF_GRAYED
-        };
-        for (id, label) in actions {
+        for (id, label, enabled) in actions {
+            let label = if label.contains('&') {
+                std::borrow::Cow::Owned(label.replace('&', "&&"))
+            } else {
+                std::borrow::Cow::Borrowed(label)
+            };
+            let flags = MF_STRING | if enabled { 0 } else { MF_GRAYED };
             unsafe {
-                AppendMenuW(popup, action_flags, id as usize, wide(label).as_ptr());
+                AppendMenuW(popup, flags, id as usize, wide(&label).as_ptr());
             }
         }
         for (id, label, enabled) in focus {

@@ -13,6 +13,54 @@
       "canvas": [640, 640],
       "foot": [320, 616],
       "playback": "loop"
+    },
+    {
+      "id": "wave",
+      "label": "挥手",
+      "path": "wave.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once"
+    },
+    {
+      "id": "eat_in",
+      "label": "吃饭",
+      "path": "eat_in.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "next": "eat"
+    },
+    {
+      "id": "eat",
+      "label": "进食",
+      "path": "eat.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "next": "eat_out",
+      "hidden": true
+    },
+    {
+      "id": "eat_out",
+      "label": "放碗",
+      "path": "eat_out.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "hidden": true
+    },
+    {
+      "id": "work_done_wave",
+      "label": "工作完成",
+      "path": "wave.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "hidden": true
     }
-  ]
+  ],
+  "bindings": {
+    "work_done": "work_done_wave"
+  }
 }

@@ -150,7 +150,9 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn motion_start(&self) -> Option<Instant> {
-        self.leg.as_ref().map(|leg| leg.start)
+        self.leg
+            .as_ref()
+            .and_then(|leg| (leg.from.x != leg.to.x || leg.from.y != leg.to.y).then_some(leg.start))
     }
 }
 
@@ -168,6 +170,11 @@ struct Run {
 impl Run {
     fn continues(&self, next: Instant) -> bool {
         self.profile.continuous && self.end.is_none_or(|end| next < end)
+    }
+
+    fn next_step(&self, now: Instant) -> Instant {
+        let next = now + STEP;
+        self.end.map_or(next, |end| next.min(end))
     }
 }
 
@@ -219,6 +226,7 @@ impl Pet {
 
     pub(super) fn wander_tick(&mut self, now: Instant) -> Result<()> {
         let clip = self.displayed.as_ref().map(|(clip, _)| *clip);
+        let wander_clip = self.catalog.bindings.wander;
         if !self.store.settings.wander_enabled
             || !self.visible
             || self.store.settings.click_through
@@ -230,9 +238,14 @@ impl Pet {
             || self.recycle.pending()
             || self.drop_count != 0
             || self.press.is_some()
-            || !clip.is_some_and(|clip| clip.is_none_or(|id| id == self.catalog.idle))
+            || !clip.is_some_and(|clip| {
+                clip.is_none_or(|id| id == self.catalog.idle || Some(id) == wander_clip)
+            })
         {
             self.cancel_wander();
+            return Ok(());
+        }
+        if wander_clip.is_some_and(|id| clip == Some(Some(id))) && self.wander.leg.is_none() {
             return Ok(());
         }
         if now < *self.wander.next.get_or_insert(now + FIRST_DELAY) {
@@ -242,8 +255,10 @@ impl Pet {
         let clip = clip.flatten();
         if let Some(leg) = &self.wander.leg {
             let run = self.wander.run.as_ref().unwrap();
-            let progress =
-                (now.duration_since(leg.start).as_secs_f64() / run.profile.movement as f64).min(1.);
+            let sampled_at = run.end.map_or(now, |end| now.min(end));
+            let progress = (sampled_at.duration_since(leg.start).as_secs_f64()
+                / run.profile.movement as f64)
+                .min(1.);
             let eased = 1. - (1. - progress).powi(3);
             let interpolate = |from, to| from + (f64::from(to - from) * eased).round() as i32;
             let foot = POINT {
@@ -252,11 +267,15 @@ impl Pet {
             };
             let pause_end = now + Duration::from_secs(run.profile.pause);
             let continues = run.continues(pause_end);
+            let deadline_reached = run.end.is_some_and(|end| now >= end);
+            let next_step = run.next_step(now);
             self.wander.moved |= foot.x != self.foot.x || foot.y != self.foot.y;
             self.move_to(foot)?;
             self.dirty = true;
-            if progress < 1. {
-                self.wander.next = Some(now + STEP);
+            if deadline_reached {
+                self.finish_wander(now);
+            } else if progress < 1. {
+                self.wander.next = Some(next_step);
             } else if continues {
                 self.wander.leg = None;
                 self.wander.next = Some(pause_end);
@@ -276,6 +295,9 @@ impl Pet {
             self.finish_wander(now);
             return Ok(());
         }
+        if self.store.settings.landed_edge.take().is_some() {
+            self.changed();
+        }
         if std::mem::take(&mut self.store.settings.bottom_pinned) {
             self.changed();
             if let Some(panel) = &self.panel {
@@ -292,6 +314,7 @@ impl Pet {
             }
         });
         let profile = run.profile;
+        let next_step = run.next_step(now);
         let (x, y, _) = sample();
         let displacement =
             |unit: f64| ((2. * unit - 1.) * f64::from(profile.distance)).round() as i32;
@@ -325,7 +348,7 @@ impl Pet {
             to,
         });
         self.dirty = true;
-        self.wander.next = Some(now + STEP);
+        self.wander.next = Some(next_step);
         Ok(())
     }
 

@@ -50,23 +50,26 @@ impl Edge {
         (-trigger..=trigger).contains(&gap) && (start - trigger..end + trigger).contains(&parallel)
     }
 
-    fn hide(self, body: RECT, work: RECT, visible: i32) -> POINT {
+    /// Slides the opaque silhouette out of the work area while leaving `visible` of
+    /// its pixels exposed. The silhouette, not the window rect, decides how much
+    /// shows, because every frame draws different transparent margins.
+    fn hide(self, silhouette: RECT, work: RECT, visible: i32) -> POINT {
         match self {
             Self::Left => POINT {
-                x: (work.left + visible - body.right).min(0),
+                x: (work.left + visible - silhouette.right).min(0),
                 y: 0,
             },
             Self::Right => POINT {
-                x: (work.right - visible - body.left).max(0),
+                x: (work.right - visible - silhouette.left).max(0),
                 y: 0,
             },
             Self::Top => POINT {
                 x: 0,
-                y: (work.top + visible - body.bottom).min(0),
+                y: (work.top + visible - silhouette.bottom).min(0),
             },
             Self::Bottom => POINT {
                 x: 0,
-                y: (work.bottom - visible - body.top).max(0),
+                y: (work.bottom - visible - silhouette.top).max(0),
             },
         }
     }
@@ -116,8 +119,8 @@ impl State {
         let projected = self
             .projection
             .as_ref()
-            .map(|projection| (projection.edge, projection.offset, projection.visible));
-        if let Some((edge, offset, last_visible)) = projected {
+            .map(|projection| (projection.edge, projection.visible));
+        if let Some((edge, last_visible)) = projected {
             // Proximity wakes regardless of width, before any reprojection.
             if edge.near(cursor, body, work, trigger) {
                 return self.reset(now);
@@ -125,20 +128,10 @@ impl State {
             if last_visible == visible {
                 return hit && self.reset(now);
             }
-            // A width change reprojects from the opaque body along the existing edge.
-            // The previously reported hit belongs to the old exposure and is ignored
-            // until the next tick measures the new one.
-            let next = edge.hide(visible_body(), work, visible);
-            if next.x == 0 && next.y == 0 {
-                return self.reset(now);
-            }
-            let moved = next.x != offset.x || next.y != offset.y;
-            self.projection = Some(Projection {
-                edge,
-                offset: next,
-                visible,
-            });
-            return moved;
+            // A width change recomputes the exposure from the current silhouette. The
+            // previously reported hit belongs to the old exposure and is ignored until
+            // the next tick measures the new one.
+            return self.refit(now, visible_body, work, visible);
         }
         if self.suppress_until.is_some_and(|deadline| now < deadline) {
             return false;
@@ -160,6 +153,34 @@ impl State {
         } else {
             false
         }
+    }
+
+    /// Recomputes a held projection from a new silhouette. A swapped animation frame
+    /// and a new exposure width both land here, so the strip always measures opaque
+    /// pixels instead of the window rect. Returns false without scanning while
+    /// nothing is hidden; clears the projection when the silhouette fits again.
+    pub(super) fn refit(
+        &mut self,
+        now: Instant,
+        visible_body: impl FnOnce() -> RECT,
+        work: RECT,
+        visible: i32,
+    ) -> bool {
+        let Some(projection) = self.projection.as_ref() else {
+            return false;
+        };
+        let edge = projection.edge;
+        let current = projection.offset;
+        let offset = edge.hide(visible_body(), work, visible);
+        if offset.x == 0 && offset.y == 0 {
+            return self.reset(now);
+        }
+        self.projection = Some(Projection {
+            edge,
+            offset,
+            visible,
+        });
+        offset.x != current.x || offset.y != current.y
     }
 }
 
@@ -510,5 +531,126 @@ mod tests {
             40
         ));
         assert!(!state.is_hidden());
+    }
+
+    #[test]
+    fn hidden_refit_tracks_a_new_silhouette_at_unchanged_width() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 600,
+            bottom: 400,
+        };
+        let body = RECT {
+            left: 0,
+            top: 90,
+            right: 100,
+            bottom: 190,
+        };
+        let away = POINT { x: 300, y: 300 };
+        let now = Instant::now();
+        let mut state = State::default();
+        // The window body never changes; each frame only redraws the opaque contour.
+        let first = RECT {
+            left: 0,
+            top: 90,
+            right: 80,
+            bottom: 190,
+        };
+        assert!(state.update(now, body, || first, work, Some((away, false)), 40, 8));
+        assert_eq!((state.offset().x, state.offset().y), (-40, 0));
+        // Exactly 40 opaque pixels remain exposed at the work edge.
+        assert_eq!(first.right + state.offset().x, 40);
+        // The next frame fills the window back up to its own right edge.
+        let second = RECT {
+            right: 100,
+            ..first
+        };
+        assert!(state.refit(now, || second, work, 40));
+        assert!(state.is_hidden());
+        assert_eq!((state.offset().x, state.offset().y), (-60, 0));
+        assert_eq!(second.right + state.offset().x, 40);
+        // A frame repeating the same contour keeps the projection untouched.
+        assert!(!state.refit(now, || second, work, 40));
+        assert_eq!((state.offset().x, state.offset().y), (-60, 0));
+        // The exposure width is unchanged, so the tick still never scans a frame.
+        assert!(!state.update(
+            now,
+            body,
+            || panic!("unchanged width rescans"),
+            work,
+            Some((away, false)),
+            40,
+            8
+        ));
+        assert!(state.is_hidden());
+
+        // The bottom edge measures the same strip from the top of the silhouette.
+        let body = RECT {
+            left: 200,
+            top: 300,
+            right: 300,
+            bottom: 400,
+        };
+        let mut state = State::default();
+        let first = RECT {
+            bottom: 380,
+            ..body
+        };
+        assert!(state.update(now, body, || first, work, Some((away, false)), 40, 8));
+        assert_eq!((state.offset().x, state.offset().y), (0, 60));
+        let second = RECT { top: 320, ..first };
+        assert!(state.refit(now, || second, work, 40));
+        assert_eq!((state.offset().x, state.offset().y), (0, 40));
+        assert_eq!(second.top + state.offset().y, work.bottom - 40);
+    }
+
+    #[test]
+    fn refit_clears_the_projection_when_the_silhouette_fits_again() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 600,
+            bottom: 400,
+        };
+        let body = RECT {
+            left: 0,
+            top: 90,
+            right: 100,
+            bottom: 190,
+        };
+        let away = POINT { x: 300, y: 300 };
+        let now = Instant::now();
+        let mut state = State::default();
+        assert!(state.update(now, body, || body, work, Some((away, false)), 40, 8));
+        assert_eq!(state.offset().x, -60);
+        // The frame shrank to a sliver narrower than the exposed strip, so nothing
+        // would stay hidden and the pet returns to its natural position.
+        let sliver = RECT { right: 20, ..body };
+        assert!(state.refit(now, || sliver, work, 40));
+        assert!(!state.is_hidden());
+        assert_eq!(state.offset().x, 0);
+        assert!(!state.update(
+            now,
+            body,
+            || panic!("still settling"),
+            work,
+            Some((away, false)),
+            40,
+            8
+        ));
+    }
+
+    #[test]
+    fn refit_without_a_projection_never_scans() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 600,
+            bottom: 400,
+        };
+        let now = Instant::now();
+        let mut state = State::default();
+        assert!(!state.refit(now, || panic!("awake refit scans"), work, 40));
     }
 }
