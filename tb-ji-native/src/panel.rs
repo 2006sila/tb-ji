@@ -5,38 +5,39 @@ mod geometry;
 #[path = "panel_pages.rs"]
 mod pages;
 #[path = "panel_preview.rs"]
-mod preview;
+pub(super) mod preview;
+#[path = "panel_thumbnails.rs"]
+mod thumbnails;
 
 use std::{
     cell::{Cell, RefCell},
-    ffi::OsString,
-    io, mem,
-    os::windows::ffi::OsStringExt,
-    path::PathBuf,
-    ptr,
+    io, mem, ptr,
     time::Instant,
 };
 
 use windows_sys::Win32::{
     Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::{CreateFontIndirectW, DeleteObject, InvalidateRect, HBRUSH, HFONT},
+    Graphics::Gdi::{
+        CreateFontIndirectW, DeleteObject, InvalidateRect, RedrawWindow, HBRUSH, HFONT,
+        RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE,
+    },
     System::{
         LibraryLoader::GetModuleHandleW,
-        SystemServices::{SS_OWNERDRAW, SS_RIGHT},
+        SystemServices::{SS_NOPREFIX, SS_OWNERDRAW, SS_RIGHT},
     },
     UI::{
         Controls::{
-            Dialogs::{
-                ChooseColorW, CommDlgExtendedError, GetOpenFileNameW, CC_FULLOPEN, CC_RGBINIT,
-                CHOOSECOLORW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
-                OPENFILENAMEW,
-            },
-            InitCommonControlsEx, DRAWITEMSTRUCT, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX,
-            TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN, TBS_NOTICKS,
+            Dialogs::{ChooseColorW, CommDlgExtendedError, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW},
+            InitCommonControlsEx, CDDS_PREPAINT, CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, EM_SETMARGINS,
+            ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, MEASUREITEMSTRUCT, NMCUSTOMDRAW, NMHDR,
+            NM_CUSTOMDRAW, ODT_BUTTON, ODT_COMBOBOX, TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN,
+            TBS_NOTICKS,
         },
+        HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
             EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_SHIFT, VK_TAB,
         },
+        Shell::SetWindowSubclass,
         WindowsAndMessaging::*,
     },
 };
@@ -44,6 +45,7 @@ use windows_sys::Win32::{
 use crate::{
     config::{AvatarMode, Settings, PRESS_COUNT_MAX},
     focus,
+    motion::{ActionOptions, Trigger},
     scene::physical,
     video::Frame,
     wander::{DURATIONS, MODES},
@@ -57,13 +59,18 @@ pub const CLOSE_REQUESTED: u32 = WM_APP + 7;
 pub const LAYOUT_CHANGED: u32 = WM_APP + 8;
 pub const BOUNDS_CHANGED: u32 = WM_APP + 9;
 pub const FOCUS_ACTION: u32 = WM_APP + 10;
-const WIDTH: i32 = 756;
-const HEIGHT: i32 = 482;
+pub const PAGE_REQUESTED: u32 = WM_APP + 13;
+const WIDTH: i32 = 960;
+const HEIGHT: i32 = 580;
 const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
-const EX_STYLE: u32 = WS_EX_APPWINDOW;
+const EX_STYLE: u32 = WS_EX_APPWINDOW | WS_EX_COMPOSITED;
 const CLOSE: i32 = IDOK;
+pub const THEME: i32 = 531;
 const TBM_GETPOS: u32 = WM_USER;
 const CB_GETDROPPEDSTATE: u32 = 0x0157;
+const EDIT_INSET_X: i32 = 5;
+const EDIT_INSET_Y: i32 = 2;
+const FIELD_HEIGHT: i32 = 22;
 
 pub const SCALE: i32 = 10;
 pub const SQUASH: i32 = 11;
@@ -84,6 +91,7 @@ pub const BACKGROUND_RESET: i32 = 33;
 const MEDIA_STATUS: i32 = 34;
 pub const FONT_OPEN: i32 = 35;
 pub const FONT_RESET: i32 = 36;
+pub const ACTION_IMPORT: i32 = 37;
 pub const FOCUS_ENABLED: i32 = 40;
 pub const FOCUS_NOTIFY: i32 = 41;
 pub const FOCUS_MINUTES: i32 = 42;
@@ -146,6 +154,60 @@ const FOCUS_BUTTONS: [i32; 3] = [126, 127, 128];
 pub const LAUNCH_AT_LOGIN: i32 = 129;
 const SYSTEM_STATUS: i32 = 130;
 
+pub const ACTION_PAGE: i32 = 500;
+pub const ACTION_SELECT: i32 = 501;
+pub const ACTION_PREVIEW: i32 = 502;
+pub const ACTION_APPLY: i32 = 503;
+pub const ACTION_PACK_IN: i32 = 504;
+pub const ACTION_PACK_OUT: i32 = 505;
+pub const ACTION_REMOVE: i32 = 506;
+pub const ACTION_BG: i32 = 507;
+pub const ACTION_REFERENCE: i32 = 508;
+pub const ACTION_PAGE_IMPORT: i32 = 509;
+const ACTION_ID: i32 = 510;
+const ACTION_LABEL: i32 = 511;
+const ACTION_FOOT_X: i32 = 512;
+const ACTION_FOOT_Y: i32 = 513;
+const ACTION_SCALE: i32 = 514;
+const ACTION_WEIGHT: i32 = 515;
+const ACTION_NO_MIRROR: i32 = 516;
+const ACTION_TRIGGER: i32 = 517;
+const ACTION_NEXT: i32 = 518;
+
+const ACTION_TRIGGERS: [(Trigger, &str); 6] = [
+    (Trigger::Manual, "手动"),
+    (Trigger::Click, "点击"),
+    (Trigger::Idle, "空闲"),
+    (Trigger::SleepStart, "入睡"),
+    (Trigger::SleepLoop, "睡眠循环"),
+    (Trigger::SleepEnd, "醒来"),
+];
+pub(super) const ACTION_BACKGROUNDS: [(i32, &str); 3] = [
+    (ACTION_BG, "棋盘格"),
+    (pages::ACTION_BG_WHITE, "白底"),
+    (pages::ACTION_BG_BLACK, "黑底"),
+];
+const ACTION_EDITS: [i32; 6] = [
+    ACTION_LABEL,
+    ACTION_FOOT_X,
+    ACTION_FOOT_Y,
+    ACTION_SCALE,
+    ACTION_WEIGHT,
+    ACTION_NEXT,
+];
+const ACTION_FIELDS: [i32; 10] = [
+    ACTION_LABEL,
+    ACTION_FOOT_X,
+    ACTION_FOOT_Y,
+    ACTION_SCALE,
+    ACTION_WEIGHT,
+    ACTION_TRIGGER,
+    ACTION_NEXT,
+    ACTION_NO_MIRROR,
+    ACTION_PREVIEW,
+    ACTION_APPLY,
+];
+
 pub(super) const SPEECH_FONTS: [(&str, &str); 6] = [
     ("Microsoft YaHei UI", "微软雅黑 UI"),
     ("Microsoft YaHei", "微软雅黑"),
@@ -177,13 +239,14 @@ const OTHER_COMBOS: [(i32, &str); 3] = [
     (SPEECH_FONT, "系统字体"),
 ];
 
-const MEDIA_BUTTONS: [(i32, &str); 6] = [
+const MEDIA_BUTTONS: [(i32, &str); 7] = [
     (AVATAR_OPEN, "导入头像"),
     (AVATAR_RESET, "恢复默认角色"),
     (BACKGROUND_OPEN, "导入气泡背景"),
     (BACKGROUND_RESET, "清除气泡背景"),
     (FONT_OPEN, "导入气泡字体"),
     (FONT_RESET, "恢复默认字体"),
+    (ACTION_IMPORT, "导入动作视频"),
 ];
 
 const CHECKBOXES: [(i32, &str); 27] = [
@@ -243,6 +306,10 @@ const SLIDERS: [(i32, &str, i32, i32); 23] = [
     (SPEECH_Y, "文字纵移", -50, 200),
 ];
 
+fn action_page(hwnd: HWND) -> bool {
+    unsafe { GetWindowLongPtrW(hwnd, 0) == ACTION_PAGE as isize }
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -256,7 +323,23 @@ unsafe extern "system" fn window_proc(
                 chrome::backdrop(hwnd, wparam as _);
                 1
             }
-            WM_CTLCOLORSTATIC => chrome::static_color(wparam as _, lparam as HWND) as isize,
+            WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => {
+                chrome::control_color(hwnd, wparam as _, lparam as HWND, message) as isize
+            }
+            WM_MEASUREITEM => {
+                let item = &mut *(lparam as *mut MEASUREITEMSTRUCT);
+                item.itemHeight = physical(24, layout_dpi(hwnd)) as u32;
+                1
+            }
+            WM_NOTIFY if (*(lparam as *const NMHDR)).code == NM_CUSTOMDRAW => {
+                let draw = &*(lparam as *const NMCUSTOMDRAW);
+                if draw.dwDrawStage == CDDS_PREPAINT && chrome::is_slider(draw.hdr.idFrom as i32) {
+                    chrome::slider(hwnd, draw.hdr.hwndFrom, draw.hdc);
+                    CDRF_SKIPDEFAULT as LRESULT
+                } else {
+                    0
+                }
+            }
             WM_DRAWITEM => {
                 let draw = &*(lparam as *const DRAWITEMSTRUCT);
                 let id = draw.CtlID as i32;
@@ -264,12 +347,29 @@ unsafe extern "system" fn window_proc(
                     let state =
                         GetWindowLongPtrW(draw.hwndItem, GWLP_USERDATA) as *const RefCell<Preview>;
                     if let Some(state) = state.as_ref() {
-                        state.borrow().paint(draw);
+                        let list = GetDlgItem(hwnd, ACTION_SELECT);
+                        let thumbnails =
+                            GetWindowLongPtrW(list, GWLP_USERDATA) as *const thumbnails::Thumbnails;
+                        state.borrow().paint(draw, hwnd, thumbnails.as_ref());
                     } else {
                         fill(draw.hDC, &draw.rcItem, PREVIEW_BG);
                     }
                     1
-                } else if id == CLOSE || pages::NAV.contains(&id) {
+                } else if id == ACTION_SELECT {
+                    let thumbnails = GetWindowLongPtrW(draw.hwndItem, GWLP_USERDATA)
+                        as *const thumbnails::Thumbnails;
+                    chrome::action_item(hwnd, draw, thumbnails.as_ref());
+                    1
+                } else if id == pages::ACTION_PROGRESS {
+                    chrome::action_progress(hwnd, draw);
+                    1
+                } else if id == ACTION_ID {
+                    chrome::action_badge(hwnd, draw);
+                    1
+                } else if draw.CtlType == ODT_COMBOBOX {
+                    chrome::combo(hwnd, draw);
+                    1
+                } else if draw.CtlType == ODT_BUTTON {
                     chrome::button(hwnd, draw, id);
                     1
                 } else {
@@ -329,10 +429,17 @@ unsafe extern "system" fn window_proc(
                 PostMessageW(owner, FIELD_CHANGED, wparam & 0xffff, 0);
                 0
             }
+            WM_COMMAND
+                if wparam & 0xffff == ACTION_SELECT as usize
+                    && wparam >> 16 == LBN_SELCHANGE as usize =>
+            {
+                PostMessageW(owner, FIELD_CHANGED, ACTION_SELECT as usize, 0);
+                0
+            }
             WM_COMMAND if wparam >> 16 == CBN_SELCHANGE as usize => {
                 let id = (wparam & 0xffff) as i32;
                 let choice = SendMessageW(lparam as HWND, CB_GETCURSEL, 0, 0);
-                if choice != CB_ERR as isize {
+                if id != ACTION_TRIGGER && choice != CB_ERR as isize {
                     PostMessageW(owner, FIELD_CHANGED, id as usize, choice);
                 }
                 0
@@ -342,14 +449,13 @@ unsafe extern "system" fn window_proc(
                 if id == CLOSE || id == IDCANCEL {
                     PostMessageW(owner, CLOSE_REQUESTED, hwnd as usize, 0);
                 } else if pages::NAV.contains(&id) {
-                    pages::show(hwnd, id);
-                    PostMessageW(owner, WM_NULL, 0, 0);
+                    PostMessageW(owner, PAGE_REQUESTED, hwnd as usize, id as isize);
                 } else if FOCUS_BUTTONS.contains(&id) {
                     let command = GetWindowLongPtrW(lparam as HWND, GWLP_USERDATA);
                     if command != 0 {
                         PostMessageW(owner, FOCUS_ACTION, command as usize, 0);
                     }
-                } else if lparam != 0 {
+                } else if lparam != 0 && id != ACTION_NO_MIRROR {
                     let state = SendMessageW(lparam as HWND, BM_GETCHECK, 0, 0);
                     PostMessageW(owner, FIELD_CHANGED, id as usize, state);
                 }
@@ -361,10 +467,16 @@ unsafe extern "system" fn window_proc(
 }
 pub struct Panel {
     pub hwnd: HWND,
-    preview: Box<RefCell<Preview>>,
-    fonts: RefCell<[Font; 3]>,
-    layout_scale: Cell<u32>,
+    pub(super) preview: Box<RefCell<Preview>>,
+    action_busy: Cell<bool>,
+    thumbnails: Box<thumbnails::Thumbnails>,
+    action_imported: Cell<(bool, bool)>,
+    preview_playing: Cell<bool>,
+    preview_seconds: Cell<u64>,
+    fonts: RefCell<[Font; 6]>,
+    layout_shape: Cell<Option<(u32, i32, i32, bool, bool)>>,
     focus_display: Cell<Option<(focus::Phase, bool, u64)>>,
+    _rounded_paint: chrome::RoundedPaint,
 }
 
 impl Panel {
@@ -390,7 +502,7 @@ impl Panel {
             lpszClassName: class_name.as_ptr(),
             hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
             hIcon: unsafe { LoadIconW(instance, 1usize as *const u16) },
-            cbWndExtra: mem::size_of::<isize>() as i32,
+            cbWndExtra: chrome::EXTRA,
             ..Default::default()
         };
         if unsafe { RegisterClassW(&class) } == 0 {
@@ -406,6 +518,10 @@ impl Panel {
         if unsafe { InitCommonControlsEx(&controls) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        let thumbnails = Box::new(
+            thumbnails::Thumbnails::new().map_err(|error| io::Error::other(error.to_string()))?,
+        );
+        let rounded_paint = chrome::RoundedPaint::start()?;
         let bounds = geometry::initial(owner, settings, STYLE, EX_STYLE, WIDTH, HEIGHT)?;
         let hwnd = unsafe {
             CreateWindowExW(
@@ -426,11 +542,18 @@ impl Panel {
         if hwnd.is_null() {
             return Err(io::Error::last_os_error());
         }
+        chrome::round_window(hwnd);
         let panel = Self {
             hwnd,
             preview: Box::default(),
+            thumbnails,
+            action_busy: Cell::default(),
+            action_imported: Cell::default(),
+            preview_playing: Cell::default(),
+            preview_seconds: Cell::default(),
             fonts: RefCell::default(),
-            layout_scale: Cell::default(),
+            layout_shape: Cell::default(),
+            _rounded_paint: rounded_paint,
             focus_display: Cell::default(),
         };
         unsafe {
@@ -446,6 +569,14 @@ impl Panel {
             )?;
         }
         for (id, title) in pages::LABELS {
+            let style = if matches!(id, pages::ACTION_PREVIEW_NAME | pages::ACTION_FOOTER) {
+                SS_RIGHT
+            } else {
+                SS_NOPREFIX
+            };
+            panel.control(instance, "STATIC", title, id, style)?;
+        }
+        for (id, title) in pages::NAV_GROUPS {
             panel.control(instance, "STATIC", title, id, 0)?;
         }
         panel.control(instance, "STATIC", "", FOCUS_STATUS, 0)?;
@@ -506,7 +637,6 @@ impl Panel {
                 &lines.join("\r\n"),
                 id,
                 WS_TABSTOP
-                    | WS_BORDER
                     | WS_VSCROLL
                     | ES_MULTILINE as u32
                     | ES_AUTOVSCROLL as u32
@@ -519,7 +649,7 @@ impl Panel {
         for id in [SPEECH_BACKGROUND, SPEECH_TEXT_COLOR] {
             panel.control(instance, "BUTTON", "", id, WS_TABSTOP)?;
         }
-        panel.control(instance, "STATIC", "", MEDIA_STATUS, 0)?;
+        panel.control(instance, "STATIC", "", MEDIA_STATUS, SS_NOPREFIX)?;
         for (id, label) in WANDER_COMBOS.into_iter().chain(OTHER_COMBOS) {
             panel.control(instance, "STATIC", label, id + 100, 0)?;
             let combo = panel.control(
@@ -527,16 +657,13 @@ impl Panel {
                 "COMBOBOX",
                 "",
                 id,
-                WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
+                WS_TABSTOP
+                    | CBS_DROPDOWNLIST as u32
+                    | CBS_OWNERDRAWFIXED as u32
+                    | CBS_HASSTRINGS as u32
+                    | WS_VSCROLL,
             )?;
-            let add = |label: &str| unsafe {
-                SendMessageW(
-                    combo,
-                    CB_ADDSTRING,
-                    0,
-                    window::wide(label).as_ptr() as isize,
-                );
-            };
+            let add = |label: &str| add_combo_text(combo, label);
             match id {
                 PRESS_MODE => ["Q 弹", "不倒翁", "组合", "关闭点击动画"]
                     .into_iter()
@@ -557,6 +684,7 @@ impl Panel {
                 _ => unreachable!(),
             }
         }
+        panel.create_action_controls(instance)?;
         panel.control(
             instance,
             "BUTTON",
@@ -564,7 +692,8 @@ impl Panel {
             CLOSE,
             WS_TABSTOP | BS_OWNERDRAW as u32,
         )?;
-        panel.layout()?;
+        panel.control(instance, "BUTTON", "", THEME, WS_TABSTOP)?;
+        panel.set_theme(settings.settings_studio)?;
         panel.refresh(settings, allow_size);
         panel.set_line_count(CUSTOM_LINES, settings.custom_lines.len(), 0);
         panel.set_line_count(CLICK_LINES, settings.press_squash_lines.len(), 0);
@@ -585,6 +714,11 @@ impl Panel {
         id: i32,
         style: u32,
     ) -> io::Result<HWND> {
+        let style = if class == "BUTTON" && style & BS_TYPEMASK as u32 == BS_PUSHBUTTON as u32 {
+            style | BS_OWNERDRAW as u32
+        } else {
+            style
+        };
         let hwnd = unsafe {
             CreateWindowExW(
                 0,
@@ -604,6 +738,25 @@ impl Panel {
         if hwnd.is_null() {
             return Err(io::Error::last_os_error());
         }
+        let combo = class == "COMBOBOX";
+        let checkbox = class == "BUTTON" && style & BS_TYPEMASK as u32 == BS_AUTOCHECKBOX as u32;
+        if combo || checkbox {
+            if unsafe {
+                SetWindowSubclass(
+                    hwnd,
+                    Some(chrome::control_proc),
+                    id as usize,
+                    usize::from(combo),
+                )
+            } == 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        } else if chrome::is_editor(id)
+            && unsafe { SetWindowSubclass(hwnd, Some(chrome::edit_proc), id as usize, 0) } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
         Ok(hwnd)
     }
 
@@ -611,39 +764,443 @@ impl Panel {
         unsafe { GetDlgItem(self.hwnd, id) }
     }
 
-    pub fn layout(&self) -> io::Result<()> {
-        let dpi = layout_dpi(self.hwnd);
-        if self.layout_scale.get() == dpi {
-            return Ok(());
+    fn create_action_controls(
+        &self,
+        instance: windows_sys::Win32::Foundation::HINSTANCE,
+    ) -> io::Result<()> {
+        let combo_style = WS_TABSTOP
+            | CBS_DROPDOWNLIST as u32
+            | CBS_OWNERDRAWFIXED as u32
+            | CBS_HASSTRINGS as u32
+            | WS_VSCROLL;
+        let list = self.control(
+            instance,
+            "LISTBOX",
+            "动作库",
+            ACTION_SELECT,
+            WS_TABSTOP
+                | WS_VSCROLL
+                | LBS_NOTIFY as u32
+                | LBS_OWNERDRAWFIXED as u32
+                | LBS_HASSTRINGS as u32
+                | LBS_NOINTEGRALHEIGHT as u32,
+        )?;
+        unsafe {
+            SetWindowLongPtrW(
+                list,
+                GWLP_USERDATA,
+                (&*self.thumbnails as *const _) as isize,
+            );
         }
-        let fonts = [
-            new_font(dpi, 13, 400)?,
-            new_font(dpi, 22, 600)?,
-            new_font(dpi, 14, 600)?,
-        ];
-        pages::layout(|id, x, y, width, height| unsafe {
+        self.control(instance, "STATIC", "", ACTION_ID, SS_OWNERDRAW)?;
+        self.control(instance, "STATIC", "", pages::ACTION_PROGRESS, SS_OWNERDRAW)?;
+        self.control(instance, "STATIC", "0:00", pages::ACTION_TIME, SS_RIGHT)?;
+        for id in ACTION_EDITS {
+            let numeric = matches!(
+                id,
+                ACTION_FOOT_X | ACTION_FOOT_Y | ACTION_SCALE | ACTION_WEIGHT
+            );
+            let style = if numeric { ES_NUMBER as u32 } else { 0 };
+            self.control(
+                instance,
+                "EDIT",
+                "",
+                id,
+                WS_TABSTOP | ES_AUTOHSCROLL as u32 | style,
+            )?;
+        }
+        let trigger = self.control(instance, "COMBOBOX", "", ACTION_TRIGGER, combo_style)?;
+        for (_, label) in ACTION_TRIGGERS {
+            add_combo_text(trigger, label);
+        }
+        self.control(
+            instance,
+            "BUTTON",
+            "禁止镜像",
+            ACTION_NO_MIRROR,
+            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        )?;
+        for (id, label) in [
+            (ACTION_PREVIEW, "试播"),
+            (ACTION_APPLY, "应用修改"),
+            (ACTION_REMOVE, "移除动作"),
+            (ACTION_PAGE_IMPORT, "导入视频"),
+            (ACTION_PACK_IN, "导入动作包"),
+            (ACTION_PACK_OUT, "导出动作包"),
+        ] {
+            self.control(instance, "BUTTON", label, id, WS_TABSTOP)?;
+        }
+        for (id, label) in ACTION_BACKGROUNDS {
+            let button = self.control(instance, "BUTTON", label, id, WS_TABSTOP)?;
+            if id == ACTION_BG {
+                unsafe { SetWindowLongPtrW(button, GWLP_USERDATA, 1) };
+            }
+        }
+        self.control(
+            instance,
+            "BUTTON",
+            "待机参考",
+            ACTION_REFERENCE,
+            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        )?;
+        self.action_busy(false);
+        Ok(())
+    }
+
+    pub fn action_index(&self) -> Option<usize> {
+        usize::try_from(unsafe { SendMessageW(self.item(ACTION_SELECT), LB_GETCURSEL, 0, 0) }).ok()
+    }
+
+    pub fn refresh_actions(
+        &self,
+        actions: &[(&crate::motion::Action, usize)],
+        selected: Option<usize>,
+        preserve_editor: bool,
+    ) {
+        let list = self.item(ACTION_SELECT);
+        unsafe { SendMessageW(list, LB_RESETCONTENT, 0, 0) };
+        for &(action, segments) in actions {
+            let detail = match (action.imported, segments) {
+                (true, _) => "导入动作".to_owned(),
+                (false, 1) => "内置动作".to_owned(),
+                (false, 3) => "内置·三段接力".to_owned(),
+                (false, count) => format!("内置·{count}段接力"),
+            };
+            let label = window::wide(&format!("{}\n{detail}", action.label));
+            unsafe {
+                let item = SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as isize);
+                if item >= 0 {
+                    SendMessageW(
+                        list,
+                        LB_SETITEMDATA,
+                        item as usize,
+                        thumbnail(action) as isize,
+                    );
+                }
+            }
+        }
+        unsafe { SendMessageW(list, LB_SETCURSEL, selected.unwrap_or(usize::MAX), 0) };
+        let action = selected.map(|index| actions[index].0);
+        self.preview.borrow_mut().set_poster(action.map(thumbnail));
+        self.action_imported.set((
+            action.is_some_and(|action| action.imported),
+            actions.iter().any(|(action, _)| action.imported),
+        ));
+        let id = action.map(|action| action.id.as_str());
+        if preserve_editor && id.is_some_and(|id| self.text(ACTION_ID) == id) {
+            self.action_busy(self.action_busy.get());
+            return;
+        }
+        let options = action.map(|action| &action.options);
+        let label = action.and_then(|action| {
+            if action.imported {
+                action.options.label.as_deref()
+            } else {
+                Some(action.label.as_str())
+            }
+        });
+        let foot = options.and_then(|options| options.foot);
+        let scale = options.map(|options| options.scale.to_string());
+        let weight = options.map(|options| options.weight.to_string());
+        let foot_x = foot.map(|[x, _]| x.to_string());
+        let foot_y = foot.map(|[_, y]| y.to_string());
+        let trigger = options.and_then(|options| {
+            ACTION_TRIGGERS
+                .iter()
+                .position(|(trigger, _)| *trigger == options.trigger)
+        });
+        unsafe {
+            for (field, value) in [
+                (ACTION_ID, id),
+                (
+                    pages::ACTION_PREVIEW_NAME,
+                    action.map(|action| action.label.as_str()),
+                ),
+                (ACTION_LABEL, label),
+                (ACTION_FOOT_X, foot_x.as_deref()),
+                (ACTION_FOOT_Y, foot_y.as_deref()),
+                (ACTION_SCALE, scale.as_deref()),
+                (ACTION_WEIGHT, weight.as_deref()),
+                (
+                    ACTION_NEXT,
+                    options.and_then(|options| options.next.as_deref()),
+                ),
+            ] {
+                SetWindowTextW(self.item(field), window::wide(value.unwrap_or("")).as_ptr());
+            }
+            SendMessageW(
+                self.item(ACTION_TRIGGER),
+                CB_SETCURSEL,
+                trigger.unwrap_or(usize::MAX),
+                0,
+            );
+            SendMessageW(
+                self.item(ACTION_NO_MIRROR),
+                BM_SETCHECK,
+                usize::from(options.is_some_and(|options| options.no_mirror)),
+                0,
+            );
+        }
+        self.action_busy(self.action_busy.get());
+    }
+
+    pub fn action_options(&self) -> Result<ActionOptions, String> {
+        if self.action_index().is_none() {
+            return Err("请选择要编辑的动作。".into());
+        }
+        let optional_text = |field| {
+            let text = self.text(field);
+            (!text.trim().is_empty()).then_some(text)
+        };
+        let parse = |text: &str, name: &str| {
+            text.trim()
+                .parse::<u16>()
+                .map_err(|_| format!("{name}须为非负整数。"))
+        };
+        let foot = match (optional_text(ACTION_FOOT_X), optional_text(ACTION_FOOT_Y)) {
+            (None, None) => None,
+            (Some(x), Some(y)) => Some([parse(&x, "脚点 X")?, parse(&y, "脚点 Y")?]),
+            _ => return Err("请同时填写脚点 X 和 Y，或将两项都留空。".into()),
+        };
+        let trigger = self
+            .combo_index(ACTION_TRIGGER)
+            .ok_or_else(|| "请选择触发方式。".to_owned())?;
+        let options = ActionOptions {
+            label: optional_text(ACTION_LABEL),
+            foot,
+            scale: parse(&self.text(ACTION_SCALE), "缩放")?,
+            weight: parse(&self.text(ACTION_WEIGHT), "权重")?,
+            no_mirror: unsafe { SendMessageW(self.item(ACTION_NO_MIRROR), BM_GETCHECK, 0, 0) != 0 },
+            trigger: ACTION_TRIGGERS[trigger].0,
+            next: optional_text(ACTION_NEXT),
+        };
+        options.validate()?;
+        Ok(options)
+    }
+
+    pub fn action_preview_style(&self) -> (u8, bool) {
+        let bg = ACTION_BACKGROUNDS
+            .iter()
+            .position(|(id, _)| unsafe { GetWindowLongPtrW(self.item(*id), GWLP_USERDATA) != 0 })
+            .expect("one preview background is selected") as u8;
+        let reference =
+            unsafe { SendMessageW(self.item(ACTION_REFERENCE), BM_GETCHECK, 0, 0) != 0 };
+        (bg, reference)
+    }
+
+    pub(super) fn select_action_background(&self, selected: i32) {
+        for (id, _) in ACTION_BACKGROUNDS {
+            let button = self.item(id);
+            unsafe {
+                SetWindowLongPtrW(button, GWLP_USERDATA, isize::from(id == selected));
+                InvalidateRect(button, ptr::null(), 0);
+            }
+        }
+    }
+
+    pub fn showing_actions(&self) -> bool {
+        unsafe { GetWindowLongPtrW(self.hwnd, 0) == ACTION_PAGE as isize }
+    }
+
+    pub(super) fn action_preview_target(&self) -> (HWND, u32) {
+        (self.item(pages::PREVIEW), layout_dpi(self.hwnd))
+    }
+
+    pub(super) fn confirm_action_removal(&self, pending: bool) {
+        for (id, label) in if pending {
+            [(ACTION_REMOVE, "取消移除"), (ACTION_APPLY, "确认移除")]
+        } else {
+            [(ACTION_REMOVE, "移除动作"), (ACTION_APPLY, "应用修改")]
+        } {
+            let button = self.item(id);
+            unsafe {
+                SetWindowTextW(button, window::wide(label).as_ptr());
+                InvalidateRect(button, ptr::null(), 0);
+            }
+        }
+    }
+
+    pub fn action_busy(&self, busy: bool) {
+        self.action_busy.set(busy);
+        let list = self.item(ACTION_SELECT);
+        let has_actions = unsafe { SendMessageW(list, LB_GETCOUNT, 0, 0) > 0 };
+        let editable = !busy && self.action_index().is_some();
+        let (selected_imported, has_imported) = self.action_imported.get();
+        unsafe {
+            for id in [ACTION_IMPORT, ACTION_PAGE_IMPORT, ACTION_PACK_IN] {
+                EnableWindow(self.item(id), i32::from(!busy));
+            }
+            EnableWindow(self.item(ACTION_SELECT), i32::from(!busy && has_actions));
+            EnableWindow(self.item(ACTION_PACK_OUT), i32::from(!busy && has_imported));
+            EnableWindow(
+                self.item(ACTION_REMOVE),
+                i32::from(editable && selected_imported),
+            );
+            for id in ACTION_FIELDS
+                .into_iter()
+                .chain(ACTION_BACKGROUNDS.map(|(id, _)| id))
+                .chain([ACTION_REFERENCE])
+            {
+                EnableWindow(self.item(id), i32::from(editable));
+            }
+        }
+    }
+
+    fn combo_index(&self, id: i32) -> Option<usize> {
+        usize::try_from(unsafe { SendMessageW(self.item(id), CB_GETCURSEL, 0, 0) }).ok()
+    }
+
+    pub(super) fn select_page(&self, id: i32) -> io::Result<bool> {
+        if unsafe { GetWindowLongPtrW(self.hwnd, 0) } == id as isize {
+            return Ok(false);
+        }
+        let was_actions = self.showing_actions();
+        unsafe { SendMessageW(self.hwnd, WM_SETREDRAW, 0, 0) };
+        pages::show(self.hwnd, id);
+        let layout = self.layout_controls();
+        unsafe { SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0) };
+        self.redraw();
+        layout?;
+        Ok(was_actions != self.showing_actions())
+    }
+
+    fn redraw(&self) {
+        unsafe {
+            RedrawWindow(
+                self.hwnd,
+                ptr::null(),
+                ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
+        }
+    }
+
+    pub fn layout(&self) -> io::Result<()> {
+        if self.layout_controls()? {
+            self.redraw();
+        }
+        Ok(())
+    }
+
+    fn layout_controls(&self) -> io::Result<bool> {
+        let dpi = layout_dpi(self.hwnd);
+        let (width, height) = chrome::client_dips(self.hwnd, dpi);
+        let studio = chrome::studio(self.hwnd);
+        let actions = self.showing_actions();
+        let shape = (dpi, width, height, studio, actions);
+        let previous = self.layout_shape.get();
+        if previous == Some(shape) {
+            return Ok(false);
+        }
+        let old_fonts = if previous
+            .is_none_or(|(old, _, _, _, was_actions)| old != dpi || was_actions != actions)
+        {
+            let fonts = [
+                new_font(dpi, 13, 400)?,
+                new_font(dpi, if actions { 26 } else { 24 }, 650)?,
+                new_font(dpi, 14, 600)?,
+                new_font(dpi, 11, 400)?,
+                named_font(dpi, 13, 400, "Segoe MDL2 Assets")?,
+                new_font(dpi, 13, 600)?,
+            ];
+            unsafe { EnumChildWindows(self.hwnd, Some(set_control_font), fonts[0].0 as isize) };
+            Some(self.fonts.replace(fonts))
+        } else {
+            None
+        };
+        let fonts = self.fonts.borrow();
+        pages::layout(width, height, actions, |id, x, y, width, height| unsafe {
             let item = self.item(id);
+            let (x, y, width, height) = if chrome::is_editor(id) {
+                (
+                    x + EDIT_INSET_X,
+                    y + EDIT_INSET_Y,
+                    width - 2 * EDIT_INSET_X,
+                    height - 2 * EDIT_INSET_Y,
+                )
+            } else {
+                (x, y, width, height)
+            };
             SetWindowPos(
                 item,
                 ptr::null_mut(),
                 physical(x, dpi),
                 physical(y, dpi),
-                physical(width, dpi),
-                physical(height, dpi),
-                SWP_NOZORDER | SWP_NOACTIVATE,
+                physical(x + width, dpi) - physical(x, dpi),
+                physical(y + height, dpi) - physical(y, dpi),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW,
             );
             let font = match id {
-                pages::BRAND | pages::HEADING => fonts[1].0,
-                pages::PREVIEW_LABEL => fonts[2].0,
+                pages::BRAND => fonts[5].0,
+                pages::HEADING => fonts[1].0,
+                pages::PREVIEW_LABEL
+                | pages::ACTION_LIBRARY_TITLE
+                | pages::ACTION_EDITOR_TITLE
+                | pages::ACTION_CALIBRATION_TITLE => fonts[2].0,
+                ACTION_ID
+                | pages::ACTION_TIME
+                | pages::ACTION_PREVIEW_NAME
+                | pages::ACTION_FOOTER => fonts[3].0,
+                _ if actions && !pages::NAV.contains(&id) => fonts[3].0,
+                _ if pages::NAV_GROUPS.iter().any(|(group, _)| id == *group) => fonts[3].0,
                 _ => fonts[0].0,
             };
             SendMessageW(item, WM_SETFONT, font as usize, 0);
+            if pages::NAV.contains(&id)
+                || matches!(
+                    id,
+                    ACTION_PREVIEW
+                        | CLOSE
+                        | THEME
+                        | ACTION_PAGE_IMPORT
+                        | ACTION_PACK_IN
+                        | ACTION_PACK_OUT
+                )
+            {
+                SetWindowLongPtrW(item, GWLP_USERDATA, fonts[4].0 as isize);
+            }
+            if chrome::is_editor(id) {
+                let pad = physical(4, dpi) as isize;
+                SendMessageW(
+                    item,
+                    EM_SETMARGINS,
+                    (EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize,
+                    pad | (pad << 16),
+                );
+            }
         });
-        self.fonts.replace(fonts);
-        self.layout_scale.set(dpi);
+        drop(old_fonts);
+        if actions {
+            self.size_action_list(dpi, height);
+        }
+        self.layout_shape.set(Some(shape));
         self.preview.borrow_mut().invalidate_style();
-        unsafe { InvalidateRect(self.hwnd, ptr::null(), 1) };
-        Ok(())
+        Ok(true)
+    }
+
+    fn size_action_list(&self, dpi: u32, height: i32) {
+        let list = self.item(ACTION_SELECT);
+        unsafe {
+            SendMessageW(
+                list,
+                LB_SETITEMHEIGHT,
+                0,
+                physical(if height >= 460 { 47 } else { 39 }, dpi) as isize,
+            );
+            let selected = SendMessageW(list, LB_GETCURSEL, 0, 0);
+            SendMessageW(list, LB_SETCURSEL, selected as usize, 0);
+        }
+    }
+
+    pub(super) fn set_theme(&self, studio: bool) -> io::Result<()> {
+        chrome::set_theme(self.hwnd, studio);
+        let label = if studio {
+            "浅色主题"
+        } else {
+            "深色主题"
+        };
+        unsafe { SetWindowTextW(self.item(THEME), window::wide(label).as_ptr()) };
+        self.layout()
     }
 
     pub(super) fn record_bounds(&self, settings: &mut Settings) -> io::Result<bool> {
@@ -686,12 +1243,32 @@ impl Panel {
     }
 
     pub(super) fn render_preview(&self, pet: &crate::Pet, now: Instant) {
-        self.preview.borrow_mut().update(
-            self.item(pages::PREVIEW),
-            layout_dpi(self.hwnd),
-            pet,
-            now,
-        );
+        let (view, dpi) = self.action_preview_target();
+        let mut preview = self.preview.borrow_mut();
+        preview.update(view, dpi, pet, now, self.showing_actions());
+        let playing = preview.action_playing();
+        if self.preview_playing.replace(playing) != playing {
+            let caption = if playing { "停止" } else { "试播" };
+            unsafe { SetWindowTextW(self.item(ACTION_PREVIEW), window::wide(caption).as_ptr()) };
+        }
+        if self.showing_actions() {
+            let (elapsed, total) = preview.action_progress().unwrap_or_default();
+            let progress = total.filter(|total| !total.is_zero()).map_or(0, |total| {
+                (elapsed.as_nanos() * 1000 / total.as_nanos()).min(1000) as isize
+            });
+            let bar = self.item(pages::ACTION_PROGRESS);
+            unsafe {
+                if GetWindowLongPtrW(bar, GWLP_USERDATA) != progress {
+                    SetWindowLongPtrW(bar, GWLP_USERDATA, progress);
+                    InvalidateRect(bar, ptr::null(), 0);
+                }
+                let seconds = elapsed.as_secs();
+                if self.preview_seconds.replace(seconds) != seconds {
+                    let time = format!("{}:{:02}", seconds / 60, seconds % 60);
+                    SetWindowTextW(self.item(pages::ACTION_TIME), window::wide(&time).as_ptr());
+                }
+            }
+        }
     }
 
     pub(super) fn preview_prepared(&self, id: u64, result: Result<Frame, String>) -> bool {
@@ -715,7 +1292,9 @@ impl Panel {
         WANDER_COMBOS
             .iter()
             .chain(OTHER_COMBOS.iter())
-            .map(|(id, _)| self.item(*id))
+            .map(|(id, _)| *id)
+            .chain([ACTION_TRIGGER])
+            .map(|id| self.item(id))
             .find(|combo| unsafe { SendMessageW(*combo, CB_GETDROPPEDSTATE, 0, 0) != 0 })
     }
 
@@ -994,6 +1573,7 @@ impl Panel {
         settings: &Settings,
         avatar_busy: bool,
         background_busy: bool,
+        action_busy: bool,
         status: &str,
     ) {
         self.preview.borrow_mut().update_assets(settings);
@@ -1012,8 +1592,14 @@ impl Panel {
                 i32::from(!background_busy && settings.speech_background_image.is_some()),
             );
             self.refresh_speech_font(settings);
+            let status = if self.showing_actions() && status.is_empty() {
+                "修改后可先试播，再应用到当前配置。"
+            } else {
+                status
+            };
             SetWindowTextW(self.item(MEDIA_STATUS), window::wide(status).as_ptr());
         }
+        self.action_busy(action_busy);
     }
 
     fn refresh_materials(&self, settings: &Settings) {
@@ -1108,43 +1694,23 @@ impl Panel {
         }
         Ok(None)
     }
+}
 
-    pub(super) fn pick_asset(&self, field: i32) -> io::Result<Option<PathBuf>> {
-        let mut file = vec![0u16; 32_768];
-        let (description, filter) = if field == FONT_OPEN {
-            (
-                "字体",
-                "字体（TTF、OTF、WOFF、WOFF2）\0*.ttf;*.otf;*.woff;*.woff2\0",
-            )
-        } else {
-            (
-                "图片",
-                "图片（PNG、JPEG、WebP、GIF）\0*.png;*.jpg;*.jpeg;*.webp;*.gif\0",
-            )
-        };
-        let filter = window::wide(filter);
-        let mut dialog = OPENFILENAMEW {
-            lStructSize: mem::size_of::<OPENFILENAMEW>() as u32,
-            hwndOwner: self.hwnd,
-            lpstrFilter: filter.as_ptr(),
-            lpstrFile: file.as_mut_ptr(),
-            nMaxFile: file.len() as u32,
-            Flags: OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
-            ..Default::default()
-        };
-        if unsafe { GetOpenFileNameW(&mut dialog) } != 0 {
-            let length = file.iter().position(|&unit| unit == 0).unwrap();
-            return Ok(Some(PathBuf::from(OsString::from_wide(&file[..length]))));
-        }
-        let error = unsafe { CommDlgExtendedError() };
-        if error == 0 {
-            Ok(None)
-        } else {
-            Err(io::Error::other(format!(
-                "无法打开{description}选择器（{error:#x}）"
-            )))
-        }
+unsafe extern "system" fn set_control_font(hwnd: HWND, font: LPARAM) -> i32 {
+    SendMessageW(hwnd, WM_SETFONT, font as usize, 0);
+    1
+}
+
+fn thumbnail(action: &crate::motion::Action) -> thumbnails::Thumbnail {
+    match action.id.as_str() {
+        "wave" => thumbnails::Thumbnail::Wave,
+        "eat_in" => thumbnails::Thumbnail::Meal,
+        _ => thumbnails::Thumbnail::Imported,
     }
+}
+
+fn add_combo_text(combo: HWND, text: &str) {
+    unsafe { SendMessageW(combo, CB_ADDSTRING, 0, window::wide(text).as_ptr() as isize) };
 }
 
 impl Drop for Panel {
@@ -1167,7 +1733,15 @@ fn slider_value(id: i32, value: i32) -> i32 {
 fn layout_dpi(hwnd: HWND) -> u32 {
     let mut area = RECT::default();
     unsafe { GetClientRect(hwnd, &mut area) };
-    ((area.right * 96 / WIDTH).min(area.bottom * 96 / HEIGHT)).max(1) as u32
+    let (width, height) = if action_page(hwnd) {
+        (600, 400)
+    } else {
+        (756, 482)
+    };
+    let fit = (area.right * 96 / width)
+        .min(area.bottom * 96 / height)
+        .max(1) as u32;
+    fit.min(unsafe { GetDpiForWindow(hwnd) }.max(1))
 }
 
 fn material_labels(settings: &Settings) -> String {
@@ -1219,7 +1793,11 @@ impl Drop for Font {
 }
 
 fn new_font(dpi: u32, size: i32, weight: i32) -> io::Result<Font> {
-    let mut face = crate::scene::system_font(crate::font::DEFAULT_FAMILY);
+    named_font(dpi, size, weight, crate::font::DEFAULT_FAMILY)
+}
+
+fn named_font(dpi: u32, size: i32, weight: i32, name: &str) -> io::Result<Font> {
+    let mut face = crate::scene::system_font(name);
     face.lfHeight = -physical(size, dpi).max(1);
     face.lfWeight = weight;
     let font = unsafe { CreateFontIndirectW(&face) };

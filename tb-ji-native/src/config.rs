@@ -136,14 +136,22 @@ pub struct Settings {
     pub edge_snap_distance: f64,
     pub drag_return_to_edge_enabled: bool,
     pub bottom_pinned: bool,
+    /// The work-area edge the pet last landed on. A missing field in an older
+    /// file stays empty so the main flow can infer the edge from the flush
+    /// position; the placement settings decide whether the edge is relevant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) landed_edge: Option<crate::work_edge::Edge>,
     pub x: Option<i32>,
     pub y: Option<i32>,
     pub settings_window_x: Option<i32>,
     pub settings_window_y: Option<i32>,
     pub settings_window_width: Option<f64>,
     pub settings_window_height: Option<f64>,
+    pub(super) settings_studio: bool,
     pub settings_button_hidden: bool,
     pub launch_at_login: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) builtin_actions: BTreeMap<String, crate::motion::ActionOptions>,
     #[serde(flatten)]
     pub other: BTreeMap<String, Value>,
 }
@@ -218,14 +226,17 @@ impl Default for Settings {
             edge_snap_distance: 24.,
             drag_return_to_edge_enabled: false,
             bottom_pinned: true,
+            landed_edge: None,
             x: None,
             y: None,
             settings_window_x: None,
             settings_window_y: None,
             settings_window_width: None,
             settings_window_height: None,
+            settings_studio: false,
             settings_button_hidden: false,
             launch_at_login: false,
+            builtin_actions: BTreeMap::new(),
             other: BTreeMap::new(),
         }
     }
@@ -242,6 +253,12 @@ impl Settings {
                 (false, false) => None,
             },
         )
+    }
+
+    pub(super) fn keeps_landed_edge(&self) -> bool {
+        !self.follow_mouse
+            && !self.bottom_pinned
+            && (self.edge_snap_enabled || self.drag_return_to_edge_enabled)
     }
 
     pub(super) fn read(path: &Path) -> Result<Self> {
@@ -289,6 +306,9 @@ impl Settings {
         if settings.follow_mouse {
             settings.click_through = false;
             settings.bottom_pinned = false;
+        }
+        if !settings.keeps_landed_edge() {
+            settings.landed_edge = None;
         }
         for asset in [
             &mut settings.avatar_path,
@@ -385,8 +405,34 @@ impl Store {
         PathBuf::from(name)
     }
 
+    pub(super) fn action_dir(&self) -> PathBuf {
+        sibling(&self.path, ".actions")
+    }
+
     pub fn backup_path(&self) -> PathBuf {
         sibling(&self.path, ".bak")
+    }
+
+    pub(super) fn save_builtin_action(
+        &mut self,
+        id: &str,
+        options: crate::motion::ActionOptions,
+    ) -> Result<()> {
+        let previous = self.settings.builtin_actions.insert(id.to_owned(), options);
+        let was_dirty = self.dirty;
+        self.dirty = true;
+        if let Err(error) = self.save() {
+            if let Some(previous) = previous {
+                self.settings
+                    .builtin_actions
+                    .insert(id.to_owned(), previous);
+            } else {
+                self.settings.builtin_actions.remove(id);
+            }
+            self.dirty = was_dirty;
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub fn open(path: PathBuf, import: Option<PathBuf>) -> Result<Self> {
@@ -783,6 +829,47 @@ mod tests {
         assert!(!defaults.speech_position_locked);
         assert_eq!(defaults.speech_x, 8);
         assert_eq!(defaults.speech_y, 80);
+    }
+
+    #[test]
+    fn keeps_a_selected_bottom_edge_across_a_save_and_reopen() {
+        let temp = Temp::new("landed-edge");
+        let path = temp.settings();
+        let mut first = store(&path).unwrap();
+        first.settings.bottom_pinned = false;
+        first.settings.edge_snap_enabled = true;
+        // The pet sits in the bottom-right corner of the work area, where an
+        // edge inferred from the flush position would tie between right and
+        // bottom; the explicit selection must survive the store round-trip.
+        first.settings.landed_edge = Some(crate::work_edge::Edge::Bottom);
+        first.dirty = true;
+        first.save().unwrap();
+        drop(first);
+
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["landedEdge"], json!("bottom"));
+        let reopened = store(&path).unwrap();
+        assert_eq!(
+            reopened.settings.landed_edge,
+            Some(crate::work_edge::Edge::Bottom)
+        );
+    }
+
+    #[test]
+    fn drops_a_landing_edge_when_it_no_longer_controls_placement() {
+        let temp = Temp::new("stale-landed-edge");
+        let path = temp.settings();
+        for placement in [
+            json!({"bottomPinned": false}),
+            json!({"bottomPinned": true, "edgeSnapEnabled": true}),
+            json!({"followMouse": true, "dragReturnToEdgeEnabled": true}),
+        ] {
+            let mut config = placement;
+            config["landedEdge"] = json!("left");
+            write(&path, &config);
+            let settings = Settings::read(&path).unwrap();
+            assert_eq!(settings.landed_edge, None, "{config}");
+        }
     }
 
     #[test]

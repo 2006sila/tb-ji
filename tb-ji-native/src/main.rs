@@ -1,7 +1,12 @@
 #![windows_subsystem = "windows"]
 
+mod action_ipc;
+mod action_pack;
+mod action_runtime;
+mod action_ui;
 mod config;
 mod desktop;
+mod file_picker;
 mod floating_speech;
 mod focus;
 mod follow;
@@ -39,7 +44,6 @@ use std::{
     io,
     path::PathBuf,
     ptr,
-    sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -77,6 +81,8 @@ struct Options {
     import_settings: Option<PathBuf>,
     production: bool,
     rollback: Option<PathBuf>,
+    action_server: bool,
+    action_command: Option<action_ipc::Command>,
 }
 
 impl Options {
@@ -88,6 +94,8 @@ impl Options {
         let mut production = false;
         let mut autostart = false;
         let mut rollback = None;
+        let mut action_server = false;
+        let mut action_command = None;
         let mut args = args.into_iter();
         while let Some(option) = args.next() {
             if option == "--production" {
@@ -96,6 +104,16 @@ impl Options {
             }
             if option == "--autostart" {
                 autostart = true;
+                continue;
+            }
+            if option == "--action-server" {
+                action_server = true;
+                continue;
+            }
+            if option == "--action-list" {
+                if action_command.replace(action_ipc::Command::List).is_some() {
+                    return Err("一次只能指定一个动作命令".into());
+                }
                 continue;
             }
             let value = args
@@ -107,6 +125,17 @@ impl Options {
                 Some("--settings") => settings = Some(PathBuf::from(value)),
                 Some("--import-settings") => import_settings = Some(PathBuf::from(value)),
                 Some("--rollback") => rollback = Some(PathBuf::from(value)),
+                Some("--action-play" | "--action-status" | "--action-event") => {
+                    let value = value.into_string().map_err(|_| "动作参数必须为有效文本")?;
+                    let command = match option.to_str().unwrap() {
+                        "--action-play" => action_ipc::Command::Play(value),
+                        "--action-status" => action_ipc::Command::Status(value.parse()?),
+                        _ => action_ipc::Command::Event(value),
+                    };
+                    if action_command.replace(command).is_some() {
+                        return Err("一次只能指定一个动作命令".into());
+                    }
+                }
                 _ => return Err(format!("unknown option: {}", option.to_string_lossy()).into()),
             }
         }
@@ -118,6 +147,19 @@ impl Options {
         }
         if autostart && (!production || rollback.is_some()) {
             return Err("--autostart 需要 --production".into());
+        }
+        if action_command.is_some()
+            && (action_server
+                || rollback.is_some()
+                || autostart
+                || import_settings.is_some()
+                || manifest.is_some()
+                || size.is_some())
+        {
+            return Err("动作客户端只接受 --settings 或 --production 选择配置".into());
+        }
+        if action_server && rollback.is_some() {
+            return Err("回退时无法启动本地动作接口".into());
         }
         if size.is_some_and(|value| !(64..=1024).contains(&value)) {
             return Err("--size must be between 64 and 1024 physical pixels".into());
@@ -135,6 +177,8 @@ impl Options {
             import_settings,
             production,
             rollback,
+            action_server,
+            action_command,
         })
     }
 }
@@ -341,7 +385,10 @@ struct Pet {
     tray: window::Tray,
     recycle: recycle::Receiver,
     worker: Worker,
-    catalog: Arc<Catalog>,
+    catalog: Catalog,
+    actions: action_runtime::State,
+    action_ui: action_ui::State,
+    action_ipc: Option<action_ipc::Server>,
     fixed_pixels: Option<u32>,
     dpi: u32,
     foot: POINT,
@@ -357,6 +404,7 @@ struct Pet {
     dirty: bool,
     store: Store,
     panel: Option<Panel>,
+    file_picker: Option<file_picker::Picker>,
     production: bool,
     system_status: Option<String>,
     controls: pet_controls::Controls,
@@ -379,16 +427,18 @@ struct Pet {
 
 impl Pet {
     fn prepare(&mut self, clip: Option<usize>) -> Result<()> {
+        self.clear_successor();
         self.generation += 1;
         self.pending = Some((self.generation, clip));
+        let source = clip.map(|index| self.catalog.actions[index].source.clone());
         self.worker
             .requests
-            .send(Request::Prepare(self.generation, clip, self.size()))?;
+            .send(Request::Prepare(self.generation, source, self.size()))?;
         Ok(())
     }
 
     fn select(&mut self, clip: usize) -> Result<()> {
-        if !self.visible || self.media.avatar_showing || self.media.avatar_load.is_some() {
+        if !self.can_play_action() {
             return Ok(());
         }
         if let Some((_, prepared)) = self.pending {
@@ -403,6 +453,8 @@ impl Pet {
         let now = Instant::now();
         self.reset_desktop_effects(now);
         self.reset_idle(now);
+        self.clear_action_request();
+        self.interrupt_sleep_action();
         self.cancel_wander();
         self.cancel_drag()?;
         self.visible = false;
@@ -488,6 +540,8 @@ impl Pet {
                     return Err(error.into());
                 };
                 eprintln!("prepare {}: {error}", self.catalog.actions[clip].id);
+                self.action_failed(clip, &error, true);
+                self.sleep_clip_failed(clip);
                 if self.active.as_ref().is_none_or(|active| active.ended) {
                     self.active = None;
                     return self.prepare((clip != self.catalog.idle).then_some(self.catalog.idle));
@@ -518,8 +572,13 @@ impl Pet {
             .replace((clip, frame))
             .map_or_else(Vec::new, |(_, frame)| frame.pixels);
         let start = Instant::now();
+        if first_display || geometry_changed {
+            self.reanchor_to_edge()?;
+        }
         if geometry_changed {
             self.reset_desktop_effects(start);
+        } else {
+            self.refresh_peek_frame(start);
         }
         self.dirty = true;
         if let Some(panel) = &self.panel {
@@ -547,6 +606,7 @@ impl Pet {
             });
             if let Some(clip) = clip {
                 eprintln!("playing {}", self.catalog.actions[clip].id);
+                self.action_started(clip);
             }
             self.request_next(recycled)?;
         } else {
@@ -563,14 +623,18 @@ impl Pet {
         while let Ok(response) = self.worker.responses.try_recv() {
             match response {
                 Response::Prepared(id, result) => {
-                    if let Some((expected, clip)) = self.pending {
-                        if id == expected {
-                            self.prepared(id, clip, result)?;
-                        }
+                    if let Some((_, clip)) = self.pending.filter(|(expected, _)| id == *expected) {
+                        self.prepared(id, clip, result)?;
+                    } else {
+                        self.store_predecoded(id, result);
                     }
                 }
                 Response::Avatar(id, result) => self.avatar_prepared(id, result)?,
                 Response::Background(id, result) => self.background_prepared(id, result)?,
+                Response::ImportedAction(result) => self.action_imported(result),
+                Response::ActionPreview(id, result, total) => {
+                    self.action_preview_finished(id, result, total)
+                }
                 Response::Preview(id, result) => {
                     if let Some(panel) = &self.panel {
                         self.dirty |= panel.preview_prepared(id, result);
@@ -586,11 +650,18 @@ impl Pet {
                     active.requested = false;
                     match result {
                         Ok(Some(frame)) => active.next = Some(frame),
-                        Ok(None) => active.ended = true,
+                        Ok(None) => {
+                            active.ended = true;
+                            if let Some(clip) = active.clip {
+                                self.predecode_next_action(clip)?;
+                            }
+                        }
                         Err(error) => {
                             let clip = active.clip;
                             if let Some(clip) = clip {
                                 eprintln!("play {}: {error}", self.catalog.actions[clip].id);
+                                self.action_failed(clip, &error, false);
+                                self.sleep_clip_failed(clip);
                             } else {
                                 self.set_media_status(format!("头像播放失败：{error}"));
                             }
@@ -635,9 +706,11 @@ impl Pet {
         }
         self.press_tick(now);
         self.idle_tick(now);
+        self.action_tick(now)?;
         self.speech_tick(now)?;
         self.desktop_tick(now);
         self.wander_tick(now)?;
+        self.sync_motion_action()?;
         self.follow_tick(now)?;
 
         let Some(active) = &mut self.active else {
@@ -653,11 +726,12 @@ impl Pet {
             active.record(&frame, now);
             let (_, current) = self.displayed.as_mut().unwrap();
             std::mem::swap(current, &mut frame);
+            self.refresh_peek_frame(now);
             self.dirty = true;
             self.request_next(frame.pixels)?;
         } else if self.pending.is_none() && self.media.avatar_load.is_none() {
             if let Some(clip) = active.clip {
-                self.select(self.catalog.after(clip))?;
+                self.finish_clip(clip)?;
             } else if let Some(path) = self.store.settings.avatar_path.clone() {
                 self.load_avatar(path, self.store.settings.avatar_import_mode, false, false)?;
             }
@@ -667,6 +741,10 @@ impl Pet {
 
     fn mirrored(&self) -> bool {
         self.store.settings.mirrored ^ (self.store.settings.mirror_on_move && self.moving_left)
+    }
+
+    fn clip_mirrored(&self, clip: Option<usize>) -> bool {
+        self.mirrored() && !clip.is_some_and(|index| self.catalog.actions[index].options.no_mirror)
     }
 
     fn changed(&mut self) {
@@ -706,7 +784,7 @@ impl Pet {
     }
 
     fn save_and_close_settings(&mut self) {
-        if self.media.import_in_progress() {
+        if self.file_picker.is_some() || self.media.import_in_progress() {
             return;
         }
         if let Err(error) = self.record_panel_bounds() {
@@ -715,6 +793,7 @@ impl Pet {
         match self.save() {
             Ok(()) => {
                 self.panel = None;
+                let _ = self.worker.requests.send(Request::ActionPreviewStop);
             }
             Err(error) => {
                 let title = window::wide("无法保存 TB 姬设置");
@@ -777,13 +856,28 @@ impl Pet {
     }
 
     fn set_field(&mut self, field: i32, value: isize) -> Result<()> {
+        if field == panel::THEME {
+            let studio = !self.store.settings.settings_studio;
+            self.panel.as_ref().unwrap().set_theme(studio)?;
+            self.store.settings.settings_studio = studio;
+            self.changed();
+            self.dirty = true;
+            return Ok(());
+        }
+        if action_ui::is_field(field) {
+            return self.action_field(field);
+        }
         if field == panel::LAUNCH_AT_LOGIN {
             self.set_startup(value != 0);
             return Ok(());
         }
         if matches!(
             field,
-            panel::AVATAR_DIRECT..=panel::BACKGROUND_RESET | panel::FONT_OPEN | panel::FONT_RESET
+            panel::AVATAR_DIRECT
+                ..=panel::BACKGROUND_RESET
+                    | panel::FONT_OPEN
+                    | panel::FONT_RESET
+                    | panel::ACTION_IMPORT
         ) {
             self.cancel_wander();
             return self.media_field(field, value);
@@ -953,6 +1047,13 @@ impl Pet {
             self.press = None;
             self.cancel_drag()?;
         }
+        if matches!(
+            field,
+            panel::FOLLOW | panel::PIN | panel::SNAP | panel::RETURN_EDGE
+        ) && !self.store.settings.keeps_landed_edge()
+        {
+            self.store.settings.landed_edge = None;
+        }
         if matches!(field, panel::SPEECH | panel::SPEECH_INTERVAL) {
             self.speech_at = None;
         }
@@ -961,7 +1062,11 @@ impl Pet {
         }
         match field {
             panel::FOLLOW | panel::FOLLOW_INTERVAL => self.follow.next = None,
-            panel::THROUGH | panel::MIRROR | panel::TURN => self.cancel_wander(),
+            panel::THROUGH => self.cancel_wander(),
+            panel::MIRROR | panel::TURN => {
+                self.cancel_wander();
+                self.reanchor_to_edge()?;
+            }
             panel::SCALE | panel::PIN => {
                 self.cancel_wander();
                 self.place_in_work_area()?;
@@ -995,7 +1100,10 @@ impl Pet {
     }
 
     fn record_position(&mut self) {
-        let body = self.body(Some(self.catalog.idle), None);
+        let mut body = self.body(Some(self.catalog.idle), None);
+        if let Some(edge) = self.placement_edge() {
+            body = desktop::offset_rect(body, edge.offset(body, self.work_area));
+        }
         self.store.settings.x = Some(body.left);
         self.store.settings.y = Some(body.top);
     }
@@ -1004,16 +1112,37 @@ impl Pet {
         character_size(self.fixed_pixels, self.store.settings.scale)
     }
 
+    fn placement_edge(&self) -> Option<work_edge::Edge> {
+        if self.store.settings.bottom_pinned {
+            Some(work_edge::Edge::Bottom)
+        } else {
+            self.store.settings.landed_edge
+        }
+    }
+
+    fn reanchor_to_edge(&mut self) -> Result<()> {
+        if self.drag.is_none() && self.placement_edge().is_some() {
+            self.place_in_work_area()?;
+        }
+        Ok(())
+    }
+
     fn place_in_work_area(&mut self) -> Result<()> {
         let clip = self
             .displayed
             .as_ref()
             .map_or(Some(self.catalog.idle), |(clip, _)| *clip);
         let body = self.body(clip, None);
-        let mut foot = scene::constrain_foot(self.foot, body, self.work_area);
-        if self.store.settings.bottom_pinned {
-            foot.y = self.work_area.bottom - (body.bottom - self.foot.y);
-        }
+        let foot = match self.placement_edge() {
+            Some(edge) => {
+                let offset = edge.offset(body, self.work_area);
+                POINT {
+                    x: self.foot.x + offset.x,
+                    y: self.foot.y + offset.y,
+                }
+            }
+            None => scene::constrain_foot(self.foot, body, self.work_area),
+        };
         self.move_to(foot)
     }
 
@@ -1044,6 +1173,7 @@ impl Pet {
             self.rest.next,
             self.rest.frame,
             self.recycle.next(),
+            self.action_preview_deadline(),
         ];
         let now = Instant::now();
         let next = events
@@ -1063,15 +1193,19 @@ impl Pet {
     }
 
     fn body(&self, clip: Option<usize>, press: Option<press_motion::Pose>) -> RECT {
-        let source = clip.map_or(&self.catalog.fallback, |index| {
-            &self.catalog.actions[index].source
-        });
-        let size = self.size();
+        let mut size = self.size();
+        let anchor = if let Some(index) = clip {
+            let action = &self.catalog.actions[index];
+            size = (size * u32::from(action.options.scale) + 50) / 100;
+            action.anchor(size)
+        } else {
+            self.catalog.fallback.anchor(size)
+        };
         scene::body_rect(
             self.foot,
             size as i32,
-            source.anchor(size),
-            self.mirrored(),
+            anchor,
+            self.clip_mirrored(clip),
             press,
         )
     }
@@ -1154,7 +1288,7 @@ impl Pet {
         };
         let press = self.press_pose();
         let body = self.body(*clip, press);
-        let mirror = self.mirrored();
+        let mirror = self.clip_mirrored(*clip);
         let (body, reaction) = self.paint_body(body, now, press);
         let pivot = press.map(|_| self.foot);
         let peeking = self.desktop.peek.is_hidden();
@@ -1312,7 +1446,9 @@ impl Pet {
     }
 
     fn click_feedback(&mut self, now: Instant) -> Result<()> {
-        self.start_press(now);
+        if !self.play_click_action()? && !self.sleep_video_on_screen() {
+            self.start_press(now);
+        }
         let line = speech_lines::choose(&self.store.settings.press_squash_lines, true, sample().0);
         self.say(line, now, Priority::Click)
     }
@@ -1321,22 +1457,23 @@ impl Pet {
         let clip = self.displayed.as_ref().unwrap().0;
         let body = self.body(clip, None);
         let settings = &self.store.settings;
-        let offset = if settings.drag_return_to_edge_enabled {
-            origin_edge.offset(body, self.work_area)
+        let (offset, edge) = if settings.drag_return_to_edge_enabled {
+            (origin_edge.offset(body, self.work_area), Some(origin_edge))
         } else if settings.edge_snap_enabled {
-            work_edge::Edge::snap_offset(
+            work_edge::Edge::snap(
                 body,
                 self.work_area,
                 settings.edge_snap_distance.round() as i32,
             )
         } else {
-            POINT::default()
+            (POINT::default(), None)
         };
         self.move_to(POINT {
             x: self.foot.x + offset.x,
             y: self.foot.y + offset.y,
         })?;
         self.store.settings.bottom_pinned = false;
+        self.store.settings.landed_edge = edge;
         self.record_position();
         self.changed();
         if let Some(panel) = &self.panel {
@@ -1400,6 +1537,7 @@ impl Pet {
                 isize::from(!self.store.settings.proximity_reaction_enabled),
             )?,
             window::SETTINGS => self.show_settings()?,
+            window::SLEEP => self.toggle_sleep(Instant::now()),
             focus::START..=focus::STOP => self.focus_command(id)?,
             recycle::CANCEL | recycle::CONFIRM => {
                 self.recycle_confirm(id == recycle::CONFIRM)?;
@@ -1409,9 +1547,16 @@ impl Pet {
             },
             id if id >= window::ACTION_BASE => {
                 let clip = (id - window::ACTION_BASE) as usize;
-                if clip < self.catalog.actions.len() {
+                if self.can_play_action()
+                    && self
+                        .catalog
+                        .actions
+                        .get(clip)
+                        .is_some_and(|action| !action.hidden && !action.removed)
+                {
                     self.wake_idle(Instant::now());
-                    self.select(clip)?;
+                    self.interrupt_sleep_action();
+                    self.request_action(clip)?;
                 }
             }
             _ => {}
@@ -1426,13 +1571,22 @@ impl Pet {
         }
         self.cancel_wander();
         self.focus_tick(Instant::now())?;
+        let actions_enabled = self.can_play_action();
         let choices = self
             .catalog
             .actions
             .iter()
             .enumerate()
-            .filter(|(index, _)| *index != self.catalog.idle)
-            .map(|(index, action)| (window::ACTION_BASE + index as u32, action.label.as_str()));
+            .filter(|(index, action)| {
+                *index != self.catalog.idle && !action.hidden && !action.removed
+            })
+            .map(|(index, action)| {
+                (
+                    window::ACTION_BASE + index as u32,
+                    action.label.as_str(),
+                    actions_enabled,
+                )
+            });
         let toggles = [
             self.store.settings.click_through,
             self.store.settings.mirrored,
@@ -1445,7 +1599,15 @@ impl Pet {
             self.store.settings.bottom_pinned,
         ];
         let settings = &self.store.settings;
-        let focus = settings.focus_session.menu(settings.focus_timer_enabled);
+        let mut focus = settings.focus_session.menu(settings.focus_timer_enabled);
+        if self.visible && settings.idle_state_enabled && !settings.follow_mouse {
+            let label = if self.rest.sleeping() {
+                "叫醒"
+            } else {
+                "睡觉"
+            };
+            focus.push((window::SLEEP, label.into(), true));
+        }
         let now = Instant::now();
         let focus_deadline = settings.focus_session.wait(false).map(|wait| now + wait);
         let recycle_deadline = self.recycle.next().filter(|_| self.recycle.pending());
@@ -1489,6 +1651,9 @@ impl Pet {
     fn event(&mut self, message: &MSG) -> Result<()> {
         match message.message {
             video::FRAME_READY => self.consume()?,
+            action_ipc::READY => self.receive_action_commands(),
+            action_ui::PACK_READY => self.receive_action_pack(),
+            file_picker::READY => self.receive_file_picker()?,
             window::SHOW_PET => self.show()?,
             window::DISPLAY_CHANGED => self.display_changed()?,
             window::TRAY_RESTORE => {
@@ -1496,7 +1661,7 @@ impl Pet {
                     eprintln!("恢复托盘图标失败：{error}");
                 }
             }
-            panel::FIELD_CHANGED if self.panel.is_some() => {
+            panel::FIELD_CHANGED if self.panel.is_some() && self.file_picker.is_none() => {
                 self.set_field(message.wParam as i32, message.lParam)?
             }
             panel::FOCUS_ACTION if self.panel.is_some() => {
@@ -1518,6 +1683,20 @@ impl Pet {
             {
                 self.save_and_close_settings()
             }
+            panel::PAGE_REQUESTED
+                if self
+                    .panel
+                    .as_ref()
+                    .is_some_and(|panel| panel.hwnd as usize == message.wParam) =>
+            {
+                let panel = self.panel.as_ref().unwrap();
+                let action_page_changed = panel.select_page(message.lParam as i32)?;
+                panel.refresh_focus(&self.store.settings);
+                if action_page_changed {
+                    self.action_field(panel::ACTION_PAGE)?;
+                }
+                self.dirty = true;
+            }
             panel::LAYOUT_CHANGED
                 if self
                     .panel
@@ -1534,7 +1713,9 @@ impl Pet {
                 self.show_menu(Some(window::tray_anchor(message.lParam)))?
             }
             WM_RBUTTONUP => {
-                self.wake_idle(Instant::now());
+                if !self.rest.sleeping() {
+                    self.wake_idle(Instant::now());
+                }
                 self.show_menu(None)?;
             }
             WM_MBUTTONUP => self.command(window::TOGGLE)?,
@@ -1546,7 +1727,10 @@ impl Pet {
                     .position(|action| action.id == "wave")
                 {
                     self.wake_idle(Instant::now());
-                    self.select(clip)?;
+                    if self.can_play_action() {
+                        self.interrupt_sleep_action();
+                        self.request_action(clip)?;
+                    }
                 }
             }
             WM_KEYDOWN if message.wParam == b'H' as usize => self.command(window::TOGGLE)?,
@@ -1585,8 +1769,9 @@ impl Pet {
                         self.reset_desktop_effects(now);
                         self.press = None;
                         self.dirty = true;
-                        let origin =
-                            work_edge::Edge::nearest(self.body(clip, None), self.work_area);
+                        let origin = self.placement_edge().unwrap_or_else(|| {
+                            work_edge::Edge::nearest(self.body(clip, None), self.work_area)
+                        });
                         let settings = &self.store.settings;
                         let hold_at = (settings.press_squash_hold && settings.squash_strength > 0.)
                             .then_some(now + press::HOLD_DELAY);
@@ -1691,6 +1876,10 @@ impl Pet {
             self.refresh_drop_feedback();
             // A Win32 menu can dispatch frame notifications in its own message loop.
             self.consume()?;
+            self.receive_action_commands();
+            self.receive_action_pack();
+            self.receive_file_picker()?;
+            self.leave_action_preview();
             let now = Instant::now();
             if self.save_at.is_some_and(|due| now >= due) {
                 if let Err(error) = self.save() {
@@ -1698,6 +1887,15 @@ impl Pet {
                 }
             }
             self.advance(now)?;
+            if !self.dirty
+                && self
+                    .action_preview_deadline()
+                    .is_some_and(|deadline| now >= deadline)
+            {
+                if let Some(panel) = &self.panel {
+                    panel.render_preview(self, now);
+                }
+            }
             self.redraw(now)?;
             if self.poll_focus_input() {
                 self.focus_input()?;
@@ -1729,11 +1927,15 @@ impl Pet {
 
 fn run() -> Result<()> {
     let options = Options::parse(env::args_os().skip(1))?;
+    let path = config::settings_path(options.settings, options.production)?;
+    if let Some(command) = options.action_command {
+        let response = action_ipc::call(&path, command)?;
+        return action_ipc::write_stdout(&response);
+    }
     let Some(instance) = instance::Instance::start(options.production, options.rollback.is_none())?
     else {
         return Ok(());
     };
-    let path = config::settings_path(options.settings, options.production)?;
     if let Some(legacy) = options.rollback {
         let executable = std::path::absolute(legacy)?;
         if !executable.is_file()
@@ -1752,12 +1954,26 @@ fn run() -> Result<()> {
         );
         return Ok(());
     }
-    let catalog = Arc::new(Catalog::load(&options.manifest)?);
+    let mut catalog = Catalog::load(&options.manifest)?;
+    let action_profile = options.action_server.then(|| path.clone());
     if options.production {
         migration::capture(&path)?;
     }
     let notification_settings = path.clone();
     let mut store = Store::open(path, options.import_settings)?;
+    let mut action_error = catalog
+        .load_builtin_options(&store.settings.builtin_actions)
+        .err()
+        .map(|error| {
+            let status = format!("读取内置动作设置失败：{error}");
+            eprintln!("{status}");
+            status
+        });
+    if let Err(error) = catalog.load_imported(&store.action_dir()) {
+        let status = format!("读取已导入动作失败：{error}");
+        eprintln!("{status}");
+        action_error.get_or_insert(status);
+    }
     if let Err(error) = media::cleanup_imports(&store) {
         eprintln!("清理过期素材失败：{error}");
     }
@@ -1811,7 +2027,7 @@ fn run() -> Result<()> {
         y: store.settings.y.unwrap_or(center.y - canvas as i32 / 2) + anchor.y,
     };
     let work_area = window::work_area(foot)?;
-    let worker = Worker::start(hwnd as usize, Arc::clone(&catalog))?;
+    let worker = Worker::start(hwnd as usize, catalog.fallback.clone())?;
     let recycle = recycle::Receiver::register(hwnd)?;
     let tray = window::Tray::add(hwnd, options.production, notification_settings);
     let mut pet = Pet {
@@ -1820,6 +2036,9 @@ fn run() -> Result<()> {
         recycle,
         worker,
         catalog,
+        actions: action_runtime::State::default(),
+        action_ui: action_ui::State::default(),
+        action_ipc: None,
         fixed_pixels: options.size,
         dpi,
         foot,
@@ -1835,6 +2054,7 @@ fn run() -> Result<()> {
         dirty: false,
         store,
         panel: None,
+        file_picker: None,
         production: options.production,
         system_status,
         controls: pet_controls::Controls::default(),
@@ -1854,6 +2074,21 @@ fn run() -> Result<()> {
         desktop: desktop::State::default(),
         rest: idle::State::default(),
     };
+    if let Some(profile) = action_profile {
+        pet.action_ipc = Some(action_ipc::Server::start(&profile, hwnd)?);
+    }
+    if let Some(status) = action_error {
+        pet.set_media_status(status);
+    }
+    let settings = &pet.store.settings;
+    if settings.keeps_landed_edge()
+        && settings.landed_edge.is_none()
+        && settings.x.is_some()
+        && settings.y.is_some()
+    {
+        let body = pet.body(Some(pet.catalog.idle), None);
+        pet.store.settings.landed_edge = work_edge::Edge::flush(body, pet.work_area);
+    }
     pet.place_in_work_area()?;
     if pet.store.settings.click_through {
         window::set_click_through(hwnd, true)?;

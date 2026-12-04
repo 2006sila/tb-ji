@@ -112,7 +112,7 @@ impl Pet {
             }
         };
         if can_peek {
-            let flipped = self.mirrored();
+            let flipped = self.clip_mirrored(*clip);
             let hidden = self.desktop.peek.is_hidden();
             let pointer = cursor.map(|point| {
                 (
@@ -157,5 +157,59 @@ impl Pet {
             64
         };
         self.desktop.next = Some(now + Duration::from_millis(delay));
+    }
+
+    /// Refits the hidden exposure to the frame that was just installed. Frames change
+    /// the silhouette at playback rate while the setting width stays put, so this
+    /// scans only while the pet is hidden: an awake pet has no projection to refit.
+    pub(super) fn refresh_peek_frame(&mut self, now: Instant) {
+        if !self.desktop.peek.is_hidden() {
+            return;
+        }
+        let Some((clip, frame)) = &self.displayed else {
+            return;
+        };
+        let body = self.body(*clip, None);
+        let flipped = self.clip_mirrored(*clip);
+        let visible = self.store.settings.peek_visible_pixels.round() as i32;
+        let dirty = self.desktop.peek.refit(
+            now,
+            || visible_bounds(&frame.pixels, frame.canvas, body, flipped),
+            self.work_area,
+            visible,
+        );
+        self.dirty |= dirty;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mirrored_silhouettes_expose_the_opposite_side() {
+        let size = 4;
+        let mut pixels = vec![0u8; size * size * 4];
+        for y in 0..size {
+            for x in 0..2 {
+                pixels[(y * size + x) * 4 + 3] = 255;
+            }
+        }
+        let body = RECT {
+            left: 100,
+            top: 200,
+            right: 140,
+            bottom: 240,
+        };
+        let plain = visible_bounds(&pixels, size as u32, body, false);
+        assert_eq!(
+            (plain.left, plain.top, plain.right, plain.bottom),
+            (100, 200, 120, 240)
+        );
+        let mirrored = visible_bounds(&pixels, size as u32, body, true);
+        assert_eq!(
+            (mirrored.left, mirrored.top, mirrored.right, mirrored.bottom),
+            (120, 200, 140, 240)
+        );
     }
 }

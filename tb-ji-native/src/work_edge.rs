@@ -1,8 +1,10 @@
+use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{POINT, RECT};
 
 use crate::scene;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub(super) enum Edge {
     Left,
     Right,
@@ -29,20 +31,35 @@ impl Edge {
         .unwrap()
     }
 
-    pub(super) fn snap_offset(body: RECT, area: RECT, distance: i32) -> POINT {
+    pub(super) fn snap(body: RECT, area: RECT, distance: i32) -> (POINT, Option<Self>) {
         let constrained = scene::constrain_foot(POINT::default(), body, area);
         // Clamping already places a body outside the work area against an edge.
         if constrained.x != 0 || constrained.y != 0 {
-            return constrained;
+            let edge = if constrained.x != 0 && body.left + constrained.x == area.left {
+                Self::Left
+            } else if constrained.x != 0 {
+                Self::Right
+            } else if body.top + constrained.y == area.top {
+                Self::Top
+            } else {
+                Self::Bottom
+            };
+            return (constrained, Some(edge));
         }
         let (edge, gap) = Self::nearest_with_gap(body, area);
         if gap.abs() > distance {
-            return constrained;
+            return (constrained, None);
         }
-        match edge {
+        let offset = match edge {
             Self::Left | Self::Right => POINT { x: gap, y: 0 },
             Self::Top | Self::Bottom => POINT { x: 0, y: gap },
-        }
+        };
+        (offset, Some(edge))
+    }
+
+    pub(super) fn flush(body: RECT, area: RECT) -> Option<Self> {
+        let (edge, gap) = Self::nearest_with_gap(body, area);
+        (gap == 0).then_some(edge)
     }
 
     // The parallel axis goes through scene::constrain_foot so a move to the edge
@@ -180,15 +197,32 @@ mod tests {
     fn snap_applies_only_the_nearest_edge_within_the_distance() {
         let near_top = body(AREA.left + 20, AREA.top + 12, 150, 150);
         let tied = body(AREA.left + 12, AREA.top + 12, 150, 150);
-        assert_eq!(point(Edge::snap_offset(near_top, AREA, 12)), (0, -12));
-        assert_eq!(point(Edge::snap_offset(near_top, AREA, 11)), (0, 0));
-        assert_eq!(point(Edge::snap_offset(tied, AREA, 12)), (-12, 0));
+        let (offset, edge) = Edge::snap(near_top, AREA, 12);
+        assert_eq!((point(offset), edge), ((0, -12), Some(Edge::Top)));
+        let (offset, edge) = Edge::snap(near_top, AREA, 11);
+        assert_eq!((point(offset), edge), ((0, 0), None));
+        let (offset, edge) = Edge::snap(tied, AREA, 12);
+        assert_eq!((point(offset), edge), ((-12, 0), Some(Edge::Left)));
     }
 
     #[test]
     fn snap_clamps_an_overhang_without_pulling_the_parallel_axis() {
         let overhang = body(AREA.left - 65, AREA.top + 12, 150, 150);
-        assert_eq!(point(Edge::snap_offset(overhang, AREA, 24)), (65, 0));
-        assert_eq!(point(Edge::snap_offset(overhang, AREA, 0)), (65, 0));
+        for distance in [0, 24] {
+            let (offset, edge) = Edge::snap(overhang, AREA, distance);
+            assert_eq!((point(offset), edge), ((65, 0), Some(Edge::Left)));
+        }
+    }
+
+    #[test]
+    fn flush_drop_keeps_its_side_after_the_action_shrinks() {
+        let large = body(AREA.left, 100, 300, 300);
+        let (offset, edge) = Edge::snap(large, AREA, 0);
+        assert_eq!(point(offset), (0, 0));
+        let idle = body(AREA.left + 50, 200, 200, 200);
+        let landed = crate::desktop::offset_rect(idle, edge.unwrap().offset(idle, AREA));
+        assert_eq!(landed.left, AREA.left);
+        assert_eq!(landed.top, 200);
+        assert_eq!(Edge::flush(landed, AREA), Some(Edge::Left));
     }
 }

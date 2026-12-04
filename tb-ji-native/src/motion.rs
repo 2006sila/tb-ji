@@ -1,11 +1,88 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs,
+    io::{ErrorKind, Write},
     path::{Component, Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::POINT;
+
+use crate::config::{replace, sibling, Store};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Trigger {
+    #[default]
+    Manual,
+    Click,
+    Idle,
+    SleepStart,
+    SleepLoop,
+    SleepEnd,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ActionOptions {
+    pub label: Option<String>,
+    pub foot: Option<[u16; 2]>,
+    pub scale: u16,
+    pub no_mirror: bool,
+    pub trigger: Trigger,
+    pub weight: u16,
+    pub next: Option<String>,
+}
+
+impl Default for ActionOptions {
+    fn default() -> Self {
+        Self {
+            label: None,
+            foot: None,
+            scale: 100,
+            no_mirror: false,
+            trigger: Trigger::Manual,
+            weight: 1,
+            next: None,
+        }
+    }
+}
+
+impl ActionOptions {
+    pub fn validate(&self) -> Result<(), String> {
+        if self
+            .label
+            .as_ref()
+            .is_some_and(|label| label.trim().is_empty() || label.contains('\0'))
+        {
+            return Err("动作名称不能为空或包含空字符".into());
+        }
+        if self
+            .foot
+            .is_some_and(|[x, y]| u32::from(x.max(y)) > IMPORTED_ANCHOR_SPACE)
+        {
+            return Err("脚点坐标必须在 0 到 1024 之间".into());
+        }
+        if !(50..=150).contains(&self.scale) {
+            return Err("动作缩放必须在 50% 到 150% 之间".into());
+        }
+        if !(1..=100).contains(&self.weight) {
+            return Err("动作权重必须在 1 到 100 之间".into());
+        }
+        if self.next.as_ref().is_some_and(|id| id.trim().is_empty()) {
+            return Err("后续动作 ID 不能为空".into());
+        }
+        Ok(())
+    }
+
+    pub fn anchor(&self, source: &Source, size: u32) -> POINT {
+        match self.foot {
+            Some(foot) => normalized_anchor(foot.map(u32::from), size),
+            None => source.anchor(size),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -20,6 +97,24 @@ struct Manifest {
     idle: String,
     fallback: Source,
     actions: Vec<Entry>,
+    bindings: Option<ManifestBindings>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestBindings {
+    sleep: Option<SleepBinding>,
+    wander: Option<String>,
+    drag: Option<String>,
+    work_done: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SleepBinding {
+    start: String,
+    r#loop: String,
+    end: String,
 }
 
 #[derive(Deserialize)]
@@ -32,14 +127,85 @@ struct Entry {
     foot: [u32; 2],
     playback: Playback,
     next: Option<String>,
+    #[serde(default)]
+    hidden: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
     pub path: PathBuf,
     pub canvas: [u32; 2],
     pub foot: [u32; 2],
+}
+
+// Imported clips have no manifest canvas: the decoder detects it from the file.
+const IMPORTED_CANVAS: [u32; 2] = [0, 0];
+const IMPORTED_ANCHOR_SPACE: u32 = 1024;
+const IMPORTED_LABEL: &str = "导入动作";
+
+pub fn clip_options_path(path: &Path) -> PathBuf {
+    sibling(path, ".json")
+}
+
+fn imported_label(path: &Path) -> String {
+    let label = path.file_stem().unwrap_or_default().to_string_lossy();
+    if label.trim().is_empty() {
+        IMPORTED_LABEL.into()
+    } else {
+        label.into_owned()
+    }
+}
+
+fn load_options(path: &Path) -> ActionOptions {
+    let path = clip_options_path(path);
+    let options = match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<ActionOptions>(&bytes)
+            .map_err(|error| error.to_string())
+            .and_then(|options| {
+                options.validate()?;
+                Ok(options)
+            }),
+        Err(error) if error.kind() == ErrorKind::NotFound => return ActionOptions::default(),
+        Err(error) => Err(error.to_string()),
+    };
+    options.unwrap_or_else(|error| {
+        eprintln!("{}: 动作设置无效：{error}", path.display());
+        ActionOptions::default()
+    })
+}
+
+fn save_options(path: &Path, options: &ActionOptions) -> crate::Result<()> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let temp = sibling(path, &format!(".{}.{sequence}.tmp", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp)?;
+    let result = (|| -> crate::Result<()> {
+        serde_json::to_writer_pretty(&mut file, options)?;
+        file.write_all(b"\n")?;
+        file.sync_all()?;
+        drop(file);
+        replace(path, &temp, None)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        if let Err(error) = fs::remove_file(&temp) {
+            eprintln!("{}: 清理动作设置临时文件失败：{error}", temp.display());
+        }
+    }
+    result.map_err(|error| format!("{}: {error}", path.display()).into())
+}
+
+fn normalized_anchor([x, y]: [u32; 2], size: u32) -> POINT {
+    let space = u64::from(IMPORTED_ANCHOR_SPACE);
+    let scale = |value| ((u64::from(value) * u64::from(size) + space / 2) / space) as i32;
+    POINT {
+        x: scale(x),
+        y: scale(y),
+    }
 }
 
 impl Source {
@@ -69,6 +235,10 @@ impl Source {
 
     pub fn anchor(&self, size: u32) -> POINT {
         let [width, height] = self.canvas;
+        if self.canvas == IMPORTED_CANVAS {
+            // Imported foot anchors are authored in a 1024-unit output square and scale to size.
+            return normalized_anchor(self.foot, size);
+        }
         let longest = width.max(height);
         let scale = |value| (value * size + longest / 2) / longest;
         POINT {
@@ -78,18 +248,116 @@ impl Source {
     }
 }
 
+#[derive(Clone)]
 pub struct Action {
     pub id: String,
     pub label: String,
     pub source: Source,
     pub playback: Playback,
-    pub next: Option<usize>,
+    pub options: ActionOptions,
+    pub imported: bool,
+    pub hidden: bool,
+    pub removed: bool,
 }
 
+impl Action {
+    pub(super) fn editable(&self) -> bool {
+        !self.hidden && !self.removed && self.playback == Playback::Once
+    }
+
+    pub fn anchor(&self, size: u32) -> POINT {
+        self.options.anchor(&self.source, size)
+    }
+}
+
+#[derive(Clone)]
 pub struct Catalog {
     pub actions: Vec<Action>,
     pub idle: usize,
     pub fallback: Source,
+    pub(super) bindings: Bindings,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub(super) struct Bindings {
+    pub(super) sleep: Option<[usize; 3]>,
+    pub(super) wander: Option<usize>,
+    pub(super) drag: Option<usize>,
+    pub(super) work_done: Option<usize>,
+}
+
+impl ManifestBindings {
+    fn resolve(
+        &self,
+        entries: &[Entry],
+        indexes: &HashMap<&str, usize>,
+        idle: usize,
+    ) -> Result<Bindings, String> {
+        let mut assigned = [(idle, ""); 6];
+        let mut assigned_count = 0;
+        let mut resolve = |role: &'static str, id: &str, playback, require_hidden| {
+            let &index = indexes
+                .get(id)
+                .ok_or_else(|| format!("bindings.{role}: unknown action ID {id}"))?;
+            if index == idle {
+                return Err(format!("bindings.{role}: {id} is the idle action"));
+            }
+            let entry = &entries[index];
+            if entry.playback != playback {
+                let expected = match playback {
+                    Playback::Loop => "loop",
+                    Playback::Once => "once",
+                };
+                return Err(format!(
+                    "bindings.{role}: {id} must use playback {expected}"
+                ));
+            }
+            if require_hidden && !entry.hidden {
+                return Err(format!("bindings.{role}: {id} requires hidden: true"));
+            }
+            if let Some((_, previous)) = assigned[..assigned_count]
+                .iter()
+                .find(|(assigned_index, _)| *assigned_index == index)
+            {
+                return Err(format!(
+                    "bindings.{role}: {id} is already bound to {previous}"
+                ));
+            }
+            assigned[assigned_count] = (index, role);
+            assigned_count += 1;
+            Ok(index)
+        };
+
+        let sleep = match &self.sleep {
+            Some(sleep) => Some([
+                resolve("sleep.start", &sleep.start, Playback::Once, true)?,
+                resolve("sleep.loop", &sleep.r#loop, Playback::Loop, true)?,
+                resolve("sleep.end", &sleep.end, Playback::Once, true)?,
+            ]),
+            None => None,
+        };
+        let wander = self
+            .wander
+            .as_deref()
+            .map(|id| resolve("wander", id, Playback::Loop, true))
+            .transpose()?;
+        let drag = self
+            .drag
+            .as_deref()
+            .map(|id| resolve("drag", id, Playback::Loop, true))
+            .transpose()?;
+        let work_done = self
+            .work_done
+            .as_deref()
+            .map(|id| resolve("work_done", id, Playback::Once, false))
+            .transpose()?;
+        Ok(Bindings {
+            sleep,
+            wander,
+            drag,
+            work_done,
+        })
+    }
 }
 
 impl Catalog {
@@ -122,17 +390,17 @@ impl Catalog {
         if manifest.actions[idle].playback != Playback::Loop {
             return Err("idle action must loop".into());
         }
+        let bindings = manifest
+            .bindings
+            .as_ref()
+            .map(|bindings| bindings.resolve(&manifest.actions, &indexes, idle))
+            .transpose()?
+            .unwrap_or_default();
         let mut actions = Vec::with_capacity(manifest.actions.len());
         for entry in &manifest.actions {
-            let next = match &entry.next {
-                Some(id) if entry.playback == Playback::Once => Some(
-                    *indexes
-                        .get(id.as_str())
-                        .ok_or_else(|| format!("{}: unknown next action {id}", entry.id))?,
-                ),
-                Some(_) => return Err(format!("{}: only a one-shot action takes next", entry.id)),
-                None => None,
-            };
+            if entry.next.is_some() && entry.playback != Playback::Once {
+                return Err(format!("{}: only a one-shot action takes next", entry.id));
+            }
             let source = Source {
                 path: entry.path.clone(),
                 canvas: entry.canvas,
@@ -144,21 +412,735 @@ impl Catalog {
                 label: entry.label.clone(),
                 source,
                 playback: entry.playback,
-                next,
+                options: ActionOptions {
+                    next: entry.next.clone(),
+                    ..ActionOptions::default()
+                },
+                imported: false,
+                hidden: entry.hidden,
+                removed: false,
             });
         }
-        Ok(Self {
+        let catalog = Self {
             actions,
             idle,
             fallback: manifest.fallback.resolve(directory, "png")?,
-        })
+            bindings,
+        };
+        for (index, action) in catalog.actions.iter().enumerate() {
+            catalog.validate_chain(index, action.options.next.as_deref(), false)?;
+        }
+        Ok(catalog)
+    }
+
+    pub fn load_imported(&mut self, directory: &Path) -> crate::Result<()> {
+        let entries = match fs::read_dir(directory) {
+            Ok(entries) => Some(entries),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(error) => return Err(error.into()),
+        };
+        let mut paths = Vec::new();
+        for entry in entries.into_iter().flatten() {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let imported = path
+                .extension()
+                .and_then(|value| value.to_str())
+                .is_some_and(|value| value.eq_ignore_ascii_case("webm"));
+            if imported {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        for path in paths {
+            self.add_imported(path);
+        }
+        for action in self.actions.iter().filter(|action| !action.removed) {
+            if let Some(id) = &action.options.next {
+                if self.index_by_id(id).is_none() {
+                    eprintln!("{}: 找不到后续动作 {id}", action.id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn append_imported(&mut self, path: PathBuf) -> usize {
+        let anchor = self.actions[self.idle].anchor(IMPORTED_ANCHOR_SPACE);
+        let stem = imported_label(&path);
+        let options = load_options(&path);
+        let index = self.actions.len();
+        self.actions.push(Action {
+            id: format!("imported:{stem}"),
+            label: options.label.clone().unwrap_or(stem),
+            source: Source {
+                path,
+                canvas: IMPORTED_CANVAS,
+                foot: [anchor.x as u32, anchor.y as u32],
+            },
+            playback: Playback::Once,
+            options,
+            imported: true,
+            hidden: false,
+            removed: false,
+        });
+        index
+    }
+
+    pub(super) fn validate_imports(
+        mut self,
+        paths: impl IntoIterator<Item = PathBuf>,
+    ) -> Result<(), String> {
+        let start = self.actions.len();
+        for path in paths {
+            let id = format!("imported:{}", imported_label(&path));
+            if self.index_by_id(&id).is_some() {
+                return Err(format!("动作 ID 已存在：{id}"));
+            }
+            self.append_imported(path);
+        }
+        for index in start..self.actions.len() {
+            self.validate_chain(index, self.actions[index].options.next.as_deref(), true)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn add_imported(&mut self, path: PathBuf) {
+        let index = self.append_imported(path);
+        let action = &self.actions[index];
+        if let Err(error) = self.validate_chain(index, action.options.next.as_deref(), true) {
+            eprintln!(
+                "{}: {error}",
+                clip_options_path(&action.source.path).display()
+            );
+            self.actions[index].options.next = None;
+        }
+    }
+
+    pub(super) fn load_builtin_options(
+        &mut self,
+        settings: &BTreeMap<String, ActionOptions>,
+    ) -> Result<(), String> {
+        let overrides = self
+            .actions
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| !action.imported && action.editable())
+            .filter_map(|(index, action)| settings.get(&action.id).map(|options| (index, options)))
+            .collect::<Vec<_>>();
+        for &(index, options) in &overrides {
+            options
+                .validate()
+                .map_err(|error| format!("{}：{error}", self.actions[index].id))?;
+        }
+        let defaults: Vec<_> = overrides
+            .iter()
+            .map(|&(index, options)| {
+                std::mem::replace(&mut self.actions[index].options, options.clone())
+            })
+            .collect();
+        for &(index, _) in &overrides {
+            if let Err(error) =
+                self.validate_chain(index, self.actions[index].options.next.as_deref(), true)
+            {
+                for ((index, _), options) in overrides.into_iter().zip(defaults) {
+                    self.actions[index].options = options;
+                }
+                return Err(error);
+            }
+        }
+        for (index, options) in overrides {
+            if let Some(label) = &options.label {
+                self.actions[index].label.clone_from(label);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn update_builtin(
+        &mut self,
+        index: usize,
+        options: ActionOptions,
+        store: &mut Store,
+    ) -> crate::Result<()> {
+        let action = &self.actions[index];
+        debug_assert!(!action.imported && action.editable());
+        options.validate()?;
+        let label = options.label.as_ref().ok_or("请填写动作名称。")?;
+        self.validate_chain(index, options.next.as_deref(), false)?;
+        store.save_builtin_action(&action.id, options.clone())?;
+        let action = &mut self.actions[index];
+        action.label.clone_from(label);
+        action.options = options;
+        Ok(())
+    }
+
+    pub fn update_imported(&mut self, index: usize, options: ActionOptions) -> crate::Result<()> {
+        options.validate()?;
+        let path = &self.imported_action(index)?.source.path;
+        self.validate_chain(index, options.next.as_deref(), false)?;
+        save_options(&clip_options_path(path), &options)?;
+
+        let action = &mut self.actions[index];
+        action.label = options
+            .label
+            .clone()
+            .unwrap_or_else(|| imported_label(&action.source.path));
+        action.options = options;
+        Ok(())
+    }
+
+    pub fn remove_imported(&mut self, index: usize) -> crate::Result<()> {
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let path = &self.imported_action(index)?.source.path;
+        let sidecar = clip_options_path(path);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let staged = path.with_file_name(format!(".removed-{}-{sequence}.tmp", std::process::id()));
+        let has_sidecar = match crate::video::publish_new(&sidecar, &staged) {
+            Ok(()) => true,
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => return Err(format!("{}: {error}", sidecar.display()).into()),
+        };
+        if let Err(error) = fs::remove_file(path) {
+            if has_sidecar {
+                if let Err(rollback) = crate::video::publish_new(&staged, &sidecar) {
+                    return Err(format!(
+                        "{}: {error}；无法恢复动作设置：{rollback}，副本保存在 {}",
+                        path.display(),
+                        staged.display()
+                    )
+                    .into());
+                }
+            }
+            return Err(format!("{}: {error}", path.display()).into());
+        }
+        self.actions[index].removed = true;
+        if has_sidecar {
+            if let Err(error) = fs::remove_file(&staged) {
+                eprintln!(
+                    "{}: 无法清理已移除动作的临时设置：{error}",
+                    staged.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn imported_action(&self, index: usize) -> Result<&Action, String> {
+        self.actions
+            .get(index)
+            .filter(|action| action.imported && !action.removed)
+            .ok_or_else(|| "只能修改现有的导入动作".into())
+    }
+
+    fn index_by_id(&self, id: &str) -> Option<usize> {
+        self.actions
+            .iter()
+            .position(|action| !action.removed && action.id == id)
+    }
+
+    fn validate_chain<'a>(
+        &'a self,
+        index: usize,
+        mut next: Option<&'a str>,
+        allow_missing: bool,
+    ) -> Result<(), String> {
+        if next.is_some()
+            && (self
+                .bindings
+                .sleep
+                .is_some_and(|sleep| sleep.contains(&index))
+                || self.bindings.wander == Some(index)
+                || self.bindings.drag == Some(index)
+                || self.bindings.work_done == Some(index))
+        {
+            return Err(format!(
+                "{}: a bound action cannot define next",
+                self.actions[index].id
+            ));
+        }
+        for _ in 0..self.actions.len() {
+            let Some(id) = next else {
+                return Ok(());
+            };
+            let Some(target) = self.index_by_id(id) else {
+                return if allow_missing {
+                    Ok(())
+                } else {
+                    Err(format!("找不到后续动作 {id}"))
+                };
+            };
+            if target == index {
+                return Err(format!("后续动作形成循环：{id}"));
+            }
+            next = self.actions[target].options.next.as_deref();
+        }
+        Err("后续动作形成循环".into())
     }
 
     pub fn after(&self, index: usize) -> usize {
         let action = &self.actions[index];
+        if action.removed {
+            return self.idle;
+        }
         match action.playback {
             Playback::Loop => index,
-            Playback::Once => action.next.unwrap_or(self.idle),
+            Playback::Once => action
+                .options
+                .next
+                .as_deref()
+                .and_then(|id| self.index_by_id(id))
+                .unwrap_or(self.idle),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        env,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    const MANIFEST: &str = r#"{
+        "idle": "idle",
+        "fallback": { "path": "idle.png", "canvas": [640, 640], "foot": [320, 616] },
+        "actions": [
+            {
+                "id": "idle",
+                "label": "待机",
+                "path": "idle.webm",
+                "canvas": [640, 640],
+                "foot": [320, 616],
+                "playback": "loop"
+            }
+        ]
+    }"#;
+
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Self {
+            let stamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let dir = env::temp_dir().join(format!(
+                "tb-ji-motion-{}-{name}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn restores_imported_clips_as_one_shot_actions_after_the_manifest() {
+        let temp = Temp::new("imports");
+        let manifest = temp.0.join("actions.json");
+        fs::write(&manifest, MANIFEST).unwrap();
+        let mut catalog = Catalog::load(&manifest).unwrap();
+
+        catalog.load_imported(&temp.0.join("missing")).unwrap();
+        assert_eq!(catalog.actions.len(), 1);
+
+        let actions = temp.0.join("actions");
+        fs::create_dir_all(&actions).unwrap();
+        for file in ["b.webm", "A.WEBM", "skip.tmp", "notes.txt"] {
+            fs::write(actions.join(file), b"stub").unwrap();
+        }
+        fs::create_dir(actions.join("nested.webm")).unwrap();
+        catalog.load_imported(&actions).unwrap();
+
+        assert_eq!(catalog.actions.len(), 3);
+        let labels: Vec<&str> = catalog.actions[1..]
+            .iter()
+            .map(|action| action.label.as_str())
+            .collect();
+        assert_eq!(labels, vec!["A", "b"]);
+
+        let idle_anchor = catalog.actions[catalog.idle].source.anchor(1024);
+        assert_eq!((idle_anchor.x, idle_anchor.y), (512, 986));
+        for index in 1..catalog.actions.len() {
+            let action = &catalog.actions[index];
+            assert!(action.playback == Playback::Once);
+            assert_eq!(action.options.next, None);
+            assert_eq!(action.source.canvas, [0, 0]);
+            let anchor = action.source.anchor(1024);
+            assert_eq!((anchor.x, anchor.y), (idle_anchor.x, idle_anchor.y));
+            assert!(action.id.starts_with("imported:"));
+            assert_eq!(catalog.after(index), catalog.idle);
+        }
+        let scaled = catalog.actions[1].source.anchor(256);
+        assert_eq!((scaled.x, scaled.y), (128, 247));
+
+        catalog.add_imported(PathBuf::from(" .webm"));
+        assert_eq!(catalog.actions[3].label, IMPORTED_LABEL);
+    }
+
+    #[test]
+    fn imports_sidecars_and_uses_idle_when_a_successor_is_missing() {
+        let temp = Temp::new("sidecars");
+        let mut catalog = catalog(&temp);
+        let first = write_clip(&temp, "first.WEBM");
+        let malformed = write_clip(&temp, "malformed.webm");
+        let missing = write_clip(&temp, "missing.webm");
+        write_clip(&temp, "second.webm");
+
+        let sidecar = clip_options_path(&first);
+        assert_eq!(sidecar.file_name().unwrap(), "first.WEBM.json");
+        fs::write(
+            sidecar,
+            r#"{"label":"自定义","foot":[0,1024],"scale":150,"no_mirror":true,"trigger":"sleep_start","weight":100,"next":"imported:second"}"#,
+        )
+        .unwrap();
+        fs::write(clip_options_path(&malformed), r#"{"scale":151}"#).unwrap();
+        fs::write(clip_options_path(&missing), r#"{"next":"imported:absent"}"#).unwrap();
+
+        catalog.load_imported(&temp.0).unwrap();
+        let action = &catalog.actions[1];
+        assert_eq!(action.source.path, first);
+        assert_eq!(action.id, "imported:first");
+        assert_eq!(action.label, "自定义");
+        let anchor = action.anchor(256);
+        assert_eq!((anchor.x, anchor.y), (0, 256));
+        assert_eq!(action.options.trigger, Trigger::SleepStart);
+        assert_eq!(action.options.scale, 150);
+        assert_eq!(action.options.weight, 100);
+        assert!(action.options.no_mirror);
+        assert_eq!(catalog.after(1), 4);
+        assert_eq!(catalog.actions[2].options, ActionOptions::default());
+        assert_eq!(
+            catalog.actions[3].options.next.as_deref(),
+            Some("imported:absent")
+        );
+        assert_eq!(catalog.after(3), catalog.idle);
+    }
+
+    #[test]
+    fn edits_persist_without_changing_id_and_reject_invalid_successors() {
+        let temp = Temp::new("edits");
+        let mut catalog = catalog(&temp);
+        let first = write_clip(&temp, "first.webm");
+        let second = write_clip(&temp, "second.webm");
+        catalog.add_imported(first.clone());
+        catalog.add_imported(second.clone());
+        let options = ActionOptions {
+            label: Some("新名称".into()),
+            foot: Some([768, 800]),
+            trigger: Trigger::Click,
+            next: Some("imported:second".into()),
+            ..ActionOptions::default()
+        };
+        catalog.update_imported(1, options.clone()).unwrap();
+        let saved = fs::read(clip_options_path(&first)).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<ActionOptions>(&saved).unwrap(),
+            options
+        );
+        assert_eq!(catalog.actions[1].label, "新名称");
+        assert_eq!(catalog.actions[1].id, "imported:first");
+        let anchor = catalog.actions[1].anchor(256);
+        assert_eq!((anchor.x, anchor.y), (192, 200));
+        assert_eq!(catalog.after(1), 2);
+
+        for id in ["imported:first", "imported:missing"] {
+            let mut invalid = options.clone();
+            invalid.next = Some(id.into());
+            assert!(catalog.update_imported(1, invalid).is_err());
+        }
+        let cycle = ActionOptions {
+            next: Some("imported:first".into()),
+            ..ActionOptions::default()
+        };
+        assert!(catalog.update_imported(2, cycle).is_err());
+        assert!(!clip_options_path(&second).exists());
+        assert_eq!(fs::read(clip_options_path(&first)).unwrap(), saved);
+        assert_eq!(catalog.after(1), 2);
+
+        catalog
+            .update_imported(1, ActionOptions::default())
+            .unwrap();
+        assert_eq!(load_options(&first), ActionOptions::default());
+        assert_eq!(catalog.actions[1].label, "first");
+        let anchor = catalog.actions[1].anchor(256);
+        assert_eq!((anchor.x, anchor.y), (128, 247));
+    }
+
+    #[test]
+    fn builtin_edits_survive_restart_and_keep_the_meal_chain() {
+        let temp = Temp::new("builtin-edits");
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/motion/actions.json");
+        let profile = temp.0.join("settings.json");
+        let mut store = Store::open(profile.clone(), None).unwrap();
+        let mut catalog = Catalog::load(&manifest).unwrap();
+        let wave = catalog.index_by_id("wave").unwrap();
+        let meal = catalog.index_by_id("eat_in").unwrap();
+        let options = ActionOptions {
+            label: Some("试用挥手".into()),
+            foot: Some([480, 950]),
+            scale: 120,
+            no_mirror: true,
+            trigger: Trigger::Click,
+            ..ActionOptions::default()
+        };
+        catalog
+            .update_builtin(wave, options.clone(), &mut store)
+            .unwrap();
+        let mut bad = options.clone();
+        bad.next = Some("wave".into());
+        assert!(catalog.update_builtin(wave, bad, &mut store).is_err());
+
+        fs::create_dir(sibling(&profile, ".tmp")).unwrap();
+        let mut unsaved = options.clone();
+        unsaved.scale = 130;
+        assert!(catalog.update_builtin(wave, unsaved, &mut store).is_err());
+        assert_eq!(catalog.actions[wave].options, options);
+        assert_eq!(store.settings.builtin_actions["wave"], options);
+
+        let store = Store::open(profile, None).unwrap();
+        let mut restarted = Catalog::load(&manifest).unwrap();
+        restarted
+            .load_builtin_options(&store.settings.builtin_actions)
+            .unwrap();
+        assert_eq!(restarted.actions[wave].label, "试用挥手");
+        assert_eq!(restarted.actions[wave].options, options);
+        let eat = restarted.after(meal);
+        let eat_out = restarted.after(eat);
+        assert_eq!(restarted.actions[eat].id, "eat");
+        assert_eq!(restarted.actions[eat_out].id, "eat_out");
+        assert_eq!(restarted.after(eat_out), restarted.idle);
+    }
+
+    #[test]
+    fn failed_sidecar_write_leaves_the_action_unchanged() {
+        let temp = Temp::new("failed-write");
+        let mut catalog = catalog(&temp);
+        let clip = write_clip(&temp, "clip.webm");
+        catalog.add_imported(clip.clone());
+        fs::create_dir(clip_options_path(&clip)).unwrap();
+        let options = ActionOptions {
+            label: Some("新名称".into()),
+            ..ActionOptions::default()
+        };
+        assert!(catalog.update_imported(1, options).is_err());
+        assert_eq!(catalog.actions[1].label, "clip");
+        assert_eq!(catalog.actions[1].options, ActionOptions::default());
+    }
+
+    #[test]
+    fn removal_preserves_indices_and_skips_removed_successors() {
+        let temp = Temp::new("removal");
+        let mut catalog = catalog(&temp);
+        let first = write_clip(&temp, "first.webm");
+        let second = write_clip(&temp, "second.webm");
+        catalog.add_imported(first);
+        catalog.add_imported(second.clone());
+        catalog
+            .update_imported(2, ActionOptions::default())
+            .unwrap();
+        let chain = ActionOptions {
+            next: Some("imported:second".into()),
+            ..ActionOptions::default()
+        };
+        catalog.update_imported(1, chain.clone()).unwrap();
+        assert_eq!(catalog.after(1), 2);
+
+        catalog.remove_imported(2).unwrap();
+        assert!(!second.exists());
+        assert!(!clip_options_path(&second).exists());
+        assert!(catalog.actions[2].removed);
+        assert_eq!(catalog.after(1), catalog.idle);
+        assert!(catalog.update_imported(1, chain).is_err());
+        assert!(catalog
+            .update_imported(2, ActionOptions::default())
+            .is_err());
+
+        catalog.add_imported(write_clip(&temp, "second.webm"));
+        assert_eq!(catalog.after(1), 3);
+        catalog.remove_imported(3).unwrap();
+    }
+
+    #[test]
+    fn failed_removal_keeps_the_video_and_sidecar_until_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let temp = Temp::new("locked-removal");
+        let mut catalog = catalog(&temp);
+        let clip = write_clip(&temp, "locked.webm");
+        let sidecar = clip_options_path(&clip);
+        let settings = br#"{"scale":125}"#;
+        fs::write(&sidecar, settings).unwrap();
+        catalog.add_imported(clip.clone());
+
+        for path in [&sidecar, &clip] {
+            let lock = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(path)
+                .unwrap();
+            assert!(catalog.remove_imported(1).is_err());
+            assert!(catalog.actions[1].editable());
+            assert!(clip.is_file());
+            assert_eq!(fs::read(&sidecar).unwrap(), settings);
+            drop(lock);
+        }
+
+        catalog.remove_imported(1).unwrap();
+        assert!(!clip.exists() && !sidecar.exists());
+    }
+
+    #[test]
+    fn manifest_can_chain_through_hidden_actions() {
+        let temp = Temp::new("hidden-chain");
+        let mut manifest = serde_json::from_str::<serde_json::Value>(MANIFEST).unwrap();
+        manifest["actions"].as_array_mut().unwrap().extend([
+            serde_json::json!({
+                "id": "entry", "label": "Entry", "path": "entry.webm", "canvas": [100, 100],
+                "foot": [50, 100], "playback": "once", "next": "leg"
+            }),
+            serde_json::json!({
+                "id": "leg", "label": "Leg", "path": "leg.webm", "canvas": [100, 100],
+                "foot": [50, 100], "playback": "once", "hidden": true
+            }),
+        ]);
+        let catalog = Catalog::resolve(serde_json::from_value(manifest).unwrap(), &temp.0).unwrap();
+        assert_eq!(catalog.bindings, Bindings::default());
+        assert!(!catalog.actions[1].hidden);
+        assert!(catalog.actions[2].hidden);
+        assert_eq!(catalog.after(1), 2);
+        assert_eq!(catalog.after(2), catalog.idle);
+    }
+
+    #[test]
+    fn resolves_animation_bindings_to_action_indices() {
+        let temp = Temp::new("bindings");
+        let manifest = serde_json::from_value(manifest_with_bindings()).unwrap();
+        let catalog = Catalog::resolve(manifest, &temp.0).unwrap();
+        assert_eq!(
+            catalog.bindings,
+            Bindings {
+                sleep: Some([1, 2, 3]),
+                wander: Some(4),
+                drag: Some(5),
+                work_done: Some(6),
+            }
+        );
+        assert!(!catalog.actions[6].hidden);
+    }
+
+    #[test]
+    fn rejects_invalid_animation_binding_targets() {
+        let temp = Temp::new("invalid-bindings");
+        let valid = manifest_with_bindings();
+        for (pointer, value, expected) in [
+            (
+                "/bindings/wander",
+                serde_json::json!("missing"),
+                "bindings.wander: unknown action ID missing",
+            ),
+            (
+                "/bindings/drag",
+                serde_json::json!("idle"),
+                "bindings.drag: idle is the idle action",
+            ),
+            (
+                "/actions/2/playback",
+                serde_json::json!("once"),
+                "bindings.sleep.loop: hold must use playback loop",
+            ),
+            (
+                "/actions/6/playback",
+                serde_json::json!("loop"),
+                "bindings.work_done: done must use playback once",
+            ),
+            (
+                "/actions/5/hidden",
+                serde_json::json!(false),
+                "bindings.drag: drag requires hidden: true",
+            ),
+            (
+                "/bindings/drag",
+                serde_json::json!("wander"),
+                "bindings.drag: wander is already bound to wander",
+            ),
+        ] {
+            let mut manifest = valid.clone();
+            *manifest.pointer_mut(pointer).unwrap() = value;
+            let manifest = serde_json::from_value(manifest).unwrap();
+            assert_eq!(Catalog::resolve(manifest, &temp.0).err().unwrap(), expected);
+        }
+
+        let mut manifest = valid;
+        manifest["actions"][6]["next"] = serde_json::json!("idle");
+        let manifest = serde_json::from_value(manifest).unwrap();
+        assert_eq!(
+            Catalog::resolve(manifest, &temp.0).err().unwrap(),
+            "done: a bound action cannot define next"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_binding_keys_and_incomplete_sleep() {
+        let valid = manifest_with_bindings();
+        let mut manifest = valid.clone();
+        manifest["bindings"]["walk"] = serde_json::json!("wander");
+        assert!(serde_json::from_value::<Manifest>(manifest).is_err());
+
+        let mut manifest = valid.clone();
+        manifest["bindings"]["sleep"]["hold"] = serde_json::json!("hold");
+        assert!(serde_json::from_value::<Manifest>(manifest).is_err());
+
+        let mut manifest = valid;
+        manifest["bindings"]["sleep"]
+            .as_object_mut()
+            .unwrap()
+            .remove("end");
+        assert!(serde_json::from_value::<Manifest>(manifest).is_err());
+    }
+
+    fn manifest_with_bindings() -> serde_json::Value {
+        let mut manifest = serde_json::from_str::<serde_json::Value>(MANIFEST).unwrap();
+        manifest["bindings"] = serde_json::json!({
+            "sleep": { "start": "start", "loop": "hold", "end": "end" },
+            "wander": "wander",
+            "drag": "drag",
+            "work_done": "done"
+        });
+        let actions = manifest["actions"].as_array_mut().unwrap();
+        for (id, playback, hidden) in [
+            ("start", "once", true),
+            ("hold", "loop", true),
+            ("end", "once", true),
+            ("wander", "loop", true),
+            ("drag", "loop", true),
+            ("done", "once", false),
+        ] {
+            actions.push(serde_json::json!({
+                "id": id, "label": id, "path": format!("{id}.webm"), "canvas": [100, 100],
+                "foot": [50, 100], "playback": playback, "hidden": hidden
+            }));
+        }
+        manifest
+    }
+
+    fn catalog(temp: &Temp) -> Catalog {
+        Catalog::resolve(serde_json::from_str(MANIFEST).unwrap(), &temp.0).unwrap()
+    }
+
+    fn write_clip(temp: &Temp, name: &str) -> PathBuf {
+        let path = temp.0.join(name);
+        fs::write(&path, b"").unwrap();
+        path
     }
 }
