@@ -1,8 +1,24 @@
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{
+    io, ptr,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
 
 use serde::{Deserialize, Serialize};
+use windows_sys::Win32::{
+    Foundation::{ERROR_CLASS_ALREADY_EXISTS, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
+    Graphics::Gdi::ScreenToClient,
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{
+        Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture},
+        WindowsAndMessaging::*,
+    },
+};
 
-use crate::{cursor_position, scene, window, Pet, Result};
+use crate::{
+    pet_controls, scene,
+    window::{self, Bitmap},
+    Pet, Result,
+};
 
 pub const START: u32 = 20;
 pub const PAUSE: u32 = 21;
@@ -36,6 +52,10 @@ struct SavedSession {
     state: Phase,
     end_at: Option<f64>,
     remaining_seconds: f64,
+    /// Original length of the round in seconds. Records written before this
+    /// field existed carry no duration, so their reminder is never skipped.
+    round_seconds: Option<f64>,
+    reminded: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -44,10 +64,20 @@ pub struct Session {
     pub state: Phase,
     end_at: Option<u64>,
     remaining_seconds: u64,
+    /// Length of the round as scheduled, in seconds. Kept across pause/resume
+    /// so a passing reminder threshold is not mistaken for a short round.
+    /// `None` for rounds restored from records saved before it was persisted.
+    round_seconds: Option<u64>,
+    /// Whether this round already showed its one-time pre-end reminder. Kept
+    /// across pause/resume so a resumed round never repeats it.
+    reminded: bool,
 }
 
 impl From<SavedSession> for Session {
     fn from(saved: SavedSession) -> Self {
+        let round_seconds = saved
+            .round_seconds
+            .map(|seconds| seconds.clamp(0., 10_800.).round() as u64);
         match saved.state {
             Phase::Focusing | Phase::Breaking => {
                 let Some(end_at) = saved.end_at.filter(|end| *end > 0.) else {
@@ -63,12 +93,16 @@ impl From<SavedSession> for Session {
                     state: saved.state,
                     end_at: Some(end_at),
                     remaining_seconds: saved.remaining_seconds.clamp(0., 10_800.).round() as u64,
+                    round_seconds,
+                    reminded: saved.state == Phase::Focusing && saved.reminded,
                 }
             }
             Phase::Paused => Self {
                 state: Phase::Paused,
                 end_at: None,
                 remaining_seconds: saved.remaining_seconds.clamp(0., 10_800.).round() as u64,
+                round_seconds,
+                reminded: saved.reminded,
             },
             Phase::Decision => Self {
                 state: Phase::Decision,
@@ -86,12 +120,20 @@ pub fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
+/// Seconds before the focus deadline the one-time lightweight reminder appears.
+fn reminder_lead(settings: &crate::config::Settings) -> u64 {
+    let minutes = settings.focus_ending_reminder_minutes.round().max(0.) as u64;
+    minutes * 60
+}
+
 impl Session {
     fn timed(state: Phase, now: u64, seconds: u64) -> Self {
         Self {
             state,
             end_at: Some(now + seconds * 1_000),
             remaining_seconds: seconds,
+            round_seconds: Some(seconds),
+            reminded: false,
         }
     }
 
@@ -110,6 +152,40 @@ impl Session {
         self.end_at.map_or(self.remaining_seconds, |end| {
             end.saturating_sub(now).div_ceil(1_000)
         })
+    }
+
+    /// When the one-time pre-end reminder is due, or `None` while the setting
+    /// is off, the round is paused, the reminder already fired this round, or
+    /// the configured lead does not fit inside the round as originally
+    /// scheduled. The original length is used rather than the time left so a
+    /// reminder threshold crossed by a pause/resume is still delivered.
+    fn reminder_at(&self, enabled: bool, lead_seconds: u64) -> Option<u64> {
+        let end = self.end_at?;
+        let fits_round = match self.round_seconds {
+            Some(round) => lead_seconds < round,
+            None => true,
+        };
+        let due = self.state == Phase::Focusing
+            && enabled
+            && !self.reminded
+            && lead_seconds > 0
+            && fits_round;
+        due.then(|| end.saturating_sub(lead_seconds * 1_000))
+    }
+
+    fn reminder_due(&self, now: u64, enabled: bool, lead_seconds: u64) -> Option<Self> {
+        let end = self.end_at?;
+        let at = self.reminder_at(enabled, lead_seconds)?;
+        (now < end && now >= at).then(|| Self {
+            reminded: true,
+            ..*self
+        })
+    }
+
+    fn reminder_wait(&self, now: u64, enabled: bool, lead_seconds: u64) -> Option<Duration> {
+        let end = self.end_at?;
+        let at = self.reminder_at(enabled, lead_seconds)?;
+        (now < end).then(|| Duration::from_millis(at.saturating_sub(now)))
     }
 
     fn expired(&self, now: u64) -> Option<Self> {
@@ -148,8 +224,16 @@ impl Session {
                 state: Phase::Paused,
                 end_at: None,
                 remaining_seconds: self.remaining(now),
+                round_seconds: self.round_seconds,
+                reminded: self.reminded,
             },
-            (Phase::Paused, RESUME) => Self::timed(Phase::Focusing, now, self.remaining_seconds),
+            (Phase::Paused, RESUME) => Self {
+                state: Phase::Focusing,
+                end_at: Some(now + self.remaining_seconds * 1_000),
+                remaining_seconds: self.remaining_seconds,
+                round_seconds: self.round_seconds,
+                reminded: self.reminded,
+            },
             (Phase::Decision, BREAK) => Self::timed(Phase::Breaking, now, break_minutes * 60),
             (Phase::Decision, SNOOZE) => Self::timed(Phase::Focusing, now, 300),
             (Phase::Decision, SKIP) | (Phase::Focusing | Phase::Paused | Phase::Breaking, STOP) => {
@@ -192,13 +276,242 @@ impl Session {
     }
 }
 
+/// Posted by the standalone decision card to the pet window; `wParam` is the
+/// focus command of the button that was released.
+pub(super) const CARD_ACTION: u32 = WM_APP + 40;
+
+/// The focus decision card hosted by its own window while click-through keeps
+/// the pet window from receiving mouse input.
+#[derive(Default)]
+pub(super) struct FocusCard {
+    hwnd: HWND,
+    shown: Option<(i32, i32, i32, i32, i32, i32, u32)>,
+}
+
+struct CardState {
+    owner: HWND,
+    buttons: [(u32, RECT); 3],
+    pressed: Option<u32>,
+}
+
+fn card_state(hwnd: HWND) -> *mut CardState {
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut CardState }
+}
+
+fn card_buttons(width: i32, height: i32, dpi: u32) -> [(u32, RECT); 3] {
+    std::array::from_fn(|index| {
+        (
+            DECISION_ACTIONS[index].0,
+            pet_controls::decision_button(width, height, dpi, index),
+        )
+    })
+}
+
+fn card_hit(state: &CardState, x: i32, y: i32) -> Option<u32> {
+    let point = POINT { x, y };
+    state
+        .buttons
+        .iter()
+        .find_map(|&(command, bounds)| scene::contains(bounds, point).then_some(command))
+}
+
+unsafe extern "system" fn card_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let state = card_state(hwnd);
+    match message {
+        WM_CLOSE => return 0,
+        WM_MOUSEACTIVATE => return MA_NOACTIVATE as LRESULT,
+        WM_SETCURSOR if (lparam as u32) & 0xFFFF == HTCLIENT => {
+            let mut point = POINT::default();
+            let over = !state.is_null()
+                && unsafe { GetCursorPos(&mut point) } != 0
+                && unsafe { ScreenToClient(hwnd, &mut point) } != 0
+                && card_hit(unsafe { &*state }, point.x, point.y).is_some();
+            let cursor = if over { IDC_HAND } else { IDC_ARROW };
+            unsafe { SetCursor(LoadCursorW(ptr::null_mut(), cursor)) };
+            return 1;
+        }
+        WM_LBUTTONDOWN if !state.is_null() => {
+            let pressed = {
+                let state = unsafe { &mut *state };
+                let pressed = card_hit(state, lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+                state.pressed = pressed;
+                pressed
+            };
+            if pressed.is_some() {
+                unsafe { SetCapture(hwnd) };
+            }
+            return 0;
+        }
+        WM_LBUTTONUP if !state.is_null() => {
+            // Release the borrow before ReleaseCapture, which synchronously
+            // sends WM_CAPTURECHANGED back into this procedure.
+            let (owner, pressed, released) = unsafe {
+                let state = &mut *state;
+                let released = card_hit(state, lparam as i16 as i32, (lparam >> 16) as i16 as i32);
+                (state.owner, state.pressed.take(), released)
+            };
+            if unsafe { GetCapture() } == hwnd {
+                unsafe { ReleaseCapture() };
+            }
+            if let Some(command) = pressed {
+                if Some(command) == released {
+                    unsafe { PostMessageW(owner, CARD_ACTION, command as usize, 0) };
+                }
+            }
+            return 0;
+        }
+        WM_CAPTURECHANGED if !state.is_null() => unsafe {
+            (&mut *state).pressed = None;
+        },
+        WM_NCDESTROY if !state.is_null() => unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(state));
+        },
+        _ => {}
+    }
+    unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+}
+
+impl FocusCard {
+    /// Presents the card bitmap built by `Controls` in a separate layered
+    /// window that never activates, or hides the window when `card` is `None`.
+    pub(super) fn show(
+        &mut self,
+        owner: HWND,
+        card: Option<(RECT, &Bitmap)>,
+        dpi: u32,
+    ) -> io::Result<()> {
+        let Some((bounds, image)) = card else {
+            self.hide();
+            return Ok(());
+        };
+        if self.hwnd.is_null() {
+            self.create(owner, bounds)?;
+        }
+        let key = (
+            bounds.left,
+            bounds.top,
+            bounds.right,
+            bounds.bottom,
+            image.width,
+            image.height,
+            dpi,
+        );
+        if self.shown == Some(key) {
+            return Ok(());
+        }
+        if let Some(state) = unsafe { card_state(self.hwnd).as_mut() } {
+            state.buttons = card_buttons(image.width, image.height, dpi);
+        }
+        image.present(self.hwnd, bounds, POINT::default())?;
+        if self.shown.is_none()
+            && unsafe {
+                SetWindowPos(
+                    self.hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                )
+            } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        self.shown = Some(key);
+        Ok(())
+    }
+
+    fn create(&mut self, owner: HWND, bounds: RECT) -> io::Result<()> {
+        let name = window::wide("TBJiFocusCard");
+        let title = window::wide("TB 姬专注");
+        let instance = unsafe { GetModuleHandleW(ptr::null()) };
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(card_proc),
+            hInstance: instance,
+            hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
+            lpszClassName: name.as_ptr(),
+            ..Default::default()
+        };
+        if unsafe { RegisterClassW(&class) } == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS as i32) {
+                return Err(error);
+            }
+        }
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                name.as_ptr(),
+                title.as_ptr(),
+                WS_POPUP,
+                bounds.left,
+                bounds.top,
+                bounds.right - bounds.left,
+                bounds.bottom - bounds.top,
+                owner,
+                ptr::null_mut(),
+                instance,
+                ptr::null(),
+            )
+        };
+        if hwnd.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let state = Box::into_raw(Box::new(CardState {
+            owner,
+            buttons: [(0, RECT::default()); 3],
+            pressed: None,
+        }));
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state as isize) };
+        self.hwnd = hwnd;
+        self.shown = None;
+        Ok(())
+    }
+
+    fn hide(&mut self) {
+        if self.shown.take().is_some() {
+            // Release the state borrow before ReleaseCapture, which synchronously
+            // sends WM_CAPTURECHANGED back into the card procedure.
+            if let Some(state) = unsafe { card_state(self.hwnd).as_mut() } {
+                state.pressed = None;
+            }
+            if unsafe { GetCapture() } == self.hwnd {
+                unsafe { ReleaseCapture() };
+            }
+            unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        }
+    }
+
+    pub(super) fn destroy(&mut self) {
+        self.shown = None;
+        if !self.hwnd.is_null() {
+            let hwnd = std::mem::replace(&mut self.hwnd, ptr::null_mut());
+            unsafe { DestroyWindow(hwnd) };
+        }
+    }
+}
+
+impl Drop for FocusCard {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
 impl Pet {
     pub(super) fn focus_tick(&mut self, now: Instant) -> Result<()> {
         let session = self.store.settings.focus_session;
         if session.end_at.is_none() {
             return Ok(());
         }
-        if let Some(next) = session.expired(now_ms()) {
+        let timestamp = now_ms();
+        if let Some(next) = session.expired(timestamp) {
             self.update_focus(next);
             if self.store.settings.focus_notify_windows {
                 let (title, body) = if next.state == Phase::Decision {
@@ -220,8 +533,38 @@ impl Pet {
                     crate::speech::Priority::Notice,
                 )?;
             }
+            return Ok(());
         }
-        Ok(())
+        let settings = &self.store.settings;
+        let enabled = settings.focus_ending_reminder_enabled;
+        let lead = reminder_lead(settings);
+        let Some(next) = session.reminder_due(timestamp, enabled, lead) else {
+            return Ok(());
+        };
+        let minutes = next.remaining(timestamp).div_ceil(60).max(1);
+        self.update_focus(next);
+        self.say(
+            format!("专注还剩约 {minutes} 分钟，准备收尾吧。"),
+            now,
+            crate::speech::Priority::Notice,
+        )
+    }
+
+    /// The next event-loop wake-up for the focus round: the earlier of its end
+    /// and its one-time pre-end reminder, plus the next displayed second while
+    /// the settings page shows the countdown.
+    pub(super) fn focus_wait(&self, update_display: bool) -> Option<Duration> {
+        let settings = &self.store.settings;
+        let session = settings.focus_session;
+        session
+            .wait(update_display)
+            .into_iter()
+            .chain(session.reminder_wait(
+                now_ms(),
+                settings.focus_ending_reminder_enabled,
+                reminder_lead(settings),
+            ))
+            .min()
     }
 
     pub(super) fn focus_command(&mut self, id: u32) -> Result<()> {
@@ -236,7 +579,7 @@ impl Pet {
             settings.focus_duration_minutes.round() as u64,
             settings.break_duration_minutes.round() as u64,
         ) {
-            self.transition_focus(previous, next)?;
+            self.transition_focus(previous, next);
             match id {
                 START | RESUME => {
                     self.say("专注开始，加油。", now, crate::speech::Priority::Notice)?
@@ -253,13 +596,12 @@ impl Pet {
         Ok(())
     }
 
-    fn transition_focus(&mut self, previous: Session, next: Session) -> Result<()> {
+    fn transition_focus(&mut self, previous: Session, next: Session) {
         self.update_focus(next);
         if previous.state == Phase::Decision {
             self.dirty = true;
-            self.apply_click_through()?;
+            self.focus_card.destroy();
         }
-        Ok(())
     }
 
     /// Clears any saved focus session while the timer is disabled. Called when
@@ -271,7 +613,7 @@ impl Pet {
         }
         let previous = self.store.settings.focus_session;
         if let Some(next) = previous.cancel() {
-            self.transition_focus(previous, next)?;
+            self.transition_focus(previous, next);
         }
         Ok(())
     }
@@ -293,7 +635,6 @@ impl Pet {
 
     pub(super) fn focus_prompt(&mut self, now: Instant) -> Result<()> {
         if self.visible && self.focus_pending() {
-            self.focus_input()?;
             self.desktop.peek.reset(now);
             self.bubble = None;
             self.dirty = true;
@@ -301,28 +642,11 @@ impl Pet {
         Ok(())
     }
 
-    fn apply_click_through(&mut self) -> Result<()> {
-        window::set_click_through(self.hwnd, self.store.settings.click_through)?;
-        Ok(())
-    }
-
-    /// The decision card lives in the pet window, so in click-through mode the
-    /// window can only stop passing clicks through while the pointer is on the
-    /// card; everywhere else the configured pass-through stays in effect. The
-    /// UI loop calls this for as long as a decision is pending, which is what
-    /// lets the buttons be clicked without giving the pet body a dead zone.
-    pub(super) fn focus_input(&mut self) -> Result<()> {
-        if !self.focus_pending() || !self.store.settings.click_through {
-            return self.apply_click_through();
-        }
-        // If the pointer cannot be read, keep the configured pass-through
-        // rather than intercepting desktop clicks blind.
-        let over_card = self
-            .controls
-            .decision_bounds()
-            .is_some_and(|card| cursor_position().is_ok_and(|point| scene::contains(card, point)));
-        window::set_click_through(self.hwnd, !over_card)?;
-        Ok(())
+    /// The decision card is hosted by its own window whenever click-through
+    /// would otherwise make its buttons unclickable. The in-window card stays
+    /// in use for every other mode.
+    pub(super) fn focus_card_detached(&self) -> bool {
+        self.visible && self.store.settings.click_through && self.focus_pending()
     }
 }
 
@@ -331,6 +655,30 @@ mod tests {
     use super::*;
 
     const NOW: u64 = 1_800_000_000_000;
+
+    #[test]
+    fn detached_card_maps_each_button_and_ignores_the_title() {
+        let (width, height) = (290, 82);
+        let state = CardState {
+            owner: std::ptr::null_mut(),
+            buttons: card_buttons(width, height, 96),
+            pressed: None,
+        };
+        let hits = state
+            .buttons
+            .iter()
+            .map(|&(_, button)| {
+                card_hit(
+                    &state,
+                    (button.left + button.right) / 2,
+                    (button.top + button.bottom) / 2,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(hits, vec![Some(BREAK), Some(SNOOZE), Some(SKIP)]);
+        assert_eq!(card_hit(&state, width / 2, 1), None);
+        assert_eq!(card_hit(&state, -1, 0), None);
+    }
 
     #[test]
     fn pause_resume_then_expire_and_rest() {
@@ -375,6 +723,8 @@ mod tests {
                 state: Phase::Paused,
                 end_at: None,
                 remaining_seconds: 1_420,
+                round_seconds: Some(1_500),
+                reminded: false,
             },
             Session::timed(Phase::Breaking, NOW, 300),
             Session {
@@ -391,5 +741,132 @@ mod tests {
             );
         }
         assert_eq!(Session::default().cancel(), None);
+    }
+
+    #[test]
+    fn reminder_fires_once_and_survives_pause_resume() {
+        let started = Session::default().apply(START, NOW, true, 25, 5).unwrap();
+        assert_eq!(started.reminder_due(NOW + 1_319_999, true, 180), None);
+        let reminded = started.reminder_due(NOW + 1_320_000, true, 180).unwrap();
+        assert!(reminded.reminded);
+        assert_eq!(reminded.reminder_due(NOW + 1_320_001, true, 180), None);
+
+        let paused = reminded.apply(PAUSE, NOW + 1_330_000, true, 25, 5).unwrap();
+        assert_eq!(paused.reminder_due(NOW + 2_000_000, true, 180), None);
+        let resumed = paused.apply(RESUME, NOW + 2_000_000, true, 25, 5).unwrap();
+        // Still before the resumed deadline, but the round already reminded.
+        assert_eq!(resumed.reminder_due(NOW + 2_100_000, true, 180), None);
+    }
+
+    #[test]
+    fn resumed_round_still_reminds_when_not_yet_shown() {
+        let started = Session::default().apply(START, NOW, true, 25, 5).unwrap();
+        let paused = started.apply(PAUSE, NOW + 60_000, true, 25, 5).unwrap();
+        let resumed = paused.apply(RESUME, NOW + 600_000, true, 25, 5).unwrap();
+        // 24 minutes left after the pause; the 3-minute lead lands 21 minutes in.
+        let due = NOW + 600_000 + 21 * 60_000;
+        assert_eq!(resumed.reminder_due(due - 1, true, 180), None);
+        assert!(resumed.reminder_due(due, true, 180).unwrap().reminded);
+    }
+
+    #[test]
+    fn reminder_waits_for_its_lead_and_ignores_paused_or_disabled_rounds() {
+        let started = Session::default().apply(START, NOW, true, 25, 5).unwrap();
+        assert_eq!(
+            started.reminder_wait(NOW, true, 180),
+            Some(Duration::from_secs(1_320))
+        );
+        assert_eq!(
+            started.reminder_wait(NOW + 1_320_000, true, 180),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(started.reminder_wait(NOW, false, 180), None);
+        assert_eq!(started.reminder_wait(NOW, true, 0), None);
+        let reminded = started.reminder_due(NOW + 1_320_000, true, 180).unwrap();
+        assert_eq!(reminded.reminder_wait(NOW + 1_330_000, true, 180), None);
+        let paused = started.apply(PAUSE, NOW + 60_000, true, 25, 5).unwrap();
+        assert_eq!(paused.reminder_wait(NOW + 60_000, true, 180), None);
+        assert_eq!(paused.reminder_due(NOW + 60_000, true, 180), None);
+    }
+
+    #[test]
+    fn a_new_round_resets_the_reminder() {
+        let started = Session::default().apply(START, NOW, true, 25, 5).unwrap();
+        let reminded = started.reminder_due(NOW + 1_320_000, true, 180).unwrap();
+        let stopped = reminded.apply(STOP, NOW + 1_320_000, true, 25, 5).unwrap();
+        let next = stopped.apply(START, NOW + 1_400_000, true, 25, 5).unwrap();
+        assert!(!next.reminded);
+        let at_deadline = next.reminder_due(NOW + 1_400_000 + 1_500_000, true, 180);
+        assert_eq!(at_deadline, None);
+        let before_deadline = next.reminder_due(NOW + 1_400_000 + 1_320_000, true, 180);
+        assert!(before_deadline.is_some());
+    }
+
+    #[test]
+    fn lead_covering_the_round_skips_its_reminder() {
+        let short = Session::timed(Phase::Focusing, NOW, 60);
+        assert_eq!(short.reminder_due(NOW + 1, true, 180), None);
+        assert_eq!(short.reminder_wait(NOW + 1, true, 180), None);
+        assert_eq!(short.reminder_due(NOW + 1, true, 60), None);
+        // A lead that fits still lands on its threshold and never after the end.
+        let fits = Session::timed(Phase::Focusing, NOW, 60);
+        assert_eq!(fits.reminder_due(NOW + 999, true, 59), None);
+        assert!(fits.reminder_due(NOW + 1_000, true, 59).unwrap().reminded);
+        assert_eq!(fits.reminder_due(NOW + 60_000, true, 59), None);
+    }
+
+    #[test]
+    fn reminder_lead_converts_settings_minutes_to_seconds() {
+        let mut settings = crate::config::Settings::default();
+        settings.focus_ending_reminder_minutes = 15.;
+        assert_eq!(reminder_lead(&settings), 900);
+        settings.focus_ending_reminder_minutes = 2.;
+        assert_eq!(reminder_lead(&settings), 120);
+        settings.focus_ending_reminder_minutes = 3.;
+        assert_eq!(reminder_lead(&settings), 180);
+    }
+
+    #[test]
+    fn snooze_round_reminds_only_when_the_lead_fits_five_minutes() {
+        let decision = Session {
+            state: Phase::Decision,
+            ..Session::default()
+        };
+        let snoozed = decision.apply(SNOOZE, NOW, true, 25, 5).unwrap();
+        assert_eq!(snoozed.reminder_due(NOW + 119_999, true, 180), None);
+        let due = snoozed.reminder_due(NOW + 120_000, true, 180).unwrap();
+        assert!(due.reminded);
+        assert_eq!(snoozed.reminder_due(NOW + 1, true, 300), None);
+    }
+
+    #[test]
+    fn resumed_round_keeps_a_reminder_whose_threshold_already_passed() {
+        let started = Session::default().apply(START, NOW, true, 25, 5).unwrap();
+        let paused = started.apply(PAUSE, NOW + 1_490_000, true, 25, 5).unwrap();
+        let resumed = paused.apply(RESUME, NOW + 1_590_000, true, 25, 5).unwrap();
+        assert_eq!(resumed.remaining(NOW + 1_590_000), 10);
+        let due = resumed.reminder_due(NOW + 1_590_000, true, 180).unwrap();
+        assert!(due.reminded);
+    }
+
+    #[test]
+    fn legacy_round_without_a_duration_still_reminds() {
+        let legacy: Session = serde_json::from_str(
+            r#"{"state":"focusing","endAt":1800000001.0,"remainingSeconds":90.0}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.round_seconds, None);
+        let due = legacy.reminder_due(NOW + 1, true, 180).unwrap();
+        assert!(due.reminded);
+    }
+
+    #[test]
+    fn saved_round_keeps_its_reminder_state() {
+        let started = Session::default().apply(START, NOW, true, 25, 5).unwrap();
+        let reminded = started.reminder_due(NOW + 1_320_000, true, 180).unwrap();
+        let stored = serde_json::to_string(&reminded).unwrap();
+        let restored: Session = serde_json::from_str(&stored).unwrap();
+        assert_eq!(restored, reminded);
+        assert_eq!(restored.reminder_due(NOW + 1_330_000, true, 180), None);
     }
 }

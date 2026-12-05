@@ -15,7 +15,7 @@ use windows_sys::Win32::{
 use crate::{config::Settings, scene::physical, window};
 
 const MIN_WIDTH: i32 = 600;
-const MIN_HEIGHT: i32 = 400;
+const MIN_HEIGHT: i32 = 460;
 
 pub fn initial(
     owner: HWND,

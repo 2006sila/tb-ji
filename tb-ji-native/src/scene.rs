@@ -87,7 +87,6 @@ pub struct Bubble {
     pub timer: std::time::Instant,
     pub priority: crate::speech::Priority,
     pub text: Cow<'static, str>,
-    dpi: u32,
 }
 
 impl Bubble {
@@ -191,12 +190,11 @@ impl Bubble {
             timer,
             priority,
             text,
-            dpi,
         })
     }
 
-    pub(super) fn rect(&self, body: RECT, area: RECT) -> RECT {
-        bubble_rect(body, area, self.sprite.width, self.sprite.height, self.dpi)
+    pub(super) fn sprite(&self) -> &Bitmap {
+        &self.sprite
     }
 
     pub(super) fn clamp_position(&self, x: i32, y: i32, area: RECT) -> RECT {
@@ -310,6 +308,68 @@ impl Scene {
         controls: &[Option<(RECT, &Bitmap)>],
         tint: BodyTint,
     ) -> io::Result<(RECT, &Bitmap)> {
+        match self.render(
+            frame,
+            source_size,
+            body,
+            mirror,
+            bubble,
+            reaction,
+            pivot,
+            controls,
+            tint,
+            None,
+        )? {
+            Some(painted) => Ok(painted),
+            // A composite without a clip always paints its own bounds.
+            None => unreachable!("unclipped compose always intersects its bounds"),
+        }
+    }
+
+    /// Composes only the part of the frame inside `clip`, in screen coordinates.
+    /// Returns `None` when that intersection is empty; otherwise the painted rect
+    /// is the clipped bounds and the bitmap origin is its top-left corner.
+    pub(super) fn compose_clipped(
+        &mut self,
+        frame: &[u8],
+        source_size: u32,
+        body: RECT,
+        mirror: bool,
+        bubble: Option<(RECT, &Bubble)>,
+        reaction: crate::proximity::Reaction,
+        pivot: Option<POINT>,
+        controls: &[Option<(RECT, &Bitmap)>],
+        tint: BodyTint,
+        clip: Option<RECT>,
+    ) -> io::Result<Option<(RECT, &Bitmap)>> {
+        self.render(
+            frame,
+            source_size,
+            body,
+            mirror,
+            bubble,
+            reaction,
+            pivot,
+            controls,
+            tint,
+            clip,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render(
+        &mut self,
+        frame: &[u8],
+        source_size: u32,
+        body: RECT,
+        mirror: bool,
+        bubble: Option<(RECT, &Bubble)>,
+        reaction: crate::proximity::Reaction,
+        pivot: Option<POINT>,
+        controls: &[Option<(RECT, &Bitmap)>],
+        tint: BodyTint,
+        clip: Option<RECT>,
+    ) -> io::Result<Option<(RECT, &Bitmap)>> {
         let overlays = std::iter::once(bubble.map(|(rect, bubble)| (rect, &bubble.sprite)))
             .chain(controls.iter().copied())
             .flatten();
@@ -326,10 +386,17 @@ impl Scene {
             },
             |raster| raster.bounds,
         );
-        let mut bounds = painted_body;
+        let mut visible = painted_body;
         for (rect, _) in overlays.clone() {
-            bounds = union(bounds, rect);
+            visible = union(visible, rect);
         }
+        let bounds = match clip {
+            Some(clip) => match intersection(visible, clip) {
+                Some(bounds) => bounds,
+                None => return Ok(None),
+            },
+            None => visible,
+        };
         let width = bounds.right - bounds.left;
         let height = bounds.bottom - bounds.top;
         if self
@@ -348,8 +415,6 @@ impl Scene {
         let bitmap = self.bitmap.as_mut().unwrap();
         let stride = bitmap.width as usize;
         let target = bitmap.pixels_mut();
-        let body_x = (painted_body.left - bounds.left) as usize;
-        let body_y = (painted_body.top - bounds.top) as usize;
         let (source, remainder) = frame.as_chunks::<4>();
         assert!(remainder.is_empty());
         let size = source_size as usize;
@@ -357,95 +422,149 @@ impl Scene {
         let body_height = (body.bottom - body.top) as usize;
         let painted_width = (painted_body.right - painted_body.left) as usize;
         let painted_height = (painted_body.bottom - painted_body.top) as usize;
-        let offset = body_y * stride + body_x;
-        if width != painted_width as i32 || height != painted_height as i32 {
+        // The part of the painted body that survives clipping, in body-local pixels.
+        let body_left = (painted_body.left.max(bounds.left) - painted_body.left)
+            .clamp(0, painted_width as i32) as usize;
+        let body_right = (painted_body.right.min(bounds.right) - painted_body.left)
+            .clamp(0, painted_width as i32) as usize;
+        let body_top = (painted_body.top.max(bounds.top) - painted_body.top)
+            .clamp(0, painted_height as i32) as usize;
+        let body_bottom = (painted_body.bottom.min(bounds.bottom) - painted_body.top)
+            .clamp(0, painted_height as i32) as usize;
+        // Pixels between the painted body and the bounds stay transparent for overlays.
+        if bounds.left != painted_body.left
+            || bounds.top != painted_body.top
+            || bounds.right != painted_body.right
+            || bounds.bottom != painted_body.bottom
+        {
+            let clear_left =
+                (painted_body.left.max(bounds.left) - bounds.left).clamp(0, width) as usize;
+            let clear_right =
+                (painted_body.right.min(bounds.right) - bounds.left).clamp(0, width) as usize;
+            let clear_top = painted_body.top.max(bounds.top) - bounds.top;
+            let clear_bottom = painted_body.bottom.min(bounds.bottom) - bounds.top;
             for (y, row) in target
                 .chunks_exact_mut(stride)
                 .take(height as usize)
                 .enumerate()
             {
-                if (body_y..body_y + painted_height).contains(&y) {
-                    row[..body_x].fill([0; 4]);
-                    row[body_x + painted_width..width as usize].fill([0; 4]);
+                let y = y as i32;
+                if (clear_top..clear_bottom).contains(&y) {
+                    row[..clear_left].fill([0; 4]);
+                    row[clear_right..width as usize].fill([0; 4]);
                 } else {
                     row[..width as usize].fill([0; 4]);
                 }
             }
         }
-        if let Some(raster) = raster {
-            let scale_x = size as f64 / body_width as f64;
-            let scale_y = size as f64 / body_height as f64;
-            for y in 0..painted_height {
-                let (x, v) = raster.row(painted_body.left, painted_body.top + y as i32);
-                let (mut u, mut v) = (x * scale_x, v * scale_y);
+        if body_left < body_right && body_top < body_bottom {
+            let row_offset = (painted_body.top + body_top as i32 - bounds.top) as usize * stride
+                + (painted_body.left + body_left as i32 - bounds.left) as usize;
+            let columns = body_right - body_left;
+            if let Some(raster) = raster {
+                let scale_x = size as f64 / body_width as f64;
+                let scale_y = size as f64 / body_height as f64;
                 let (du, dv) = (raster.step_x * scale_x, raster.step_y * scale_y);
-                let start = offset + y * stride;
-                for pixel in &mut target[start..start + painted_width] {
-                    *pixel = if (0. ..size as f64).contains(&u) && (0. ..size as f64).contains(&v) {
-                        let column = if mirror {
-                            size - 1 - u as usize
-                        } else {
-                            u as usize
-                        };
-                        source[v as usize * size + column]
-                    } else {
-                        [0; 4]
-                    };
-                    u += du;
-                    v += dv;
+                for y in body_top..body_bottom {
+                    let (x, v) = raster.row(painted_body.left, painted_body.top + y as i32);
+                    let (mut u, mut v) = (x * scale_x, v * scale_y);
+                    // Skip the clipped columns exactly as the unclipped scan would.
+                    for _ in 0..body_left {
+                        u += du;
+                        v += dv;
+                    }
+                    let start = row_offset + (y - body_top) * stride;
+                    for pixel in &mut target[start..start + columns] {
+                        *pixel =
+                            if (0. ..size as f64).contains(&u) && (0. ..size as f64).contains(&v) {
+                                let column = if mirror {
+                                    size - 1 - u as usize
+                                } else {
+                                    u as usize
+                                };
+                                source[v as usize * size + column]
+                            } else {
+                                [0; 4]
+                            };
+                        u += du;
+                        v += dv;
+                    }
                 }
-            }
-        } else {
-            for y in 0..body_height {
-                let src_offset = (y * size / body_height) * size;
-                let src_row = &source[src_offset..src_offset + size];
-                let start = offset + y * stride;
-                let row = &mut target[start..start + body_width];
-                if body_width == size && !mirror {
-                    row.copy_from_slice(src_row);
-                } else {
-                    for (x, pixel) in row.iter_mut().enumerate() {
-                        let u = x * size / body_width;
-                        *pixel = src_row[if mirror { size - 1 - u } else { u }];
+            } else {
+                for y in body_top..body_bottom {
+                    let src_offset = (y * size / body_height) * size;
+                    let src_row = &source[src_offset..src_offset + size];
+                    let start = row_offset + (y - body_top) * stride;
+                    let row = &mut target[start..start + columns];
+                    if body_width == size && !mirror {
+                        row.copy_from_slice(&src_row[body_left..body_right]);
+                    } else {
+                        for (x, pixel) in row.iter_mut().enumerate() {
+                            let u = (body_left + x) * size / body_width;
+                            *pixel = src_row[if mirror { size - 1 - u } else { u }];
+                        }
                     }
                 }
             }
-        }
-        if tint != BodyTint::None {
-            for y in 0..painted_height {
-                let start = offset + y * stride;
-                for pixel in &mut target[start..start + painted_width] {
-                    *pixel = tint.apply(*pixel);
+            if tint != BodyTint::None {
+                for y in body_top..body_bottom {
+                    let start = row_offset + (y - body_top) * stride;
+                    for pixel in &mut target[start..start + columns] {
+                        *pixel = tint.apply(*pixel);
+                    }
                 }
             }
         }
         let mut painted = painted_body;
         for (rect, sprite) in overlays {
-            let offset =
-                (rect.top - bounds.top) as usize * stride + (rect.left - bounds.left) as usize;
-            let sprite_width = sprite.width as usize;
-            let overlaps = rect.left < painted.right
-                && painted.left < rect.right
-                && rect.top < painted.bottom
-                && painted.top < rect.bottom;
-            for (y, row) in sprite.pixels().chunks_exact(sprite_width).enumerate() {
-                let start = offset + y * stride;
-                let dest = &mut target[start..start + sprite_width];
-                if overlaps {
-                    for (pixel, &overlay) in dest.iter_mut().zip(row) {
-                        *pixel = over(overlay, *pixel);
+            let left = rect.left.max(bounds.left);
+            let top = rect.top.max(bounds.top);
+            let right = rect.right.min(bounds.right);
+            let bottom = rect.bottom.min(bounds.bottom);
+            if left < right && top < bottom {
+                let sprite_width = sprite.width as usize;
+                let sprite_x = (left - rect.left) as usize;
+                let sprite_y = (top - rect.top) as usize;
+                let columns = (right - left) as usize;
+                let rows = (bottom - top) as usize;
+                let sprite_pixels = sprite.pixels();
+                let row_offset =
+                    (top - bounds.top) as usize * stride + (left - bounds.left) as usize;
+                let overlaps = rect.left < painted.right
+                    && painted.left < rect.right
+                    && rect.top < painted.bottom
+                    && painted.top < rect.bottom;
+                for y in 0..rows {
+                    let source = (sprite_y + y) * sprite_width + sprite_x;
+                    let source = &sprite_pixels[source..source + columns];
+                    let start = row_offset + y * stride;
+                    let dest = &mut target[start..start + columns];
+                    if overlaps {
+                        for (pixel, &overlay) in dest.iter_mut().zip(source) {
+                            *pixel = over(overlay, *pixel);
+                        }
+                    } else {
+                        dest.copy_from_slice(source);
                     }
-                } else {
-                    dest.copy_from_slice(row);
                 }
             }
             painted = union(painted, rect);
         }
-        Ok((bounds, bitmap))
+        Ok(Some((bounds, bitmap)))
     }
 }
 
-fn union(a: RECT, b: RECT) -> RECT {
+fn intersection(a: RECT, b: RECT) -> Option<RECT> {
+    let rect = RECT {
+        left: a.left.max(b.left),
+        top: a.top.max(b.top),
+        right: a.right.min(b.right),
+        bottom: a.bottom.min(b.bottom),
+    };
+    (rect.left < rect.right && rect.top < rect.bottom).then_some(rect)
+}
+
+pub(super) fn union(a: RECT, b: RECT) -> RECT {
     RECT {
         left: a.left.min(b.left),
         top: a.top.min(b.top),
@@ -574,5 +693,377 @@ mod tests {
         );
         let bounds = text_bounds(300, 150, -30, 9, 144);
         assert_eq!((bounds.left, bounds.top), (0, 24));
+    }
+
+    #[test]
+    fn clipped_composition_matches_the_full_frame_inside_the_clip() {
+        let size = 16u32;
+        let mut frame = Vec::new();
+        for y in 0..size {
+            for x in 0..size {
+                frame.extend([(x * 9) as u8, (y * 9) as u8, 70, 255]);
+            }
+        }
+        let body = RECT {
+            left: -40,
+            top: 60,
+            right: 0,
+            bottom: 100,
+        };
+        let reaction = crate::proximity::Reaction {
+            dx: 2.,
+            angle: 0.17,
+        };
+        let mut sprite = Bitmap::new(8, 8).unwrap();
+        sprite.pixels_mut().fill([30, 60, 90, 160]);
+        let overlay = (
+            RECT {
+                left: -46,
+                top: 54,
+                right: -38,
+                bottom: 62,
+            },
+            &sprite,
+        );
+        let mut scene = Scene::default();
+        let (full_bounds, full_bitmap) = scene
+            .compose(
+                &frame,
+                size,
+                body,
+                true,
+                None,
+                reaction,
+                None,
+                &[Some(overlay)],
+                BodyTint::Drop,
+            )
+            .unwrap();
+        let full_width = full_bitmap.width;
+        let full_pixels = full_bitmap.pixels().to_vec();
+        let clip = RECT {
+            left: -39,
+            top: 57,
+            right: -12,
+            bottom: 96,
+        };
+        let (bounds, bitmap) = scene
+            .compose_clipped(
+                &frame,
+                size,
+                body,
+                true,
+                None,
+                reaction,
+                None,
+                &[Some(overlay)],
+                BodyTint::Drop,
+                Some(clip),
+            )
+            .unwrap()
+            .unwrap();
+        let expected = intersection(full_bounds, clip).unwrap();
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.right, bounds.bottom),
+            (expected.left, expected.top, expected.right, expected.bottom)
+        );
+        let full = |x: i32, y: i32| {
+            full_pixels[((y - full_bounds.top) * full_width + x - full_bounds.left) as usize]
+        };
+        for y in bounds.top..bounds.bottom {
+            for x in bounds.left..bounds.right {
+                let pixel =
+                    bitmap.pixels()[((y - bounds.top) * bitmap.width + x - bounds.left) as usize];
+                assert_eq!(pixel, full(x, y), "clipped pixel at {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn clip_outside_the_scene_reports_no_pixels_and_keeps_the_bitmap_unallocated() {
+        let mut frame = Vec::new();
+        for _ in 0..8 * 8 {
+            frame.extend([1, 2, 3, 4]);
+        }
+        let body = RECT {
+            left: 0,
+            top: 0,
+            right: 8,
+            bottom: 8,
+        };
+        let mut scene = Scene::default();
+        for clip in [
+            RECT {
+                left: 8,
+                top: 0,
+                right: 20,
+                bottom: 8,
+            },
+            RECT {
+                left: -20,
+                top: -8,
+                right: 0,
+                bottom: 8,
+            },
+            RECT {
+                left: 0,
+                top: 8,
+                right: 8,
+                bottom: 20,
+            },
+            RECT {
+                left: 0,
+                top: -9,
+                right: 8,
+                bottom: 0,
+            },
+        ] {
+            let clipped = scene
+                .compose_clipped(
+                    &frame,
+                    8,
+                    body,
+                    false,
+                    None,
+                    crate::proximity::Reaction::default(),
+                    None,
+                    &[],
+                    BodyTint::None,
+                    Some(clip),
+                )
+                .unwrap();
+            assert!(
+                clipped.is_none(),
+                "clip {},{}..{},{} unexpectedly painted",
+                clip.left,
+                clip.top,
+                clip.right,
+                clip.bottom
+            );
+        }
+        assert!(scene.bitmap.is_none());
+        let corner = RECT {
+            left: 7,
+            top: 7,
+            right: 8,
+            bottom: 8,
+        };
+        let (bounds, bitmap) = scene
+            .compose_clipped(
+                &frame,
+                8,
+                body,
+                false,
+                None,
+                crate::proximity::Reaction::default(),
+                None,
+                &[],
+                BodyTint::None,
+                Some(corner),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.right, bounds.bottom),
+            (7, 7, 8, 8)
+        );
+        assert_eq!(bitmap.pixels()[0], [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn clipped_mirror_samples_the_same_source_columns() {
+        let size = 8u32;
+        let mut frame = Vec::new();
+        for _ in 0..size {
+            for x in 0..size {
+                frame.extend(if x < size / 2 {
+                    [0, 0, 255, 255]
+                } else {
+                    [255, 0, 0, 255]
+                });
+            }
+        }
+        let body = RECT {
+            left: 10,
+            top: 20,
+            right: 18,
+            bottom: 28,
+        };
+        let mut scene = Scene::default();
+        let (full_bounds, full_bitmap) = scene
+            .compose(
+                &frame,
+                size,
+                body,
+                true,
+                None,
+                crate::proximity::Reaction::default(),
+                None,
+                &[],
+                BodyTint::None,
+            )
+            .unwrap();
+        let full_width = full_bitmap.width;
+        let full_pixels = full_bitmap.pixels().to_vec();
+        let full = |x: i32, y: i32| {
+            full_pixels[((y - full_bounds.top) * full_width + x - full_bounds.left) as usize]
+        };
+        let right_half = RECT {
+            left: 14,
+            top: 20,
+            right: 18,
+            bottom: 28,
+        };
+        let (bounds, bitmap) = scene
+            .compose_clipped(
+                &frame,
+                size,
+                body,
+                true,
+                None,
+                crate::proximity::Reaction::default(),
+                None,
+                &[],
+                BodyTint::None,
+                Some(right_half),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.right, bounds.bottom),
+            (14, 20, 18, 28)
+        );
+        for y in 20..28 {
+            for x in 14..18 {
+                let pixel =
+                    bitmap.pixels()[((y - bounds.top) * bitmap.width + x - bounds.left) as usize];
+                assert_eq!(pixel, full(x, y));
+                assert_eq!(pixel, [0, 0, 255, 255], "mirrored column at {x}");
+            }
+        }
+        let left_half = RECT {
+            left: 10,
+            top: 20,
+            right: 14,
+            bottom: 28,
+        };
+        let (full_bounds, full_bitmap) = scene
+            .compose(
+                &frame,
+                size,
+                body,
+                false,
+                None,
+                crate::proximity::Reaction::default(),
+                None,
+                &[],
+                BodyTint::None,
+            )
+            .unwrap();
+        let full_width = full_bitmap.width;
+        let full_pixels = full_bitmap.pixels().to_vec();
+        let full = |x: i32, y: i32| {
+            full_pixels[((y - full_bounds.top) * full_width + x - full_bounds.left) as usize]
+        };
+        let (bounds, bitmap) = scene
+            .compose_clipped(
+                &frame,
+                size,
+                body,
+                false,
+                None,
+                crate::proximity::Reaction::default(),
+                None,
+                &[],
+                BodyTint::None,
+                Some(left_half),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.right, bounds.bottom),
+            (10, 20, 14, 28)
+        );
+        for y in 20..28 {
+            for x in 10..14 {
+                let pixel =
+                    bitmap.pixels()[((y - bounds.top) * bitmap.width + x - bounds.left) as usize];
+                assert_eq!(pixel, full(x, y));
+                assert_eq!(pixel, [0, 0, 255, 255]);
+            }
+        }
+    }
+
+    #[test]
+    fn clip_covering_only_an_overlay_keeps_its_screen_offset() {
+        let frame = vec![0u8; 4 * 4 * 4];
+        let body = RECT {
+            left: -20,
+            top: 0,
+            right: -12,
+            bottom: 8,
+        };
+        let mut sprite = Bitmap::new(6, 6).unwrap();
+        sprite.pixels_mut().fill([12, 34, 56, 200]);
+        let overlay = (
+            RECT {
+                left: -2,
+                top: -2,
+                right: 4,
+                bottom: 4,
+            },
+            &sprite,
+        );
+        let mut scene = Scene::default();
+        let (full_bounds, full_bitmap) = scene
+            .compose(
+                &frame,
+                4,
+                body,
+                false,
+                None,
+                crate::proximity::Reaction::default(),
+                None,
+                &[Some(overlay)],
+                BodyTint::None,
+            )
+            .unwrap();
+        let full_width = full_bitmap.width;
+        let full_pixels = full_bitmap.pixels().to_vec();
+        let clip = RECT {
+            left: 0,
+            top: 0,
+            right: 4,
+            bottom: 4,
+        };
+        let (bounds, bitmap) = scene
+            .compose_clipped(
+                &frame,
+                4,
+                body,
+                false,
+                None,
+                crate::proximity::Reaction::default(),
+                None,
+                &[Some(overlay)],
+                BodyTint::None,
+                Some(clip),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (bounds.left, bounds.top, bounds.right, bounds.bottom),
+            (0, 0, 4, 4)
+        );
+        for y in 0..4 {
+            for x in 0..4 {
+                let pixel =
+                    bitmap.pixels()[((y - bounds.top) * bitmap.width + x - bounds.left) as usize];
+                let expected = full_pixels
+                    [((y - full_bounds.top) * full_width + x - full_bounds.left) as usize];
+                assert_eq!(pixel, expected, "overlay pixel at {x},{y}");
+                assert_eq!(pixel, [12, 34, 56, 200]);
+            }
+        }
     }
 }

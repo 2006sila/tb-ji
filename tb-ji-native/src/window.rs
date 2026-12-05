@@ -52,6 +52,8 @@ pub const FOLLOW: u32 = 10;
 pub const PEEK: u32 = 17;
 pub const PROXIMITY: u32 = 18;
 pub const PIN: u32 = 19;
+pub const QUIET: u32 = 30;
+pub const RECOVER: u32 = 32;
 pub const SLEEP: u32 = 28;
 
 const TRAY_ICON_ID: u32 = 1;
@@ -111,6 +113,14 @@ unsafe extern "system" fn window_proc(
     if message == WM_CLOSE {
         unsafe {
             PostQuitMessage(0);
+        }
+        return 0;
+    }
+    if message == WM_HOTKEY && crate::recycle::is_cancel_shortcut(wparam) {
+        // TrackPopupMenu dispatches messages itself while its nested loop is open.
+        unsafe {
+            EndMenu();
+            PostMessageW(hwnd, crate::recycle::CANCEL_REQUESTED, 0, 0);
         }
         return 0;
     }
@@ -495,6 +505,7 @@ pub fn menu<'a>(
     hwnd: HWND,
     anchor: Option<POINT>,
     visible: bool,
+    quiet: bool,
     toggles: [bool; 9],
     actions: impl Iterator<Item = (u32, &'a str, bool)>,
     focus: &[(u32, String, bool)],
@@ -550,6 +561,8 @@ pub fn menu<'a>(
             (FOLLOW, "逗猫棒模式：追随鼠标", check(follow)),
             (PEEK, "自动贴边半隐藏", check(peek)),
             (PROXIMITY, "鼠标靠近反应", check(proximity)),
+            (QUIET, "静默模式", check(quiet)),
+            (RECOVER, "找回角色", 0),
             (SETTINGS, "打开设置", 0),
             (EXIT, "退出", 0),
         ] {

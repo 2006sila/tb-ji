@@ -1,10 +1,22 @@
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::{self, BufReader, BufWriter, Read, Write},
+    io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
+    os::windows::{
+        fs::{MetadataExt, OpenOptionsExt},
+        io::AsRawHandle,
+    },
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
+};
+
+use windows_sys::Win32::{
+    Foundation::{ERROR_SHARING_VIOLATION, GENERIC_READ, GENERIC_WRITE},
+    Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+    },
 };
 
 use crate::{
@@ -18,12 +30,20 @@ use crate::{
 // UTF-8 basename, video bytes, JSON bytes) per clip. A zero JSON size means
 // no sidecar. All integers are little-endian. The final u32 is the CRC-32
 // of every preceding byte.
-const MAGIC: [u8; 8] = *b"TBJIPAK\x01";
+//
+// V2: magic, u64 batch ID, u32 volume number, u32 volume count, u32 clip
+// count, the same entries, and the CRC. Every volume of one export carries the
+// same batch ID; importing any volume assembles and verifies the whole batch
+// before anything is published. V1 packs stay readable one volume at a time.
+const MAGIC_V1: [u8; 8] = *b"TBJIPAK\x01";
+const MAGIC: [u8; 8] = *b"TBJIPAK\x02";
 const MAX_CLIPS: usize = 256;
+const MAX_VOLUMES: u32 = 64;
 const MAX_NAME_BYTES: usize = 255 * 3;
 const MAX_OPTIONS_BYTES: usize = 64 * 1024;
 const MAX_PACK_BYTES: u64 = 512 * 1024 * 1024;
-const PACK_OVERHEAD: u64 = 8 + 4 + 4;
+const PACK_OVERHEAD: u64 = 8 + 8 + 4 + 4 + 4 + 4;
+const PACK_OVERHEAD_V1: u64 = 8 + 4 + 4;
 const ENTRY_OVERHEAD: u64 = 2 + 8 + 4;
 
 pub(super) fn export(path: &Path, files: &[PathBuf]) -> Result<usize> {
@@ -39,11 +59,22 @@ fn export_with_limits(
     if files.is_empty() {
         return Err("动作包内没有视频".into());
     }
+    // The journal is this target's export lock. It also carries the batch and
+    // staging directory of an interrupted attempt, so taking it over cleans
+    // only that attempt's leftovers before the numbered-volume check below.
+    let mut journal = ExportJournal::open(path)?;
     // A previous export's numbered volumes are never deleted or overwritten,
     // so a smaller replacement of the confirmed path would orphan them.
     reject_numbered_volumes(path)?;
     let prepared = prepare(files)?;
     let packs = plan_packs(&prepared, max_bytes, max_clips)?;
+    if packs.len() > MAX_VOLUMES as usize {
+        return Err(format!(
+            "动作包需要 {} 个分卷，超过 {MAX_VOLUMES} 个的上限",
+            packs.len()
+        )
+        .into());
+    }
     let targets = (1..=packs.len())
         .map(|index| volume_path(path, index))
         .collect::<Result<Vec<_>>>()?;
@@ -53,11 +84,18 @@ fn export_with_limits(
     }
 
     let parent = parent_directory(path);
-    let staging = Staging::new(parent)?;
+    let batch = batch_id()?;
+    let stage = Staging::path(parent)?;
+    // The record names the batch, planned volume count, and staging directory
+    // before any of them exist on disk. A crash after this point can identify
+    // exactly which leftovers belong to this export.
+    journal.record(batch, packs.len(), &stage)?;
+    fs::create_dir(&stage)?;
+    let staging = Staging(stage);
     let mut staged = Vec::with_capacity(packs.len());
     for (index, pack) in packs.iter().enumerate() {
         let file = staging.0.join(format!("pack-{index:03}.tmp"));
-        write_pack(&file, pack)?;
+        write_pack(&file, pack, batch, index + 1, packs.len())?;
         staged.push(file);
     }
 
@@ -79,6 +117,13 @@ fn export_with_limits(
             if let Err(error) = fs::remove_file(path) {
                 eprintln!("{}：回滚失败：{error}", path.display());
             }
+        }
+    } else {
+        let stage = staging.0.clone();
+        drop(staging);
+        if matches!(fs::symlink_metadata(&stage), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        {
+            journal.evidence = false;
         }
     }
     result.map(|()| packs.len())
@@ -219,9 +264,18 @@ fn volume_index(name: &str, stem: &str, extension: Option<&str>) -> Option<usize
     digits.parse::<usize>().ok().filter(|index| *index >= 2)
 }
 
-fn write_pack(staged: &Path, clips: &[Prepared<'_>]) -> Result<()> {
+fn write_pack(
+    staged: &Path,
+    clips: &[Prepared<'_>],
+    batch: u64,
+    volume: usize,
+    volumes: usize,
+) -> Result<()> {
     let mut output = Checked::new(BufWriter::new(create_new(staged)?));
     output.write_all(&MAGIC)?;
+    output.write_all(&batch.to_le_bytes())?;
+    output.write_all(&(volume as u32).to_le_bytes())?;
+    output.write_all(&(volumes as u32).to_le_bytes())?;
     output.write_all(&(clips.len() as u32).to_le_bytes())?;
     for clip in clips {
         output.write_all(&(clip.name.len() as u16).to_le_bytes())?;
@@ -243,61 +297,274 @@ fn write_pack(staged: &Path, clips: &[Prepared<'_>]) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn import(path: &Path, directory: &Path, catalog: Catalog) -> Result<Vec<PathBuf>> {
-    let pack = File::open(path)?;
-    let metadata = pack.metadata()?;
+fn batch_id() -> Result<u64> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos() as u64;
+    Ok(time ^ (u64::from(std::process::id()) << 32) ^ sequence)
+}
+
+/// Volumes of one export, resolved around the pack the user selected.
+struct Batch {
+    // None for a legacy V1 pack, which has no batch metadata.
+    id: Option<u64>,
+    total: u32,
+    volumes: Vec<(u32, PathBuf)>,
+}
+
+struct Header {
+    batch: Option<u64>,
+    index: u32,
+    total: u32,
+}
+
+fn read_header(path: &Path) -> Result<Header> {
+    let mut file = File::open(path)?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.len() > MAX_PACK_BYTES {
         return Err("动作包过大或不可用".into());
     }
-    let mut input = Checked::new(BufReader::new(pack));
-    if read_array::<8>(&mut input)? != MAGIC {
+    let magic = read_array::<8>(&mut file)?;
+    if magic == MAGIC_V1 {
+        return Ok(Header {
+            batch: None,
+            index: 1,
+            total: 1,
+        });
+    }
+    if magic != MAGIC {
         return Err("动作包格式或版本不受支持".into());
     }
-    let count = u32::from_le_bytes(read_array(&mut input)?) as usize;
-    check_count(count)?;
+    let batch = u64::from_le_bytes(read_array(&mut file)?);
+    let index = u32::from_le_bytes(read_array(&mut file)?);
+    let total = u32::from_le_bytes(read_array(&mut file)?);
+    if !(1..=MAX_VOLUMES).contains(&total) || !(1..=total).contains(&index) {
+        return Err("动作包分卷信息无效".into());
+    }
+    Ok(Header {
+        batch: Some(batch),
+        index,
+        total,
+    })
+}
 
+fn pack_extension(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_lowercase)
+}
+
+// Collects every volume of the selected batch from the pack's folder, so the
+// user can open any surviving volume. Each volume is only a candidate when its
+// header carries the same batch ID; duplicates and a different total volume
+// count are refused instead of being resolved silently.
+fn select_volumes(path: &Path) -> Result<Batch> {
+    let header = read_header(path)?;
+    let Some(id) = header.batch else {
+        return Ok(Batch {
+            id: None,
+            total: 1,
+            volumes: vec![(1, path.to_path_buf())],
+        });
+    };
+    if header.total == 1 {
+        return Ok(Batch {
+            id: Some(id),
+            total: 1,
+            volumes: vec![(header.index, path.to_path_buf())],
+        });
+    }
+    let extension = pack_extension(path);
+    let mut volumes = Vec::with_capacity(header.total as usize);
+    for entry in fs::read_dir(parent_directory(path))? {
+        let entry = entry?;
+        let candidate = entry.path();
+        if !entry.file_type()?.is_file() || pack_extension(&candidate) != extension {
+            continue;
+        }
+        // A folder next to a pack can hold arbitrary files; only a readable V2
+        // header of this batch makes a candidate part of the import.
+        let Ok(found) = read_header(&candidate) else {
+            continue;
+        };
+        if found.batch != Some(id) {
+            continue;
+        }
+        if found.total != header.total {
+            return Err(format!("{}：动作包批次信息不一致", candidate.display()).into());
+        }
+        if volumes.iter().any(|(index, _)| *index == found.index) {
+            return Err(format!(
+                "{}：动作包包含重复的第 {} 卷",
+                candidate.display(),
+                found.index
+            )
+            .into());
+        }
+        volumes.push((found.index, candidate));
+    }
+    volumes.sort_by_key(|(index, _)| *index);
+    if let Some(index) =
+        (1..=header.total).find(|expected| volumes.iter().all(|(index, _)| index != expected))
+    {
+        return Err(format!("动作包缺少第 {index} 卷，请确认同批分卷都在同一目录").into());
+    }
+    Ok(Batch {
+        id: Some(id),
+        total: header.total,
+        volumes,
+    })
+}
+
+pub(super) fn import(path: &Path, directory: &Path, catalog: Catalog) -> Result<Vec<PathBuf>> {
+    let batch = select_volumes(path)?;
     fs::create_dir_all(directory)?;
     let staging = Staging::new(directory)?;
-    let mut names = HashSet::with_capacity(count);
-    let mut entries = Vec::with_capacity(count);
-    let mut remaining = MAX_PACK_BYTES - PACK_OVERHEAD;
-    for _ in 0..count {
-        let name_size = u16::from_le_bytes(read_array(&mut input)?) as usize;
-        let video_size = u64::from_le_bytes(read_array(&mut input)?);
-        let options_size = u32::from_le_bytes(read_array(&mut input)?) as usize;
-        check_sizes(name_size, video_size, options_size, &mut remaining)?;
-        let mut name = vec![0; name_size];
-        input.read_exact(&mut name)?;
-        let name = String::from_utf8(name)?;
-        check_name(&name, &mut names)?;
-
-        let staged = staging.0.join(&name);
-        let mut clip = create_new(&staged)?;
-        copy_exact(&mut input, &mut clip, video_size)?;
-        clip.sync_all()?;
-        if options_size != 0 {
-            let mut options = vec![0; options_size];
-            input.read_exact(&mut options)?;
-            validate_options(&staged, &options)?;
-            let mut sidecar = create_new(&clip_options_path(&staged))?;
-            sidecar.write_all(&options)?;
-            sidecar.sync_all()?;
+    let mut names = HashSet::new();
+    let mut entries = Vec::new();
+    for (volume, path) in &batch.volumes {
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.len() > MAX_PACK_BYTES {
+            return Err("动作包过大或不可用".into());
         }
-        entries.push((name, options_size != 0));
-    }
+        let mut input = Checked::new(BufReader::new(file));
+        let magic = read_array::<8>(&mut input)?;
+        match batch.id {
+            Some(id) => {
+                if magic != MAGIC {
+                    return Err("动作包格式或版本不受支持".into());
+                }
+                let found = u64::from_le_bytes(read_array(&mut input)?);
+                let index = u32::from_le_bytes(read_array(&mut input)?);
+                let total = u32::from_le_bytes(read_array(&mut input)?);
+                if found != id || index != *volume || total != batch.total {
+                    return Err(format!("{}：动作包分卷信息不一致", path.display()).into());
+                }
+            }
+            None => {
+                if magic != MAGIC_V1 {
+                    return Err("动作包格式或版本不受支持".into());
+                }
+            }
+        }
+        let count = u32::from_le_bytes(read_array(&mut input)?) as usize;
+        check_count(count)?;
+        let overhead = if batch.id.is_some() {
+            PACK_OVERHEAD
+        } else {
+            PACK_OVERHEAD_V1
+        };
+        let mut remaining = MAX_PACK_BYTES - overhead;
+        for _ in 0..count {
+            let name_size = u16::from_le_bytes(read_array(&mut input)?) as usize;
+            let video_size = u64::from_le_bytes(read_array(&mut input)?);
+            let options_size = u32::from_le_bytes(read_array(&mut input)?) as usize;
+            check_sizes(name_size, video_size, options_size, &mut remaining)?;
+            let mut name = vec![0; name_size];
+            input.read_exact(&mut name)?;
+            let name = String::from_utf8(name)?;
+            check_name(&name, &mut names)?;
 
-    let checksum = input.checksum();
-    if u32::from_le_bytes(read_array(&mut input.inner)?) != checksum {
-        return Err("动作包校验失败".into());
+            let staged = staging.0.join(&name);
+            let mut clip = create_new(&staged)?;
+            copy_exact(&mut input, &mut clip, video_size)?;
+            clip.sync_all()?;
+            if options_size != 0 {
+                let mut options = vec![0; options_size];
+                input.read_exact(&mut options)?;
+                validate_options(&staged, &options)?;
+                let mut sidecar = create_new(&clip_options_path(&staged))?;
+                sidecar.write_all(&options)?;
+                sidecar.sync_all()?;
+            }
+            entries.push((name, options_size != 0));
+        }
+
+        let checksum = input.checksum();
+        if u32::from_le_bytes(read_array(&mut input.inner)?) != checksum {
+            return Err("动作包校验失败".into());
+        }
+        if input.inner.read(&mut [0])? != 0 {
+            return Err("动作包包含多余数据".into());
+        }
     }
-    if input.inner.read(&mut [0])? != 0 {
-        return Err("动作包包含多余数据".into());
+    if batch.id.is_some() {
+        keep_unpublished(&staging.0, directory, &mut entries)?;
     }
     for (name, _) in &entries {
         probe_action(&staging.0.join(name)).map_err(|error| format!("{name}：{error}"))?;
     }
     catalog.validate_imports(entries.iter().map(|(name, _)| staging.0.join(name)))?;
     publish(&staging.0, directory, &entries)
+}
+
+fn keep_unpublished(
+    staging: &Path,
+    directory: &Path,
+    entries: &mut Vec<(String, bool)>,
+) -> Result<()> {
+    let mut remaining = 0;
+    for index in 0..entries.len() {
+        let (name, has_options) = &entries[index];
+        let staged = staging.join(name);
+        let target = directory.join(name);
+        let sidecar = clip_options_path(&target);
+        match fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                require_absent(&sidecar)?;
+                entries.swap(remaining, index);
+                remaining += 1;
+            }
+            Err(error) => return Err(format!("{}：{error}", target.display()).into()),
+            Ok(_) => {
+                let same_options = if *has_options {
+                    same_regular_file(&clip_options_path(&staged), &sidecar)?
+                } else {
+                    match fs::symlink_metadata(&sidecar) {
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+                        Err(error) => return Err(error.into()),
+                        Ok(_) => false,
+                    }
+                };
+                if !same_options || !same_regular_file(&staged, &target)? {
+                    return Err(format!("{}：已存在不同的动作视频或设置", target.display()).into());
+                }
+            }
+        }
+    }
+    if remaining == 0 {
+        return Err("本批动作已存在。".into());
+    }
+    entries.truncate(remaining);
+    Ok(())
+}
+
+fn same_regular_file(source: &Path, target: &Path) -> io::Result<bool> {
+    let metadata = match fs::symlink_metadata(target) {
+        Ok(metadata) if metadata.is_file() => metadata,
+        Ok(_) => return Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let mut source = File::open(source)?;
+    let mut remaining = metadata.len();
+    if source.metadata()?.len() != remaining {
+        return Ok(false);
+    }
+    let mut target = File::open(target)?;
+    let mut expected = [0; 8192];
+    let mut actual = [0; 8192];
+    while remaining != 0 {
+        let size = remaining.min(expected.len() as u64) as usize;
+        source.read_exact(&mut expected[..size])?;
+        target.read_exact(&mut actual[..size])?;
+        if expected[..size] != actual[..size] {
+            return Ok(false);
+        }
+        remaining -= size as u64;
+    }
+    Ok(target.read(&mut [0])? == 0)
 }
 
 fn publish(staging: &Path, directory: &Path, entries: &[(String, bool)]) -> Result<Vec<PathBuf>> {
@@ -450,11 +717,15 @@ fn create_new(path: &Path) -> io::Result<File> {
 struct Staging(PathBuf);
 
 impl Staging {
-    fn new(parent: &Path) -> Result<Self> {
+    fn path(parent: &Path) -> Result<PathBuf> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let dir = parent.join(format!(".action-pack-{}-{time}-{id}", std::process::id()));
+        Ok(parent.join(format!("{STAGE_PREFIX}{}-{time}-{id}", std::process::id())))
+    }
+
+    fn new(parent: &Path) -> Result<Self> {
+        let dir = Self::path(parent)?;
         fs::create_dir(&dir)?;
         Ok(Self(dir))
     }
@@ -466,6 +737,308 @@ impl Drop for Staging {
             eprintln!("{}：无法清理临时目录：{error}", self.0.display());
         }
     }
+}
+
+// One export per confirmed path. Before anything is staged, the journal names
+// the batch, the planned volume count, and the staging directory, and it stays
+// open for the whole export with write access shared for reading only. A
+// second export therefore cannot take over or delete a journal that a live
+// export owns, while a journal left by an interrupted export carries exactly
+// the evidence needed to remove that export's own leftovers and nothing else.
+const JOURNAL_MAGIC: [u8; 8] = *b"TBJIJRN\x01";
+const JOURNAL_PREFIX: &str = ".tb-ji-export-";
+const JOURNAL_SUFFIX: &str = ".journal";
+const STAGE_PREFIX: &str = ".action-pack-";
+const MAX_JOURNAL_BYTES: u64 = 8 + 2 + u16::MAX as u64 + 8 + 4 + 2 + u16::MAX as u64 + 4;
+
+struct ExportJournal {
+    path: PathBuf,
+    target: String,
+    file: File,
+    // True while the record on disk may describe leftovers that a retry must
+    // keep as evidence.
+    evidence: bool,
+}
+
+impl ExportJournal {
+    fn open(path: &Path) -> Result<Self> {
+        let journal = journal_path(path)?;
+        let target = target_name(path)?.to_owned();
+        let file = OpenOptions::new()
+            .write(true)
+            .access_mode(GENERIC_READ | GENERIC_WRITE | DELETE)
+            .create(true)
+            .truncate(false)
+            .share_mode(FILE_SHARE_READ)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(&journal)
+            .map_err(|error| {
+                if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) {
+                    format!("{}：另一个导出正在进行", journal.display())
+                } else {
+                    format!("{}：{error}", journal.display())
+                }
+            })?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(format!("{}：导出记录必须是普通文件", journal.display()).into());
+        }
+        let mut open = Self {
+            path: journal,
+            target,
+            file,
+            evidence: true,
+        };
+        open.recover(path)?;
+        Ok(open)
+    }
+
+    // Runs while this export holds the journal's write handle, so the record
+    // it reads cannot belong to a live export.
+    fn recover(&mut self, target_path: &Path) -> Result<()> {
+        let mut bytes = Vec::new();
+        (&mut self.file)
+            .take(MAX_JOURNAL_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("{}：{error}", self.path.display()))?;
+        if bytes.is_empty() {
+            // The record is written before the staging directory exists, so an
+            // empty journal cannot describe any leftovers.
+            self.evidence = false;
+            return Ok(());
+        }
+        let record = JournalRecord::decode(&bytes)
+            .ok_or_else(|| format!("{}：导出记录损坏，未改动任何文件", self.path.display()))?;
+        if record.target.to_lowercase() != self.target.to_lowercase() {
+            return Err(format!("{}：导出记录属于其他动作包", self.path.display()).into());
+        }
+        recover_published(target_path, &record)?;
+        // The leftovers are gone; clearing the record lets a later failure of
+        // this attempt leave no stale evidence behind.
+        self.file
+            .set_len(0)
+            .and_then(|()| self.file.seek(SeekFrom::Start(0)).map(drop))
+            .map_err(|error| format!("{}：{error}", self.path.display()))?;
+        self.evidence = false;
+        Ok(())
+    }
+
+    fn record(&mut self, batch: u64, planned: usize, stage: &Path) -> Result<()> {
+        let record = JournalRecord {
+            target: self.target.clone(),
+            batch,
+            planned: u32::try_from(planned).map_err(|_| "动作包分卷数量超出限制")?,
+            stage: stage
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("动作包暂存目录无效")?
+                .to_owned(),
+        };
+        let bytes = record.encode()?;
+        self.file
+            .write_all(&bytes)
+            .and_then(|()| self.file.sync_all())
+            .map_err(|error| format!("{}：{error}", self.path.display()))?;
+        self.evidence = true;
+        Ok(())
+    }
+}
+
+impl Drop for ExportJournal {
+    fn drop(&mut self) {
+        if !self.evidence {
+            // Schedule deletion on the file we still own before releasing the lock.
+            let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+            if unsafe {
+                SetFileInformationByHandle(
+                    self.file.as_raw_handle(),
+                    FileDispositionInfo,
+                    std::ptr::from_ref(&disposition).cast(),
+                    std::mem::size_of_val(&disposition) as u32,
+                )
+            } == 0
+            {
+                eprintln!(
+                    "{}：无法清理导出记录：{}",
+                    self.path.display(),
+                    io::Error::last_os_error()
+                );
+            }
+        }
+    }
+}
+
+fn journal_path(path: &Path) -> Result<PathBuf> {
+    let name = target_name(path)?.to_lowercase();
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    Ok(parent_directory(path).join(format!("{JOURNAL_PREFIX}{hash:016x}{JOURNAL_SUFFIX}")))
+}
+
+fn target_name(path: &Path) -> Result<&str> {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "动作包需要有效的文件名".into())
+}
+
+struct JournalRecord {
+    target: String,
+    batch: u64,
+    planned: u32,
+    stage: String,
+}
+
+impl JournalRecord {
+    fn encode(&self) -> Result<Vec<u8>> {
+        let target = self.target.as_bytes();
+        let stage = self.stage.as_bytes();
+        let target_len = u16::try_from(target.len()).map_err(|_| "导出记录无效")?;
+        let stage_len = u16::try_from(stage.len()).map_err(|_| "导出记录无效")?;
+        let mut output = Checked::new(Vec::new());
+        output.write_all(&JOURNAL_MAGIC)?;
+        output.write_all(&target_len.to_le_bytes())?;
+        output.write_all(target)?;
+        output.write_all(&self.batch.to_le_bytes())?;
+        output.write_all(&self.planned.to_le_bytes())?;
+        output.write_all(&stage_len.to_le_bytes())?;
+        output.write_all(stage)?;
+        let checksum = output.checksum();
+        output.inner.extend(checksum.to_le_bytes());
+        Ok(output.inner)
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let (body, checksum) = bytes.split_at(bytes.len().checked_sub(4)?);
+        if crc32(body) != u32::from_le_bytes(checksum.try_into().ok()?) {
+            return None;
+        }
+        let mut input = body;
+        if read_array::<8>(&mut input).ok()? != JOURNAL_MAGIC {
+            return None;
+        }
+        let target_len = u16::from_le_bytes(read_array(&mut input).ok()?) as usize;
+        let target = read_text(&mut input, target_len)?;
+        let batch = u64::from_le_bytes(read_array(&mut input).ok()?);
+        let planned = u32::from_le_bytes(read_array(&mut input).ok()?);
+        let stage_len = u16::from_le_bytes(read_array(&mut input).ok()?) as usize;
+        let stage = read_text(&mut input, stage_len)?;
+        if !input.is_empty() || !(1..=MAX_VOLUMES).contains(&planned) {
+            return None;
+        }
+        Some(Self {
+            target,
+            batch,
+            planned,
+            stage,
+        })
+    }
+}
+
+fn read_text(input: &mut &[u8], size: usize) -> Option<String> {
+    if input.len() < size {
+        return None;
+    }
+    let (value, rest) = input.split_at(size);
+    *input = rest;
+    String::from_utf8(value.to_vec()).ok()
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = !0;
+    for &byte in bytes {
+        crc = (crc >> 8) ^ CRC_TABLE[((crc as u8) ^ byte) as usize];
+    }
+    !crc
+}
+
+// Removes only leftovers whose own metadata names the interrupted export. The
+// base pack is never deleted: if it already carries the journal's batch the
+// export had actually finished, so only the staging directory is cleaned.
+fn recover_published(path: &Path, record: &JournalRecord) -> Result<()> {
+    if !completed_export(path, record)? {
+        for index in 2..=record.planned as usize {
+            remove_interrupted_volume(path, index, record)?;
+        }
+    }
+    remove_stage(path, record)
+}
+
+fn completed_export(path: &Path, record: &JournalRecord) -> Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("{}：{error}", path.display()).into()),
+    };
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Ok(false);
+    }
+    matches_export_volume(path, 1, record)
+}
+
+fn remove_interrupted_volume(path: &Path, index: usize, record: &JournalRecord) -> Result<()> {
+    let target = volume_path(path, index)?;
+    let metadata = match fs::symlink_metadata(&target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("{}：{error}", target.display()).into()),
+    };
+    // A reparse point or a different kind of entry is never deleted on a
+    // guess; the export stops with the journal intact instead.
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!("{}：无法确认编号卷归属", target.display()).into());
+    }
+    if !matches_export_volume(&target, index, record)? {
+        return Ok(());
+    }
+    fs::remove_file(&target).map_err(|error| format!("{}：{error}", target.display()).into())
+}
+
+fn matches_export_volume(path: &Path, index: usize, record: &JournalRecord) -> Result<bool> {
+    match read_header(path) {
+        Ok(header) => Ok(header.batch == Some(record.batch)
+            && header.index as usize == index
+            && header.total == record.planned),
+        Err(error) => {
+            if let Some(io) = error.downcast_ref::<io::Error>() {
+                if io.kind() != io::ErrorKind::UnexpectedEof {
+                    return Err(format!("{}：{error}", path.display()).into());
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn remove_stage(path: &Path, record: &JournalRecord) -> Result<()> {
+    if !valid_stage_name(&record.stage) {
+        return Err(format!("{}：导出记录中的暂存目录无效", record.stage).into());
+    }
+    let stage = parent_directory(path).join(&record.stage);
+    let metadata = match fs::symlink_metadata(&stage) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("{}：{error}", stage.display()).into()),
+    };
+    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(format!("{}：无法确认暂存目录归属", stage.display()).into());
+    }
+    fs::remove_dir_all(&stage).map_err(|error| format!("{}：{error}", stage.display()).into())
+}
+
+// Matches `Staging::path`: `.action-pack-<pid>-<nanos>-<counter>`. A journal
+// naming anything else did not come from this module's staging step.
+fn valid_stage_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(STAGE_PREFIX) else {
+        return false;
+    };
+    let parts = rest.split('-').collect::<Vec<_>>();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 struct Checked<T> {
@@ -601,15 +1174,48 @@ mod tests {
         assert!(!temp.0.join("Library-003.tbjactions").exists());
 
         let library = temp.0.join("library");
-        let first_import = import(&pack, &library).unwrap();
-        let second_import = import(&second, &library).unwrap();
-        assert_eq!(first_import, [library.join("Dance.webm")]);
-        assert_eq!(second_import, [library.join("Rest.webm")]);
+        let imported = import(&pack, &library).unwrap();
         assert_eq!(
-            fs::read(clip_options_path(&first_import[0])).unwrap(),
+            imported,
+            [library.join("Dance.webm"), library.join("Rest.webm")]
+        );
+        assert_eq!(
+            fs::read(clip_options_path(&imported[0])).unwrap(),
             SPLIT_OPTIONS
         );
-        assert!(!clip_options_path(&second_import[0]).exists());
+        assert!(!clip_options_path(&imported[1]).exists());
+
+        // Opening any volume of the same batch assembles all of them, and the
+        // batch is refused once its clips are already in the library.
+        let error = import(&second, &library).unwrap_err();
+        assert!(error.to_string().contains("已存在"), "{error}");
+        assert_eq!(fs::read_dir(&library).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn action_pack_retry_keeps_published_clips_and_finishes_the_batch() {
+        let temp = Staging::new(&std::env::temp_dir()).unwrap();
+        let first = source(&temp.0, "First.webm");
+        let second = source(&temp.0, "Second.webm");
+        let options = br#"{"label":"First","next":"imported:Second"}"#;
+        fs::write(clip_options_path(&first), options).unwrap();
+        let pack = temp.0.join("Resume.tbjactions");
+        export_with_limits(&pack, &[first, second], MAX_PACK_BYTES, 1).unwrap();
+
+        let library = temp.0.join("library");
+        fs::create_dir(&library).unwrap();
+        let published = source(&library, "First.webm");
+        fs::write(clip_options_path(&published), options).unwrap();
+        let mut catalog = bundled_catalog();
+        catalog.load_imported(&library).unwrap();
+        let missing = library.join("Second.webm");
+        let second_volume = temp.0.join("Resume-002.tbjactions");
+        assert_eq!(
+            super::import(&second_volume, &library, catalog).unwrap(),
+            [missing.clone()]
+        );
+        assert_eq!(fs::read(&missing).unwrap(), fs::read(idle()).unwrap());
+        assert_eq!(fs::read(clip_options_path(&published)).unwrap(), options);
     }
 
     #[test]
@@ -625,9 +1231,113 @@ mod tests {
             2
         );
         let second = temp.0.join("Many-002.tbjactions");
+        assert!(second.exists());
         let library = temp.0.join("library");
-        assert_eq!(import(&pack, &library).unwrap().len(), 2);
-        assert_eq!(import(&second, &library).unwrap().len(), 1);
+        assert_eq!(import(&pack, &library).unwrap().len(), 3);
+        assert_eq!(fs::read_dir(&library).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn action_pack_refuses_an_incomplete_batch_without_publishing() {
+        let temp = Staging::new(&std::env::temp_dir()).unwrap();
+        let first = source(&temp.0, "One.webm");
+        let second = source(&temp.0, "Two.webm");
+        let pack = temp.0.join("Incomplete.tbjactions");
+        assert_eq!(
+            export_with_limits(&pack, &[first, second], MAX_PACK_BYTES, 1).unwrap(),
+            2
+        );
+        fs::remove_file(temp.0.join("Incomplete-002.tbjactions")).unwrap();
+
+        let library = temp.0.join("library");
+        let error = import(&pack, &library).unwrap_err();
+        assert!(error.to_string().contains("第 2 卷"), "{error}");
+        assert!(!library.exists());
+    }
+
+    #[test]
+    fn action_pack_refuses_duplicate_volumes_of_one_batch() {
+        let temp = Staging::new(&std::env::temp_dir()).unwrap();
+        let first = source(&temp.0, "One.webm");
+        let second = source(&temp.0, "Two.webm");
+        let pack = temp.0.join("Duplicate.tbjactions");
+        assert_eq!(
+            export_with_limits(&pack, &[first, second], MAX_PACK_BYTES, 1).unwrap(),
+            2
+        );
+        fs::copy(
+            temp.0.join("Duplicate-002.tbjactions"),
+            temp.0.join("Duplicate-copy.tbjactions"),
+        )
+        .unwrap();
+
+        let library = temp.0.join("library");
+        let error = import(&pack, &library).unwrap_err();
+        assert!(error.to_string().contains("重复的第 2 卷"), "{error}");
+        assert!(!library.exists());
+    }
+
+    #[test]
+    fn action_pack_damage_in_one_volume_publishes_none_of_the_batch() {
+        let temp = Staging::new(&std::env::temp_dir()).unwrap();
+        let first = source(&temp.0, "One.webm");
+        let second = source(&temp.0, "Two.webm");
+        let pack = temp.0.join("Damaged.tbjactions");
+        assert_eq!(
+            export_with_limits(&pack, &[first, second], MAX_PACK_BYTES, 1).unwrap(),
+            2
+        );
+        let volume = temp.0.join("Damaged-002.tbjactions");
+        let mut bytes = fs::read(&volume).unwrap();
+        let clip_offset = 8 + 8 + 4 + 4 + 4 + ENTRY_OVERHEAD as usize + "Two.webm".len();
+        bytes[clip_offset] ^= 1;
+        fs::write(&volume, &bytes).unwrap();
+
+        let library = temp.0.join("library");
+        let error = import(&pack, &library).unwrap_err();
+        assert!(error.to_string().contains("校验失败"), "{error}");
+        assert_eq!(fs::read_dir(&library).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn action_pack_imports_volumes_of_other_batches_on_their_own() {
+        let temp = Staging::new(&std::env::temp_dir()).unwrap();
+        let first = source(&temp.0, "One.webm");
+        let second = source(&temp.0, "Two.webm");
+        let alpha = temp.0.join("Alpha.tbjactions");
+        let beta = temp.0.join("Beta.tbjactions");
+        assert_eq!(
+            export_with_limits(&alpha, &[first], MAX_PACK_BYTES, MAX_CLIPS).unwrap(),
+            1
+        );
+        assert_eq!(
+            export_with_limits(&beta, &[second], MAX_PACK_BYTES, MAX_CLIPS).unwrap(),
+            1
+        );
+
+        let library = temp.0.join("library");
+        assert_eq!(
+            import(&alpha, &library).unwrap(),
+            [library.join("One.webm")]
+        );
+        assert_eq!(import(&beta, &library).unwrap(), [library.join("Two.webm")]);
+    }
+
+    #[test]
+    fn action_pack_imports_a_legacy_volume_without_batch_metadata() {
+        let temp = Staging::new(&std::env::temp_dir()).unwrap();
+        let pack = temp.0.join("Legacy.tbpack");
+        let clip = fs::read(idle()).unwrap();
+        fs::write(
+            &pack,
+            fixture(&[("Idle.webm", clip.len() as u64, clip.as_slice(), &[][..])]),
+        )
+        .unwrap();
+
+        let library = temp.0.join("library");
+        let imported = import(&pack, &library).unwrap();
+        assert_eq!(imported, [library.join("Idle.webm")]);
+        assert_eq!(fs::read(&imported[0]).unwrap(), clip);
     }
 
     #[test]
@@ -778,7 +1488,7 @@ mod tests {
 
     fn fixture(entries: &[(&str, u64, &[u8], &[u8])]) -> Vec<u8> {
         let mut output = Checked::new(Vec::new());
-        output.write_all(&MAGIC).unwrap();
+        output.write_all(&MAGIC_V1).unwrap();
         output
             .write_all(&(entries.len() as u32).to_le_bytes())
             .unwrap();
@@ -849,7 +1559,7 @@ mod tests {
         assert!(error.to_string().contains("包含多余数据"), "{error}");
         bytes.pop();
 
-        let clip_offset = 12 + ENTRY_OVERHEAD as usize + "idle.webm".len();
+        let clip_offset = 8 + 8 + 4 + 4 + 4 + ENTRY_OVERHEAD as usize + "idle.webm".len();
         bytes[clip_offset] ^= 1;
         fs::write(&pack, &bytes).unwrap();
         let error = import(&pack, &library).unwrap_err();
@@ -876,5 +1586,251 @@ mod tests {
         assert!(export(&pack, &[idle(), bad]).is_err());
         assert_eq!(fs::read(&pack).unwrap(), b"original");
         assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 2);
+    }
+
+    enum Interrupt {
+        BeforePublish,
+        // Publishes numbered volumes 2 through this index, leaving the base
+        // pack as it was (absent or a previous export).
+        Volumes(usize),
+        AfterPublish,
+    }
+
+    // Lays down the on-disk state an interrupted export leaves, using the
+    // production pack writer and journal encoding. It never runs the export
+    // cleanup path, so the next export must recover from these files alone.
+    fn interrupted_export(
+        pack: &Path,
+        files: &[PathBuf],
+        max_clips: usize,
+        interrupt: Interrupt,
+    ) -> u64 {
+        let prepared = prepare(files).unwrap();
+        let packs = plan_packs(&prepared, MAX_PACK_BYTES, max_clips).unwrap();
+        let targets = (1..=packs.len())
+            .map(|index| volume_path(pack, index).unwrap())
+            .collect::<Vec<_>>();
+        let batch = batch_id().unwrap();
+        let stage = Staging::path(parent_directory(pack)).unwrap();
+        let record = JournalRecord {
+            target: target_name(pack).unwrap().to_owned(),
+            batch,
+            planned: packs.len() as u32,
+            stage: stage.file_name().unwrap().to_str().unwrap().to_owned(),
+        };
+        fs::write(journal_path(pack).unwrap(), record.encode().unwrap()).unwrap();
+        fs::create_dir(&stage).unwrap();
+        let mut staged = Vec::new();
+        for (index, clips) in packs.iter().enumerate() {
+            let file = stage.join(format!("pack-{index:03}.tmp"));
+            write_pack(&file, clips, batch, index + 1, packs.len()).unwrap();
+            staged.push(file);
+        }
+        match interrupt {
+            Interrupt::BeforePublish => {}
+            Interrupt::Volumes(last) => {
+                for index in 1..last {
+                    publish_new(&staged[index], &targets[index]).unwrap();
+                }
+            }
+            Interrupt::AfterPublish => {
+                for index in 1..staged.len() {
+                    publish_new(&staged[index], &targets[index]).unwrap();
+                }
+                fs::rename(&staged[0], &targets[0]).unwrap();
+            }
+        }
+        batch
+    }
+
+    fn staging_directories(root: &Path) -> Vec<PathBuf> {
+        fs::read_dir(root)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(STAGE_PREFIX)
+            })
+            .map(|entry| entry.path())
+            .collect()
+    }
+
+    #[test]
+    fn action_pack_retry_cleans_an_interrupted_staging_directory() {
+        let temp = Staging::new(&std::env::temp_dir()).unwrap();
+        let first = source(&temp.0, "First.webm");
+        let second = source(&temp.0, "Second.webm");
+        let pack = temp.0.join("Resume.tbjactions");
+        interrupted_export(
+            &pack,
+            &[first.clone(), second.clone()],
+            1,
+            Interrupt::BeforePublish,
+        );
+        assert!(!pack.exists());
+        assert!(journal_path(&pack).unwrap().exists());
+        assert_eq!(staging_directories(&temp.0).len(), 1);
+
+        assert_eq!(
+            export_with_limits(&pack, &[first, second], MAX_PACK_BYTES, 1).unwrap(),
+            2
+        );
+        assert!(pack.exists());
+        assert!(temp.0.join("Resume-002.tbjactions").exists());
+        assert!(!journal_path(&pack).unwrap().exists());
+        assert!(staging_directories(&temp.0).is_empty());
+    }
+
+    #[test]
+    fn action_pack_retry_replaces_volumes_published_before_the_base() {
+        let temp = Staging::new(&std::env::temp_dir()).unwrap();
+        let first = source(&temp.0, "First.webm");
+        let second = source(&temp.0, "Second.webm");
+        let pack = temp.0.join("Resume.tbjactions");
+        let batch = interrupted_export(
+            &pack,
+            &[first.clone(), second.clone()],
+            1,
+            Interrupt::Volumes(2),
+        );
+        let volume = temp.0.join("Resume-002.tbjactions");
+        assert_eq!(read_header(&volume).unwrap().batch, Some(batch));
+        assert!(!pack.exists());
+        let decoy = temp.0.join("Resume-copy.tbjactions");
+        fs::write(&decoy, b"keep").unwrap();
+
+        assert_eq!(
+            export_with_limits(&pack, &[first, second], MAX_PACK_BYTES, 1).unwrap(),
+            2
+        );
+        assert_eq!(read_header(&pack).unwrap().total, 2);
+        assert_eq!(
+            read_header(&volume).unwrap().batch,
+            read_header(&pack).unwrap().batch
+        );
+        assert_eq!(fs::read(&decoy).unwrap(), b"keep");
+        assert!(!journal_path(&pack).unwrap().exists());
+    }
+
+    #[test]
+    fn action_pack_retry_keeps_a_previous_pack_until_the_base_is_replaced() {
+        let temp = Staging::new(&std::env::temp_dir()).unwrap();
+        let first = source(&temp.0, "First.webm");
+        let second = source(&temp.0, "Second.webm");
+        let pack = temp.0.join("Resume.tbjactions");
+        fs::write(&pack, b"previous pack").unwrap();
+        interrupted_export(
+            &pack,
+            &[first.clone(), second.clone()],
+            1,
+            Interrupt::Volumes(2),
+        );
+        assert_eq!(fs::read(&pack).unwrap(), b"previous pack");
+        assert!(temp.0.join("Resume-002.tbjactions").exists());
+
+        assert_eq!(
+            export_with_limits(&pack, &[first, second], MAX_PACK_BYTES, 1).unwrap(),
+            2
+        );
+        assert_eq!(read_header(&pack).unwrap().index, 1);
+        assert_eq!(read_header(&pack).unwrap().total, 2);
+        assert!(!journal_path(&pack).unwrap().exists());
+    }
+
+    #[test]
+    fn action_pack_retry_keeps_a_completed_pack_whose_journal_survives() {
+        let temp = Staging::new(&std::env::temp_dir()).unwrap();
+        let first = source(&temp.0, "First.webm");
+        let second = source(&temp.0, "Second.webm");
+        let pack = temp.0.join("Resume.tbjactions");
+        interrupted_export(
+            &pack,
+            &[first.clone(), second.clone()],
+            1,
+            Interrupt::AfterPublish,
+        );
+        let base = fs::read(&pack).unwrap();
+        let volume = temp.0.join("Resume-002.tbjactions");
+        let published = fs::read(&volume).unwrap();
+
+        let error = export(&pack, &[first, second]).unwrap_err();
+        assert!(error.to_string().contains("已存在编号卷"), "{error}");
+        assert_eq!(fs::read(&pack).unwrap(), base);
+        assert_eq!(fs::read(&volume).unwrap(), published);
+        assert!(!journal_path(&pack).unwrap().exists());
+    }
+
+    #[test]
+    fn action_pack_retry_leaves_an_unrelated_numbered_volume_untouched() {
+        let temp = Staging::new(&std::env::temp_dir()).unwrap();
+        let first = source(&temp.0, "First.webm");
+        let second = source(&temp.0, "Second.webm");
+        let pack = temp.0.join("Resume.tbjactions");
+        interrupted_export(
+            &pack,
+            &[first.clone(), second.clone()],
+            1,
+            Interrupt::Volumes(2),
+        );
+        let foreign = temp.0.join("Resume-003.tbjactions");
+        fs::write(&foreign, b"foreign volume").unwrap();
+
+        let error = export(&pack, &[first, second]).unwrap_err();
+        assert!(error.to_string().contains("已存在编号卷"), "{error}");
+        assert_eq!(fs::read(&foreign).unwrap(), b"foreign volume");
+        assert!(!temp.0.join("Resume-002.tbjactions").exists());
+        assert!(!journal_path(&pack).unwrap().exists());
+    }
+
+    #[test]
+    fn action_pack_export_refuses_while_another_export_holds_the_journal() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let temp = Staging::new(&std::env::temp_dir()).unwrap();
+        let clip = source(&temp.0, "Only.webm");
+        let pack = temp.0.join("Busy.tbjactions");
+        let journal = journal_path(&pack).unwrap();
+        let record = JournalRecord {
+            target: target_name(&pack).unwrap().to_owned(),
+            batch: 7,
+            planned: 1,
+            stage: format!("{STAGE_PREFIX}1-321000-0"),
+        };
+        fs::write(&journal, record.encode().unwrap()).unwrap();
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&journal)
+            .unwrap();
+
+        let error = export(&pack, &[clip.clone()]).unwrap_err();
+        assert!(error.to_string().contains("另一个导出正在进行"), "{error}");
+        assert!(!pack.exists());
+        assert!(journal.exists());
+
+        drop(lock);
+        assert_eq!(export(&pack, &[clip]).unwrap(), 1);
+        assert!(!journal.exists());
+    }
+
+    #[test]
+    fn action_pack_export_reports_an_invalid_journal_without_cleaning() {
+        let temp = Staging::new(&std::env::temp_dir()).unwrap();
+        let clip = source(&temp.0, "Only.webm");
+        let pack = temp.0.join("Broken.tbjactions");
+        let journal = journal_path(&pack).unwrap();
+        fs::write(&journal, b"not a journal").unwrap();
+        let stage = temp.0.join(format!("{STAGE_PREFIX}1-321000-0"));
+        fs::create_dir(&stage).unwrap();
+        fs::write(stage.join("pack-000.tmp"), b"staged").unwrap();
+
+        let error = export(&pack, &[clip]).unwrap_err();
+        assert!(error.to_string().contains("导出记录损坏"), "{error}");
+        assert_eq!(fs::read(&journal).unwrap(), b"not a journal");
+        assert_eq!(fs::read(stage.join("pack-000.tmp")).unwrap(), b"staged");
+        assert!(!pack.exists());
     }
 }

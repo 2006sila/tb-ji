@@ -7,12 +7,20 @@ use std::{
     path::{Component, Path, PathBuf, Prefix},
     ptr,
     rc::Rc,
+    sync::mpsc::{self, TryRecvError},
+    thread::{self, JoinHandle},
     time::Instant,
 };
 
 use windows_sys::Win32::{
     Foundation::{HWND, POINT, RECT},
-    UI::Shell::{DragQueryFileW, HDROP},
+    UI::{
+        Input::KeyboardAndMouse::{
+            RegisterHotKey, UnregisterHotKey, MOD_NOREPEAT, VK_ESCAPE, VK_RETURN,
+        },
+        Shell::{DragQueryFileW, HDROP},
+        WindowsAndMessaging::{PostMessageW, WM_NULL},
+    },
 };
 
 use crate::{recycle_ui::Card, speech::Priority, window::Bitmap, Pet, Result};
@@ -22,6 +30,14 @@ const TITLE: &str = "TB 姬文件回收";
 /// Routed through `Pet::command`; outside the tray/menu and focus ranges.
 pub(super) const CANCEL: u32 = 0x0c01;
 pub(super) const CONFIRM: u32 = 0x0c02;
+pub(super) const CANCEL_REQUESTED: u32 = windows_sys::Win32::UI::WindowsAndMessaging::WM_APP + 41;
+const CANCEL_SHORTCUTS: [(i32, u16); 2] = [(0x7410, VK_ESCAPE), (0x7411, VK_RETURN)];
+
+pub(super) fn is_cancel_shortcut(id: usize) -> bool {
+    CANCEL_SHORTCUTS
+        .iter()
+        .any(|&(shortcut, _)| id == shortcut as usize)
+}
 
 /// A dropped batch: the first [`MAX_ITEMS`] unique paths and how many further
 /// unique paths the drop contained.
@@ -43,13 +59,35 @@ extern "C" {
     fn tbji_recycle_enable(handle: *mut c_void, enabled: i32);
     fn tbji_recycle_preview(handle: *mut c_void) -> i32;
     fn tbji_recycle_unregister(handle: *mut c_void);
+    fn tbji_recycle_thread_init() -> i32;
+    fn tbji_recycle_thread_uninit();
     fn tbji_recycle_item(path: *const u16) -> i32;
 }
 
+/// What one confirmed batch produced. Only the worker fills it in; only the
+/// main thread turns it into notifications and cards.
+struct Outcome {
+    succeeded: usize,
+    failed: usize,
+    overflow: usize,
+}
+
+/// A confirmed batch running on its own STA thread. One job at a time keeps the
+/// batch cap and the drop queue authoritative.
+struct Job {
+    outcome: mpsc::Receiver<Outcome>,
+    thread: JoinHandle<()>,
+    total: usize,
+    overflow: usize,
+}
+
 pub(super) struct Receiver {
+    hwnd: HWND,
     handle: *mut c_void,
     paths: Rc<PendingPaths>,
     held: Batch,
+    cancel_shortcuts: [bool; 2],
+    job: Option<Job>,
     card: Card,
 }
 
@@ -62,9 +100,12 @@ impl Receiver {
         let result = unsafe { tbji_recycle_register(hwnd, receive, context, &mut handle) };
         check_hresult(result)?;
         Ok(Self {
+            hwnd,
             handle,
             paths,
             held: Batch::default(),
+            cancel_shortcuts: [false; 2],
+            job: None,
             card: Card::default(),
         })
     }
@@ -85,23 +126,119 @@ impl Receiver {
         std::mem::take(&mut *self.paths.borrow_mut())
     }
 
+    /// Hands a confirmed batch to a dedicated STA thread and wakes the main
+    /// loop with `WM_NULL` when it is done. COM is initialized inside the
+    /// worker, so the shell never runs on the UI thread.
+    fn start(&mut self, batch: Batch) -> io::Result<()> {
+        debug_assert!(self.job.is_none(), "recycle batches never overlap");
+        let total = batch.paths.len();
+        let overflow = batch.overflow;
+        let hwnd = self.hwnd as usize;
+        let (sender, outcome) = mpsc::channel();
+        let thread = thread::Builder::new()
+            .name("tbji-recycle".into())
+            .spawn(move || {
+                let outcome = match check_hresult(unsafe { tbji_recycle_thread_init() }) {
+                    Ok(()) => {
+                        let mut failed = 0;
+                        for path in &batch.paths {
+                            if let Err(error) = recycle(path) {
+                                failed += 1;
+                                eprintln!("无法将 {} 送入回收站：{error}", path.display());
+                            }
+                        }
+                        unsafe { tbji_recycle_thread_uninit() };
+                        Outcome {
+                            succeeded: total - failed,
+                            failed,
+                            overflow,
+                        }
+                    }
+                    Err(error) => {
+                        eprintln!("无法初始化回收线程的 COM：{error}");
+                        Outcome {
+                            succeeded: 0,
+                            failed: total,
+                            overflow,
+                        }
+                    }
+                };
+                let _ = sender.send(outcome);
+                unsafe { PostMessageW(hwnd as HWND, WM_NULL, 0, 0) };
+            })?;
+        self.job = Some(Job {
+            outcome,
+            thread,
+            total,
+            overflow,
+        });
+        Ok(())
+    }
+
+    /// A finished batch, if the worker has reported one.
+    fn finished(&mut self) -> Option<Outcome> {
+        let received = self.job.as_ref()?.outcome.try_recv();
+        let outcome = match received {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => return Some(self.job.take().unwrap().wait()),
+        };
+        let job = self.job.take().unwrap();
+        if job.thread.join().is_err() {
+            eprintln!("回收线程异常终止");
+        }
+        Some(outcome)
+    }
+
     /// Keep the dropped batch while the modeless question is open.
     fn hold(&mut self, batch: Batch, now: Instant) {
         self.card.ask(batch.paths.len(), batch.overflow, now);
         self.held = batch;
+        // The drag source can keep keyboard focus after an OLE drop.
+        for ((id, key), registered) in CANCEL_SHORTCUTS.into_iter().zip(&mut self.cancel_shortcuts)
+        {
+            *registered =
+                unsafe { RegisterHotKey(self.hwnd, id, MOD_NOREPEAT, u32::from(key)) } != 0;
+            if !*registered {
+                eprintln!(
+                    "无法注册文件回收取消键 {key}：{}",
+                    io::Error::last_os_error()
+                );
+            }
+        }
+    }
+
+    fn unregister_cancel_shortcuts(&mut self) {
+        for ((id, _), registered) in CANCEL_SHORTCUTS.into_iter().zip(&mut self.cancel_shortcuts) {
+            if std::mem::take(registered) && unsafe { UnregisterHotKey(self.hwnd, id) } == 0 {
+                eprintln!(
+                    "无法注销文件回收取消键 {id}：{}",
+                    io::Error::last_os_error()
+                );
+            }
+        }
     }
 
     fn release(&mut self) -> Batch {
         self.card.hide();
+        self.unregister_cancel_shortcuts();
         std::mem::take(&mut self.held)
     }
 
     fn dismiss(&mut self) {
         self.card.hide();
+        self.unregister_cancel_shortcuts();
         self.held = Batch::default();
     }
 
+    /// True while a question is open or a confirmed batch is still being
+    /// recycled. Both keep OLE receiving disabled, so batches never overlap.
     pub(super) fn pending(&self) -> bool {
+        self.card.pending() || self.job.is_some()
+    }
+
+    /// True only while the confirmation card waits for an answer.
+    fn asking(&self) -> bool {
         self.card.pending()
     }
 
@@ -119,6 +256,7 @@ impl Receiver {
         let expired = self.card.expired(now);
         if expired {
             self.held = Batch::default();
+            self.unregister_cancel_shortcuts();
         }
         expired
     }
@@ -143,8 +281,41 @@ impl Receiver {
     }
 }
 
+impl Job {
+    /// Blocks until the batch reports. A worker that died before reporting is
+    /// surfaced as a whole-batch failure instead of dropping confirmed paths.
+    fn wait(self) -> Outcome {
+        let outcome = match self.outcome.recv() {
+            Ok(outcome) => outcome,
+            Err(_) => {
+                eprintln!("回收线程未返回结果，{} 个已确认项目状态未知", self.total);
+                Outcome {
+                    succeeded: 0,
+                    failed: self.total,
+                    overflow: self.overflow,
+                }
+            }
+        };
+        if self.thread.join().is_err() {
+            eprintln!("回收线程异常终止");
+        }
+        outcome
+    }
+}
+
 impl Drop for Receiver {
     fn drop(&mut self) {
+        self.unregister_cancel_shortcuts();
+        // Exit waits for a confirmed batch and reports it on stderr because the
+        // window is gone: an unfinished recycle is never silently abandoned.
+        if let Some(job) = self.job.take() {
+            eprintln!("程序退出，等待已确认的回收批次完成…");
+            let outcome = job.wait();
+            eprintln!(
+                "退出时回收结果：{}",
+                summary(outcome.succeeded, outcome.failed, outcome.overflow)
+            );
+        }
         unsafe { tbji_recycle_unregister(self.handle) };
     }
 }
@@ -283,8 +454,15 @@ impl Pet {
     }
 
     pub(super) fn handle_recycle(&mut self) -> Result<()> {
-        // Drops are refused while the question is open, so a queued batch is
-        // left untouched rather than silently replaced.
+        if let Some(outcome) = self.recycle.finished() {
+            let now = Instant::now();
+            self.dirty = true;
+            self.sync_recycle();
+            self.report_recycle(outcome, now)?;
+            return Ok(());
+        }
+        // Drops are refused while the question or a confirmed batch is active,
+        // so a queued batch is left untouched rather than silently replaced.
         if self.recycle.pending() {
             return Ok(());
         }
@@ -300,7 +478,7 @@ impl Pet {
             self.dirty = true;
         }
         if self.store.settings.recycle_drop_skip_confirmation {
-            self.recycle_paths(&batch, now)?;
+            self.start_recycle(batch, now)?;
         } else {
             self.recycle.hold(batch, now);
             self.dirty = true;
@@ -319,30 +497,41 @@ impl Pet {
             self.dirty = true;
             return Ok(());
         }
-        if !self.recycle.pending() {
+        if !self.recycle.asking() {
             return Ok(());
         }
         let batch = self.recycle.release();
         self.dirty = true;
-        self.sync_recycle();
         if confirmed {
-            self.recycle_paths(&batch, now)?;
+            self.start_recycle(batch, now)?;
         } else {
             self.say("好，文件留在原处。", now, Priority::Ambient)?;
+        }
+        self.sync_recycle();
+        Ok(())
+    }
+
+    fn start_recycle(&mut self, batch: Batch, now: Instant) -> Result<()> {
+        let total = batch.paths.len();
+        let overflow = batch.overflow;
+        if let Err(error) = self.recycle.start(batch) {
+            eprintln!("无法启动回收线程：{error}");
+            return self.report_recycle(
+                Outcome {
+                    succeeded: 0,
+                    failed: total,
+                    overflow,
+                },
+                now,
+            );
         }
         Ok(())
     }
 
-    fn recycle_paths(&mut self, batch: &Batch, now: Instant) -> Result<()> {
-        let mut failed = 0;
-        for path in &batch.paths {
-            if let Err(error) = recycle(path) {
-                failed += 1;
-                eprintln!("无法将 {} 送入回收站：{error}", path.display());
-            }
-        }
-        let succeeded = batch.paths.len() - failed;
-        let message = summary(succeeded, failed, batch.overflow);
+    /// Main-thread completion: notifications, the focus-safe result card, and
+    /// the spoken summary. Called only after the worker reports.
+    fn report_recycle(&mut self, outcome: Outcome, now: Instant) -> Result<()> {
+        let message = summary(outcome.succeeded, outcome.failed, outcome.overflow);
         match self.tray.notify(TITLE, &message) {
             Ok(()) => eprintln!("已向 Windows 提交回收结果：{message}"),
             Err(error) => eprintln!("{message} 通知提交失败：{error}"),
@@ -350,7 +539,8 @@ impl Pet {
         // The focus decision owns the speech bubble area; the result card keeps
         // the outcome visible without covering the three focus buttons.
         if self.focus_pending() {
-            self.recycle.result(succeeded, failed, batch.overflow, now);
+            self.recycle
+                .result(outcome.succeeded, outcome.failed, outcome.overflow, now);
             self.dirty = true;
         }
         self.say(message, now, Priority::Notice)
@@ -430,6 +620,23 @@ mod tests {
         assert_eq!(
             summary(1, 2, 3),
             "已回收 1 项，失败 2 项。\n另有 3 个项目超出单次 30 项上限，未处理。"
+        );
+    }
+
+    #[test]
+    fn a_worker_that_dies_without_reporting_fails_the_whole_batch() {
+        let (sender, outcome) = mpsc::channel::<Outcome>();
+        drop(sender);
+        let job = Job {
+            outcome,
+            thread: thread::spawn(|| {}),
+            total: 3,
+            overflow: 2,
+        };
+        let outcome = job.wait();
+        assert_eq!(
+            (outcome.succeeded, outcome.failed, outcome.overflow),
+            (0, 3, 2)
         );
     }
 }

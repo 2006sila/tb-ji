@@ -1,5 +1,6 @@
 # Rust build output
 tb-ji-native/target/
+/dist/
 
 # Local runtime data and imported assets
 settings.json

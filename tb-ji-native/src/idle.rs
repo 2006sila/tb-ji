@@ -18,6 +18,7 @@ use crate::{
 
 const INPUT_POLL: Duration = Duration::from_millis(100);
 const FRAME_INTERVAL: Duration = Duration::from_millis(33);
+const SLEEP_FRAME_INTERVAL: Duration = Duration::from_millis(66);
 
 #[derive(Default)]
 pub(super) struct State {
@@ -159,11 +160,17 @@ impl Pet {
                 self.dirty = true;
             }
         }
-        let animated = (self.rest.sleeping() && !self.sleep_video_on_screen())
+        let sleeping_pose = self.rest.sleeping() && !self.sleep_video_on_screen();
+        let animated = sleeping_pose
             || (self.rest.resting() && self.media.avatar_showing && !self.desktop.peek.is_hidden());
         if animated {
             if self.rest.frame.is_none_or(|due| now >= due) {
-                self.rest.frame = Some(now + FRAME_INTERVAL);
+                let interval = if sleeping_pose {
+                    SLEEP_FRAME_INTERVAL
+                } else {
+                    FRAME_INTERVAL
+                };
+                self.rest.frame = Some(now + interval);
                 self.dirty = true;
             }
         } else {

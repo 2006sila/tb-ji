@@ -82,7 +82,7 @@ pub(super) struct State {
 /// breaks the tie, so importing clips in another order or reloading the catalog
 /// at startup selects the same chain. Without a complete chain the historical
 /// behaviour remains: pair up the triggers only when each one is unambiguous.
-fn configured_sleep_clips(catalog: &Catalog) -> Option<[usize; 3]> {
+pub(super) fn configured_sleep_clips(catalog: &Catalog) -> Option<[usize; 3]> {
     fn rank(catalog: &Catalog, index: usize) -> (bool, &str) {
         let action = &catalog.actions[index];
         (action.imported, action.id.as_str())
@@ -176,6 +176,7 @@ impl Pet {
 
     pub(super) fn action_started(&mut self, clip: usize) {
         self.update_action(clip, Stage::Accepted, Stage::Playing, None);
+        self.record_library_play(clip);
     }
 
     pub(super) fn action_ended(&mut self, clip: usize) {
