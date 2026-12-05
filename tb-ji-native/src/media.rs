@@ -15,7 +15,7 @@ use crate::{
     font::{Font, DEFAULT_FAMILY, IMPORTED_FAMILY},
     panel,
     scene::Bubble,
-    video::{ImageRequest, PreparedAvatar, Request},
+    video::{ClipThumbnail, ImageRequest, PreparedAvatar, Request},
     Pet, Result,
 };
 
@@ -36,6 +36,7 @@ pub(super) struct Assets {
     pub(super) action_importing: bool,
     cleanup: bool,
     status: String,
+    show_seam_status: bool,
 }
 
 impl Assets {
@@ -65,8 +66,16 @@ impl Assets {
 impl Pet {
     pub(super) fn set_media_status(&mut self, status: String) {
         self.media.status = status;
+        self.media.show_seam_status = false;
         self.dirty = true;
         self.refresh_media();
+    }
+
+    pub(super) fn show_seam_status(&mut self, visible: bool) {
+        let was_visible = std::mem::replace(&mut self.media.show_seam_status, visible);
+        if visible || was_visible {
+            self.refresh_media();
+        }
     }
 
     pub(super) fn refresh_media(&self) {
@@ -76,10 +85,15 @@ impl Pet {
                 .avatar_load
                 .as_ref()
                 .is_some_and(|load| load.change_settings);
+            let seam_status = if self.media.show_seam_status && panel.showing_actions() {
+                panel.preview.borrow().seam_status()
+            } else {
+                None
+            };
             let status = if self.action_ui.remove_pending.is_some() {
                 "移除选中的动作及其视频副本？"
             } else {
-                &self.media.status
+                seam_status.as_deref().unwrap_or(&self.media.status)
             };
             panel.media_status(
                 &self.store.settings,
@@ -310,10 +324,13 @@ impl Pet {
         }
     }
 
-    pub(super) fn action_imported(&mut self, result: Result<PathBuf, String>) {
+    pub(super) fn action_imported(&mut self, result: Result<(PathBuf, ClipThumbnail), String>) {
         self.media.action_importing = false;
         let status = match result {
-            Ok(path) => {
+            Ok((path, thumb)) => {
+                if let Some(panel) = &self.panel {
+                    panel.store_library_thumbnail(&path, Ok(thumb));
+                }
                 self.catalog.add_imported(path);
                 let action = self.catalog.actions.last().unwrap();
                 let label = action.label.clone();
@@ -328,9 +345,7 @@ impl Pet {
     pub(super) fn asset_picked(&mut self, field: i32, path: PathBuf) -> Result<()> {
         match field {
             panel::ACTION_IMPORT => {
-                self.worker
-                    .requests
-                    .send(Request::ImportAction(path, self.store.action_dir()))?;
+                self.worker.import_action(path, self.store.action_dir())?;
                 self.media.action_importing = true;
                 self.set_media_status("正在导入动作视频…".into());
             }
@@ -405,8 +420,9 @@ impl Pet {
     }
 }
 
-/// Removes app-owned imports that neither the persisted settings nor its
-/// backup or migration snapshot references. Call only after the settings write
+/// Removes app-owned imports, including copies published by a profile restore,
+/// that neither the persisted settings nor its backup or migration snapshot
+/// references. Call only after the settings write
 /// succeeded: the backup must keep pointing at the previous import, while
 /// anything older is safe to delete. Completed `before-native.<stamp>` archives
 /// only contribute the asset references they still record; they are not a
@@ -463,6 +479,65 @@ pub(super) fn cleanup_imports(store: &Store) -> Result<()> {
     Ok(())
 }
 
+/// Removes restore staging directories a crash can leave in the configured
+/// assets directory. A restore deletes its `.profile-backup-<pid>-<nanos>-<counter>`
+/// directory on drop, so only an interrupted process leaves one behind and
+/// nothing else removes it. Call at startup only, when no restore can still own
+/// its directory; routine saves run while a restore may be staging.
+///
+/// Only plain real directories with exactly that name shape are removed.
+/// Reparse points and other `.profile-backup*` names are left untouched.
+pub(super) fn cleanup_profile_staging(store: &Store) -> Result<()> {
+    let directory = store.asset_dir();
+    match fs::symlink_metadata(&directory) {
+        Ok(metadata) if plain_directory(&metadata) => {}
+        Ok(_) => {
+            return Err(format!(
+                "素材目录 {} 是重解析点或非普通目录，跳过清理",
+                directory.display()
+            )
+            .into())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!("读取素材目录 {} 失败：{error}", directory.display()).into())
+        }
+    }
+    for entry in fs::read_dir(&directory)
+        .map_err(|error| format!("读取素材目录 {} 失败：{error}", directory.display()))?
+    {
+        let entry =
+            entry.map_err(|error| format!("读取素材目录 {} 失败：{error}", directory.display()))?;
+        let name = entry.file_name();
+        if !name.to_str().is_some_and(is_profile_staging) {
+            continue;
+        }
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)
+            .map_err(|error| format!("读取恢复暂存目录 {} 失败：{error}", path.display()))?;
+        if !plain_directory(&metadata) {
+            continue;
+        }
+        fs::remove_dir_all(&path)
+            .map_err(|error| format!("删除恢复暂存目录 {} 失败：{error}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// `.profile-backup-<pid>-<nanos>-<counter>` from `profile_backup::Staging`.
+fn is_profile_staging(name: &str) -> bool {
+    let Some(tail) = name.strip_prefix(".profile-backup-") else {
+        return false;
+    };
+    let mut parts = tail.split('-');
+    let (Some(pid), Some(time), Some(counter), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    [pid, time, counter].into_iter().all(numeric)
+}
+
 fn is_import(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
@@ -470,12 +545,39 @@ fn is_import(path: &Path) -> bool {
     let Some((stem, extension)) = name.rsplit_once('.') else {
         return false;
     };
-    let Some(digits) = stem.strip_prefix("asset-") else {
+    let Some(tail) = stem.strip_prefix("asset-") else {
         return false;
     };
-    matches!(extension, "img" | "ttf" | "otf" | "woff" | "woff2")
-        && !digits.is_empty()
-        && digits.bytes().all(|byte| byte.is_ascii_digit())
+    if restored_import(tail) {
+        // Restore publishes a copy under whatever extension the backup carried,
+        // so only the format's extension constraint applies here.
+        return backed_up_extension(extension);
+    }
+    matches!(extension, "img" | "ttf" | "otf" | "woff" | "woff2") && numeric(tail)
+}
+
+/// `profile_backup::asset_target` publishes `asset-<nanos>-<counter>-<slot>.<ext>`
+/// with the slot below its three asset slots. Such a copy is app-owned even
+/// after an interrupted restore leaves it with no settings reference.
+fn restored_import(tail: &str) -> bool {
+    let mut parts = tail.split('-');
+    let (Some(time), Some(counter), Some(slot), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    numeric(time) && numeric(counter) && matches!(slot, "0" | "1" | "2")
+}
+
+/// Mirrors `profile_backup`'s extension rule: at most 16 ASCII alphanumerics.
+fn backed_up_extension(extension: &str) -> bool {
+    !extension.is_empty()
+        && extension.len() <= 16
+        && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+fn numeric(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 const SNAPSHOT_NESTED: &str = "native-before-rollback";
@@ -832,5 +934,106 @@ mod tests {
             );
             assert!(kept.exists(), "{name}");
         }
+    }
+
+    #[test]
+    fn restored_assets_are_cleaned_only_once_unreferenced() {
+        let temp = Temp::new("restored");
+        let (mut store, assets) = store(&temp);
+        let kept = import(&assets, "asset-1700000000000000000-0-0.png");
+        store.settings.avatar_path = Some(kept.clone());
+        let stale = import(&assets, "asset-1700000000000000001-1-1.img");
+        let fallback = import(&assets, "asset-1700000000000000002-2-2.bin");
+
+        cleanup_imports(&store).unwrap();
+
+        assert!(kept.exists(), "referenced restored asset was deleted");
+        assert!(!stale.exists(), "unreferenced restored asset survived");
+        assert!(
+            !fallback.exists(),
+            "restored asset with the backup fallback extension survived"
+        );
+    }
+
+    #[test]
+    fn restore_shaped_names_outside_the_published_pattern_survive_cleanup() {
+        let temp = Temp::new("restored-shape");
+        let (store, assets) = store(&temp);
+        let names = [
+            // The three asset kinds publish slots 0..=2 only.
+            "asset-1700000000000000000-0-3.img",
+            // `profile_backup` allows at most 16 extension bytes.
+            "asset-1700000000000000000-0-0.0123456789abcdefg",
+            "asset-1700000000000000000-x-0.img",
+            "asset-1700000000000000000-0.img",
+            "asset-nanos-0-0.img",
+        ];
+        for name in names {
+            import(&assets, name);
+        }
+
+        cleanup_imports(&store).unwrap();
+
+        for name in names {
+            assert!(assets.join(name).exists(), "{name} was deleted");
+        }
+    }
+
+    #[test]
+    fn startup_cleanup_removes_crashed_restore_staging_directories_only() {
+        let temp = Temp::new("restore-staging");
+        let (store, assets) = store(&temp);
+        let crashed = assets.join(".profile-backup-4242-1700000000000000000-9");
+        fs::create_dir_all(crashed.join("actions")).unwrap();
+        fs::write(crashed.join("settings.json"), b"{}").unwrap();
+        fs::write(crashed.join("actions").join("clip-000.webm"), b"clip").unwrap();
+        let decoy_dirs = [
+            ".profile-backup-notes",
+            ".profile-backup-1-2",
+            ".profile-backup-1-2-3-4",
+            ".profile-backup-1-x-3",
+            "profile-backup-1-2-3",
+        ];
+        for name in decoy_dirs {
+            fs::create_dir(assets.join(name)).unwrap();
+        }
+        let decoy_file = assets.join(".profile-backup-9-9-9");
+        fs::write(&decoy_file, b"not a staging directory").unwrap();
+
+        cleanup_profile_staging(&store).unwrap();
+
+        assert!(
+            !crashed.exists(),
+            "crashed restore staging directory survived"
+        );
+        for name in decoy_dirs {
+            assert!(assets.join(name).exists(), "{name} was swept");
+        }
+        assert!(decoy_file.exists(), "staging-shaped file was swept");
+    }
+
+    #[test]
+    fn startup_cleanup_preserves_a_staging_named_junction() {
+        let temp = Temp::new("restore-reparse");
+        let (store, assets) = store(&temp);
+        let target = temp.0.join("real-target");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("marker"), b"keep").unwrap();
+        let link = assets.join(".profile-backup-7-1700000000000000000-1");
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "无法创建目录联接");
+
+        cleanup_profile_staging(&store).unwrap();
+
+        assert!(
+            fs::symlink_metadata(&link).is_ok(),
+            "staging-named junction was swept"
+        );
+        assert!(target.join("marker").exists(), "junction target was swept");
     }
 }

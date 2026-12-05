@@ -4,10 +4,13 @@ use windows_sys::Win32::Foundation::{POINT, RECT};
 
 use crate::{cursor_position, Pet, Result};
 
+const POSITION_SETTLE: Duration = Duration::from_secs(1);
+
 #[derive(Default)]
 pub(super) struct State {
     pub next: Option<Instant>,
     cursor_unavailable: bool,
+    position_due: Option<Instant>,
 }
 
 fn step(cursor: POINT, body: RECT, area: RECT) -> POINT {
@@ -33,6 +36,12 @@ fn step(cursor: POINT, body: RECT, area: RECT) -> POINT {
 }
 
 impl Pet {
+    pub(super) fn commit_follow_position(&mut self) {
+        if self.follow.position_due.take().is_some() {
+            self.store.dirty = true;
+        }
+    }
+
     pub(super) fn follow_tick(&mut self, now: Instant) -> Result<()> {
         let clip = match &self.displayed {
             Some((clip, _))
@@ -46,6 +55,10 @@ impl Pet {
             }
             _ => {
                 self.follow.next = None;
+                if self.follow.position_due.is_some() {
+                    self.commit_follow_position();
+                    self.changed();
+                }
                 return Ok(());
             }
         };
@@ -71,6 +84,10 @@ impl Pet {
         let body = self.body(clip, None);
         let next = step(cursor, body, self.work_area);
         if next.x == body.left && next.y == body.top {
+            if self.follow.position_due.is_some_and(|due| now >= due) {
+                self.commit_follow_position();
+                self.changed();
+            }
             return Ok(());
         }
         if next.x != body.left {
@@ -84,8 +101,7 @@ impl Pet {
             y: self.foot.y + next.y - oriented.top,
         })?;
         self.record_position();
-        self.store.dirty = true;
-        self.save_at.get_or_insert(now + Duration::from_millis(350));
+        self.follow.position_due = Some(now + POSITION_SETTLE);
         Ok(())
     }
 }

@@ -1,16 +1,22 @@
 #![windows_subsystem = "windows"]
 
 mod action_ipc;
+mod action_library;
 mod action_pack;
 mod action_runtime;
+mod action_seam;
 mod action_ui;
 mod config;
 mod desktop;
+mod desktop_modes;
+mod diagnostics;
 mod file_picker;
 mod floating_speech;
 mod focus;
+mod focus_presets;
 mod follow;
 mod font;
+mod hotkeys;
 mod idle;
 mod idle_motion;
 mod idle_phase;
@@ -24,6 +30,8 @@ mod peek;
 mod pet_controls;
 mod press;
 mod press_motion;
+mod profile_backup;
+mod profile_ui;
 mod proximity;
 mod recycle;
 mod recycle_ui;
@@ -48,6 +56,7 @@ use std::{
 };
 
 use config::Store;
+use diagnostics::Code;
 use motion::Catalog;
 use panel::Panel;
 use scene::{Bubble, Scene};
@@ -389,6 +398,7 @@ struct Pet {
     actions: action_runtime::State,
     action_ui: action_ui::State,
     action_ipc: Option<action_ipc::Server>,
+    manifest: PathBuf,
     fixed_pixels: Option<u32>,
     dpi: u32,
     foot: POINT,
@@ -401,10 +411,17 @@ struct Pet {
     queued: Option<usize>,
     generation: u64,
     visible: bool,
+    modes: desktop_modes::Modes,
+    hotkeys: hotkeys::Hotkeys,
+    hotkey_status: Option<String>,
+    clipped_out: bool,
+    startup_at: Option<Instant>,
     dirty: bool,
     store: Store,
     panel: Option<Panel>,
     file_picker: Option<file_picker::Picker>,
+    profile_job: Option<profile_ui::Job>,
+    profile_restored: bool,
     production: bool,
     system_status: Option<String>,
     controls: pet_controls::Controls,
@@ -417,6 +434,7 @@ struct Pet {
     bubble: Option<Bubble>,
     bubble_origin: Option<(i32, i32)>,
     floating_speech: floating_speech::FloatingSpeech,
+    focus_card: focus::FocusCard,
     press: Option<press::Animation>,
     drag: Option<Drag>,
     wander: wander::State,
@@ -474,9 +492,11 @@ impl Pet {
         self.greeting = None;
         self.speech_at = None;
         self.press = None;
+        self.focus_card.destroy();
         unsafe {
             ShowWindow(self.hwnd, SW_HIDE);
         }
+        self.clipped_out = false;
         self.scene = Scene::default();
         self.controls = pet_controls::Controls::default();
         self.worker.requests.send(Request::Clear)?;
@@ -585,9 +605,12 @@ impl Pet {
             panel.preview_frame_changed();
         }
         self.redraw(start)?;
-        if first_display {
+        if first_display && !self.clipped_out {
             unsafe {
                 ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+            }
+            if let Some(started) = self.startup_at.take() {
+                diagnostics::startup_completed(started.elapsed());
             }
         }
 
@@ -632,6 +655,12 @@ impl Pet {
                 Response::Avatar(id, result) => self.avatar_prepared(id, result)?,
                 Response::Background(id, result) => self.background_prepared(id, result)?,
                 Response::ImportedAction(result) => self.action_imported(result),
+                Response::Thumbnail(path, result) => {
+                    if let Some(panel) = &self.panel {
+                        panel.store_library_thumbnail(&path, result);
+                        self.refresh_library_selection();
+                    }
+                }
                 Response::ActionPreview(id, result, total) => {
                     self.action_preview_finished(id, result, total)
                 }
@@ -724,10 +753,15 @@ impl Pet {
         }
         if let Some(mut frame) = active.next.take() {
             active.record(&frame, now);
-            let (_, current) = self.displayed.as_mut().unwrap();
+            let (clip, current) = self.displayed.as_mut().unwrap();
+            let default_source = clip.is_none() || *clip == Some(self.catalog.idle);
             std::mem::swap(current, &mut frame);
-            self.refresh_peek_frame(now);
-            self.dirty = true;
+            let default_sleep_frame =
+                default_source && self.rest.sleeping() && self.rest.frame.is_some();
+            if !default_sleep_frame {
+                self.refresh_peek_frame(now);
+                self.dirty = true;
+            }
             self.request_next(frame.pixels)?;
         } else if self.pending.is_none() && self.media.avatar_load.is_none() {
             if let Some(clip) = active.clip {
@@ -753,7 +787,11 @@ impl Pet {
     }
 
     fn save(&mut self) -> Result<()> {
+        if self.profile_job.as_ref().is_some_and(|job| job.committing) {
+            return Ok(());
+        }
         self.save_at = None;
+        self.commit_follow_position();
         self.store.save()?;
         if self.media.take_cleanup_needed() {
             if let Err(error) = media::cleanup_imports(&self.store) {
@@ -784,7 +822,10 @@ impl Pet {
     }
 
     fn save_and_close_settings(&mut self) {
-        if self.file_picker.is_some() || self.media.import_in_progress() {
+        if self.file_picker.is_some()
+            || self.profile_job.is_some()
+            || self.media.import_in_progress()
+        {
             return;
         }
         if let Err(error) = self.record_panel_bounds() {
@@ -827,7 +868,38 @@ impl Pet {
                 self.production,
                 status,
             );
+            panel.refresh_desktop_options(
+                &self.store.settings,
+                self.modes.quiet(),
+                self.hotkey_status.as_deref(),
+            );
+            panel.set_profile_busy(self.profile_job.is_some());
         }
+    }
+
+    fn export_diagnostics(&mut self, path: &std::path::Path) {
+        let export = || -> io::Result<()> {
+            if path.try_exists()? {
+                let output = path.canonicalize()?;
+                for protected in [self.store.path().to_owned(), self.store.backup_path()] {
+                    if protected.try_exists()? && output == protected.canonicalize()? {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "请选择不同于当前配置及其备份的路径",
+                        ));
+                    }
+                }
+            }
+            diagnostics::export(path)
+        };
+        self.system_status = Some(match export() {
+            Ok(()) => "已导出诊断报告。".into(),
+            Err(error) => {
+                diagnostics::note(Code::DiagnosticsExport);
+                format!("无法导出诊断：{error}")
+            }
+        });
+        self.refresh_system();
     }
 
     fn set_startup(&mut self, enabled: bool) {
@@ -856,6 +928,9 @@ impl Pet {
     }
 
     fn set_field(&mut self, field: i32, value: isize) -> Result<()> {
+        if self.profile_job.is_some() {
+            return Ok(());
+        }
         if field == panel::THEME {
             let studio = !self.store.settings.settings_studio;
             self.panel.as_ref().unwrap().set_theme(studio)?;
@@ -869,6 +944,32 @@ impl Pet {
         }
         if field == panel::LAUNCH_AT_LOGIN {
             self.set_startup(value != 0);
+            return Ok(());
+        }
+        let picker = match field {
+            panel::BACKUP_EXPORT => Some(file_picker::Operation::Profile { export: true }),
+            panel::BACKUP_RESTORE => Some(file_picker::Operation::Profile { export: false }),
+            panel::DIAGNOSTICS_EXPORT => Some(file_picker::Operation::Diagnostics),
+            _ => None,
+        };
+        if let Some(operation) = picker {
+            self.open_file_picker(operation);
+            return Ok(());
+        }
+        if field == panel::QUIET {
+            return self.toggle_quiet();
+        }
+        if let Some(slot) = panel::HOTKEY_FIELDS.iter().position(|&id| id == field) {
+            let key = u8::try_from(value).expect("shortcut selection fits in a byte");
+            self.hotkey_status = match self.hotkeys.set(slot, key) {
+                Ok(()) => {
+                    self.store.settings.hotkeys[slot] = key;
+                    self.changed();
+                    None
+                }
+                Err(error) => Some(format!("{}：{error}", hotkeys::LABELS[slot])),
+            };
+            self.refresh_system();
             return Ok(());
         }
         if matches!(
@@ -905,6 +1006,7 @@ impl Pet {
         }
         let enabled = value != 0;
         let settings = &mut self.store.settings;
+        let mut preset_status = None;
         match field {
             panel::SCALE if self.fixed_pixels.is_none() && !settings.pet_size_locked => {
                 settings.scale = value.clamp(15, 140) as f64 / 100.
@@ -999,6 +1101,28 @@ impl Pet {
             panel::FOCUS_NOTIFY => settings.focus_notify_windows = enabled,
             panel::FOCUS_MINUTES => settings.focus_duration_minutes = value.clamp(5, 180) as f64,
             panel::BREAK_MINUTES => settings.break_duration_minutes = value.clamp(1, 60) as f64,
+            panel::FOCUS_PRESET => {
+                let index = value as usize;
+                if let Some(preset) = focus_presets::get(&settings.focus_presets, index) {
+                    settings.focus_preset = index;
+                    settings.focus_duration_minutes = preset.focus_minutes as f64;
+                    settings.break_duration_minutes = preset.break_minutes as f64;
+                }
+            }
+            panel::FOCUS_SAVE_PRESET => {
+                let outcome = focus_presets::save(
+                    &mut settings.focus_presets,
+                    settings.focus_preset,
+                    settings.focus_duration_minutes.round() as u64,
+                    settings.break_duration_minutes.round() as u64,
+                );
+                settings.focus_preset = outcome.index();
+                preset_status = Some(outcome.status());
+            }
+            panel::FOCUS_REMINDER => settings.focus_ending_reminder_enabled = enabled,
+            panel::FOCUS_REMINDER_MINUTES => {
+                settings.focus_ending_reminder_minutes = value.clamp(1, 15) as f64;
+            }
             panel::RECYCLE_ENABLED => settings.recycle_drop_enabled = enabled,
             panel::RECYCLE_DIRECT => settings.recycle_drop_skip_confirmation = enabled,
             panel::THROUGH if !settings.follow_mouse => {
@@ -1094,7 +1218,11 @@ impl Pet {
         self.dirty = true;
         self.changed();
         if let Some(panel) = &self.panel {
-            panel.refresh(&self.store.settings, self.fixed_pixels.is_none());
+            if matches!(field, panel::FOCUS_PRESET | panel::FOCUS_SAVE_PRESET) {
+                panel.refresh_focus_presets(&self.store.settings, preset_status.unwrap_or(""));
+            } else {
+                panel.refresh_field(&self.store.settings, self.fixed_pixels.is_none(), field);
+            }
         }
         Ok(())
     }
@@ -1166,7 +1294,8 @@ impl Pet {
                 .map(|bubble| bubble.timer),
             self.press.as_ref().map(|press| press.next),
             self.drag.as_ref().and_then(|drag| drag.hold_at),
-            self.save_at,
+            self.save_at
+                .filter(|_| !self.profile_job.as_ref().is_some_and(|job| job.committing)),
             self.wander.next,
             self.follow.next,
             self.desktop.next,
@@ -1181,8 +1310,7 @@ impl Pet {
             .flatten()
             .map(|deadline| deadline.saturating_duration_since(now));
         let focus_display = self.panel.as_ref().is_some_and(Panel::showing_focus);
-        next.chain(self.store.settings.focus_session.wait(focus_display))
-            .chain(self.poll_focus_input().then_some(Duration::from_millis(20)))
+        next.chain(self.focus_wait(focus_display))
             .min()
             .map_or(u32::MAX, |remaining| {
                 remaining
@@ -1301,6 +1429,7 @@ impl Pet {
             .map(|bubble| (self.bubble_rect(body), bubble));
         let auto_place = settings.speech_follow_pet && settings.speech_follow_offset.is_none();
         let decision = self.focus_pending();
+        let detached = self.focus_card_detached();
         let painted = if decision || self.drop_count != 0 {
             reaction.raster_about(body, pivot).bounds
         } else {
@@ -1323,8 +1452,14 @@ impl Pet {
         let recycle = self
             .recycle
             .overlay(painted, self.work_area, self.dpi, decision_rect)?;
-        let overlays = [controls[0], controls[2], recycle, controls[1]];
-        let (bounds, bitmap) = self.scene.compose(
+        let card = controls[1];
+        let overlays = [
+            controls[0],
+            controls[2],
+            recycle,
+            if detached { None } else { card },
+        ];
+        let composed = self.scene.compose_clipped(
             &frame.pixels,
             frame.canvas,
             body,
@@ -1342,25 +1477,18 @@ impl Pet {
                     _ => scene::BodyTint::None,
                 }
             },
+            clipped.then_some(self.work_area),
         )?;
-        let rect = if clipped {
-            RECT {
-                left: bounds.left.max(self.work_area.left),
-                top: bounds.top.max(self.work_area.top),
-                right: bounds.right.min(self.work_area.right),
-                bottom: bounds.bottom.min(self.work_area.bottom),
+        if let Some((rect, bitmap)) = composed {
+            bitmap.present(self.hwnd, rect, POINT::default())?;
+            if std::mem::take(&mut self.clipped_out) {
+                unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
             }
-        } else {
-            bounds
-        };
-        bitmap.present(
-            self.hwnd,
-            rect,
-            POINT {
-                x: rect.left - bounds.left,
-                y: rect.top - bounds.top,
-            },
-        )?;
+        } else if !std::mem::replace(&mut self.clipped_out, true) {
+            unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+        }
+        self.focus_card
+            .show(self.hwnd, if detached { card } else { None }, self.dpi)?;
         if let Some((rect, bubble)) = bubble.filter(|_| !auto_place) {
             self.floating_speech.show(
                 self.hwnd,
@@ -1501,7 +1629,9 @@ impl Pet {
     fn command(&mut self, id: u32) -> Result<()> {
         match id {
             window::TOGGLE if self.visible => self.stop()?,
-            window::TOGGLE => self.show()?,
+            window::TOGGLE => self.reveal()?,
+            window::QUIET => self.toggle_quiet()?,
+            window::RECOVER => self.recover_pet()?,
             window::CLICK_THROUGH => self.set_field(
                 panel::THROUGH,
                 isize::from(!self.store.settings.click_through),
@@ -1616,6 +1746,7 @@ impl Pet {
             self.hwnd,
             anchor,
             self.visible,
+            self.modes.quiet(),
             toggles,
             choices,
             &focus,
@@ -1644,17 +1775,22 @@ impl Pet {
         }))
     }
 
-    fn poll_focus_input(&self) -> bool {
-        self.visible && self.focus_pending() && self.store.settings.click_through
-    }
-
     fn event(&mut self, message: &MSG) -> Result<()> {
         match message.message {
             video::FRAME_READY => self.consume()?,
             action_ipc::READY => self.receive_action_commands(),
             action_ui::PACK_READY => self.receive_action_pack(),
             file_picker::READY => self.receive_file_picker()?,
-            window::SHOW_PET => self.show()?,
+            profile_ui::READY => self.receive_profile_job(),
+            focus::CARD_ACTION if self.focus_card_detached() => {
+                self.focus_command(message.wParam as u32)?;
+            }
+            window::SHOW_PET => self.reveal()?,
+            recycle::CANCEL_REQUESTED => self.recycle_confirm(false)?,
+            WM_HOTKEY if recycle::is_cancel_shortcut(message.wParam) => {
+                self.recycle_confirm(false)?;
+            }
+            WM_HOTKEY => self.handle_hotkey(message.wParam)?,
             window::DISPLAY_CHANGED => self.display_changed()?,
             window::TRAY_RESTORE => {
                 if let Err(error) = self.tray.restore() {
@@ -1843,6 +1979,12 @@ impl Pet {
             let mut message = MSG::default();
             while unsafe { PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
                 if message.message == WM_QUIT {
+                    if self.profile_restored {
+                        return Ok(());
+                    }
+                    if self.profile_job.as_ref().is_some_and(|job| job.committing) {
+                        continue;
+                    }
                     self.cancel_wander();
                     self.record_panel_bounds()?;
                     return self.save();
@@ -1879,10 +2021,12 @@ impl Pet {
             self.receive_action_commands();
             self.receive_action_pack();
             self.receive_file_picker()?;
+            self.receive_profile_job();
             self.leave_action_preview();
             let now = Instant::now();
             if self.save_at.is_some_and(|due| now >= due) {
                 if let Err(error) = self.save() {
+                    diagnostics::note(Code::SettingsWrite);
                     eprintln!("保存设置失败：{error}");
                 }
             }
@@ -1897,8 +2041,8 @@ impl Pet {
                 }
             }
             self.redraw(now)?;
-            if self.poll_focus_input() {
-                self.focus_input()?;
+            if let Some(panel) = &self.panel {
+                panel.schedule_thumbnails(&self.worker);
             }
             let wait = unsafe {
                 MsgWaitForMultipleObjectsEx(
@@ -1911,7 +2055,7 @@ impl Pet {
             };
             if wait == WAIT_OBJECT_0 {
                 self.reset_desktop_effects(Instant::now());
-                self.show()?;
+                self.reveal()?;
                 if let Some(panel) = &self.panel {
                     panel.bring_to_front();
                 } else {
@@ -1925,12 +2069,17 @@ impl Pet {
     }
 }
 
-fn run() -> Result<()> {
-    let options = Options::parse(env::args_os().skip(1))?;
+fn run(options: Options, started: Instant, startup_stage: &mut Option<Code>) -> Result<()> {
+    if options.action_command.is_none() && options.rollback.is_none() {
+        *startup_stage = Some(Code::SettingsPath);
+    }
     let path = config::settings_path(options.settings, options.production)?;
     if let Some(command) = options.action_command {
         let response = action_ipc::call(&path, command)?;
         return action_ipc::write_stdout(&response);
+    }
+    if startup_stage.is_some() {
+        *startup_stage = Some(Code::Instance);
     }
     let Some(instance) = instance::Instance::start(options.production, options.rollback.is_none())?
     else {
@@ -1954,30 +2103,42 @@ fn run() -> Result<()> {
         );
         return Ok(());
     }
+    diagnostics::init(&path);
+    *startup_stage = Some(Code::CatalogOpen);
     let mut catalog = Catalog::load(&options.manifest)?;
     let action_profile = options.action_server.then(|| path.clone());
     if options.production {
+        *startup_stage = Some(Code::Migration);
         migration::capture(&path)?;
     }
     let notification_settings = path.clone();
+    *startup_stage = Some(Code::SettingsOpen);
     let mut store = Store::open(path, options.import_settings)?;
     let mut action_error = catalog
         .load_builtin_options(&store.settings.builtin_actions)
         .err()
         .map(|error| {
+            diagnostics::note(Code::BuiltinActions);
             let status = format!("读取内置动作设置失败：{error}");
             eprintln!("{status}");
             status
         });
     if let Err(error) = catalog.load_imported(&store.action_dir()) {
+        diagnostics::note(Code::ImportedActions);
         let status = format!("读取已导入动作失败：{error}");
         eprintln!("{status}");
         action_error.get_or_insert(status);
     }
+    if let Err(error) = media::cleanup_profile_staging(&store) {
+        diagnostics::note(Code::MediaCleanup);
+        eprintln!("清理未完成的配置恢复失败：{error}");
+    }
     if let Err(error) = media::cleanup_imports(&store) {
+        diagnostics::note(Code::MediaCleanup);
         eprintln!("清理过期素材失败：{error}");
     }
     let mut system_status = store.recovered_from.as_ref().map(|path| {
+        diagnostics::note(Code::SettingsRestored);
         let message = format!("已从备份恢复设置：{}", path.display());
         show_status(&message, MB_ICONWARNING);
         message
@@ -2002,6 +2163,7 @@ fn run() -> Result<()> {
             system_status = Some(message);
         }
     }
+    *startup_stage = Some(Code::WindowCreate);
     if unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } == 0 {
         return Err(io::Error::last_os_error().into());
     }
@@ -2026,8 +2188,11 @@ fn run() -> Result<()> {
             },
         y: store.settings.y.unwrap_or(center.y - canvas as i32 / 2) + anchor.y,
     };
+    *startup_stage = Some(Code::WorkArea);
     let work_area = window::work_area(foot)?;
+    *startup_stage = Some(Code::DecoderStart);
     let worker = Worker::start(hwnd as usize, catalog.fallback.clone())?;
+    *startup_stage = Some(Code::RecycleRegister);
     let recycle = recycle::Receiver::register(hwnd)?;
     let tray = window::Tray::add(hwnd, options.production, notification_settings);
     let mut pet = Pet {
@@ -2043,18 +2208,26 @@ fn run() -> Result<()> {
         dpi,
         foot,
         work_area,
+        manifest: options.manifest.clone(),
         scene: Scene::default(),
         displayed: None,
+        startup_at: Some(started),
         media: media::Assets::default(),
         active: None,
         pending: None,
         queued: None,
         generation: 0,
         visible: false,
+        modes: desktop_modes::Modes::default(),
+        hotkeys: hotkeys::Hotkeys::new(hwnd),
+        hotkey_status: None,
+        clipped_out: false,
         dirty: false,
         store,
         panel: None,
         file_picker: None,
+        profile_job: None,
+        profile_restored: false,
         production: options.production,
         system_status,
         controls: pet_controls::Controls::default(),
@@ -2067,6 +2240,7 @@ fn run() -> Result<()> {
         bubble: None,
         bubble_origin: None,
         floating_speech: floating_speech::FloatingSpeech::default(),
+        focus_card: focus::FocusCard::default(),
         press: None,
         drag: None,
         wander: wander::State::default(),
@@ -2074,7 +2248,17 @@ fn run() -> Result<()> {
         desktop: desktop::State::default(),
         rest: idle::State::default(),
     };
+    let mut conflicts = Vec::new();
+    for (slot, key) in pet.store.settings.hotkeys.into_iter().enumerate() {
+        if let Err(error) = pet.hotkeys.set(slot, key) {
+            conflicts.push(format!("{}：{error}", hotkeys::LABELS[slot]));
+        }
+    }
+    if !conflicts.is_empty() {
+        pet.hotkey_status = Some(conflicts.join("；"));
+    }
     if let Some(profile) = action_profile {
+        *startup_stage = Some(Code::ActionIpcStart);
         pet.action_ipc = Some(action_ipc::Server::start(&profile, hwnd)?);
     }
     if let Some(status) = action_error {
@@ -2089,14 +2273,33 @@ fn run() -> Result<()> {
         let body = pet.body(Some(pet.catalog.idle), None);
         pet.store.settings.landed_edge = work_edge::Edge::flush(body, pet.work_area);
     }
+    *startup_stage = Some(Code::WindowCreate);
     pet.place_in_work_area()?;
     if pet.store.settings.click_through {
         window::set_click_through(hwnd, true)?;
     }
     let result = pet.run(instance.wake());
+    let restart = pet.profile_restored.then(|| pet.store.path().to_owned());
     drop(pet);
     unsafe {
         DestroyWindow(hwnd);
+    }
+    if let Some(path) = restart {
+        drop(instance);
+        let mut app = std::process::Command::new(env::current_exe()?);
+        app.arg("--manifest").arg(options.manifest);
+        if options.production {
+            app.arg("--production");
+        } else {
+            app.arg("--settings").arg(path);
+        }
+        if let Some(size) = options.size {
+            app.arg("--size").arg(size.to_string());
+        }
+        if options.action_server {
+            app.arg("--action-server");
+        }
+        app.spawn()?;
     }
     result
 }
@@ -2117,7 +2320,17 @@ fn show_status(message: &str, icon: MESSAGEBOX_STYLE) {
 }
 
 fn main() {
-    if let Err(error) = run() {
+    let started = Instant::now();
+    let mut startup_stage = None;
+    let result = Options::parse(env::args_os().skip(1))
+        .and_then(|options| run(options, started, &mut startup_stage));
+    if let Err(error) = result {
+        if let Some(stage) = startup_stage.filter(|_| diagnostics::startup_pending()) {
+            if let Err(write_error) = diagnostics::persist_startup_failure(stage, started.elapsed())
+            {
+                eprintln!("无法记录启动诊断：{write_error}");
+            }
+        }
         show_status(&error.to_string(), MB_ICONERROR);
         std::process::exit(1);
     }

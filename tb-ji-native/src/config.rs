@@ -58,7 +58,7 @@ where
     }))
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
     pub scale: f64,
@@ -82,6 +82,7 @@ pub struct Settings {
     pub press_random_count_enabled: bool,
     pub click_through: bool,
     pub follow_mouse: bool,
+    pub hotkeys: [u8; 4],
     pub follow_mouse_interval_ms: f64,
     pub auto_peek_enabled: bool,
     pub peek_visible_pixels: f64,
@@ -124,6 +125,10 @@ pub struct Settings {
     pub break_duration_minutes: f64,
     pub focus_notify_windows: bool,
     pub focus_session: crate::focus::Session,
+    pub focus_presets: Vec<crate::focus_presets::Preset>,
+    pub focus_preset: usize,
+    pub focus_ending_reminder_enabled: bool,
+    pub focus_ending_reminder_minutes: f64,
     pub recycle_drop_enabled: bool,
     pub recycle_drop_skip_confirmation: bool,
     pub wander_enabled: bool,
@@ -152,6 +157,8 @@ pub struct Settings {
     pub launch_at_login: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) builtin_actions: BTreeMap<String, crate::motion::ActionOptions>,
+    #[serde(skip_serializing_if = "crate::action_library::LibraryMemory::is_empty")]
+    pub action_library: crate::action_library::LibraryMemory,
     #[serde(flatten)]
     pub other: BTreeMap<String, Value>,
 }
@@ -175,6 +182,7 @@ impl Default for Settings {
             press_random_count_enabled: false,
             click_through: false,
             follow_mouse: false,
+            hotkeys: crate::hotkeys::DEFAULT_KEYS,
             follow_mouse_interval_ms: 16.,
             auto_peek_enabled: false,
             peek_visible_pixels: 72.,
@@ -214,6 +222,10 @@ impl Default for Settings {
             break_duration_minutes: 5.,
             focus_notify_windows: true,
             focus_session: crate::focus::Session::default(),
+            focus_presets: crate::focus_presets::defaults(),
+            focus_preset: 0,
+            focus_ending_reminder_enabled: true,
+            focus_ending_reminder_minutes: 3.,
             recycle_drop_enabled: true,
             recycle_drop_skip_confirmation: false,
             wander_enabled: false,
@@ -237,6 +249,7 @@ impl Default for Settings {
             settings_button_hidden: false,
             launch_at_login: false,
             builtin_actions: BTreeMap::new(),
+            action_library: crate::action_library::LibraryMemory::default(),
             other: BTreeMap::new(),
         }
     }
@@ -293,6 +306,14 @@ impl Settings {
         crate::speech_lines::clean(&mut settings.press_squash_lines);
         settings.focus_duration_minutes = settings.focus_duration_minutes.clamp(5., 180.);
         settings.break_duration_minutes = settings.break_duration_minutes.clamp(1., 60.);
+        crate::focus_presets::normalize(&mut settings.focus_presets, &mut settings.focus_preset);
+        settings.focus_ending_reminder_minutes = settings
+            .focus_ending_reminder_minutes
+            .round()
+            .clamp(1., 15.);
+        if settings.hotkeys.into_iter().any(|key| key > 11) {
+            return Err("全局快捷键只支持 F1–F11 或停用".into());
+        }
         settings.edge_snap_distance = settings.edge_snap_distance.clamp(0., 160.);
         settings.follow_mouse_interval_ms = settings.follow_mouse_interval_ms.clamp(1., 100.);
         settings.idle_delay_seconds = settings.idle_delay_seconds.clamp(30., 1800.);
@@ -318,6 +339,8 @@ impl Settings {
             normalize_asset(asset)?;
         }
         settings.other.retain(|key, _| !key.starts_with("toolkit"));
+        settings.other.remove("lowPower");
+        settings.action_library.sanitize();
         Ok(settings)
     }
 }
@@ -399,6 +422,10 @@ pub struct Store {
 }
 
 impl Store {
+    pub(super) fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn asset_dir(&self) -> PathBuf {
         let mut name = self.path.as_os_str().to_os_string();
         name.push(".assets");
@@ -532,6 +559,10 @@ pub(super) fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap().to_os_string();
     name.push(suffix);
     path.with_file_name(name)
+}
+
+pub(super) fn replace_settings_file(path: &Path, settings: &Settings) -> Result<()> {
+    write_settings(path, settings, true)
 }
 
 fn write_settings(path: &Path, settings: &Settings, keep_previous: bool) -> Result<()> {

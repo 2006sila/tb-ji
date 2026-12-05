@@ -4,6 +4,7 @@ use std::{
     io::{ErrorKind, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
@@ -155,6 +156,81 @@ fn imported_label(path: &Path) -> String {
     } else {
         label.into_owned()
     }
+}
+
+// The action directory holds published clips plus the app's own staging names.
+// Recovery runs before any action task starts, so a surviving staging entry
+// belongs to an interrupted job; anything unrecognized is left untouched.
+const ORPHAN_SETTINGS: &str = ".orphan-action-settings";
+
+// Matches `action_pack::Staging`: `.action-pack-<pid>-<nanos>-<counter>`.
+fn action_staging_dir(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".action-pack-") else {
+        return false;
+    };
+    let parts = rest.split('-').collect::<Vec<_>>();
+    parts.len() == 3 && parts.iter().copied().all(decimal)
+}
+
+// Matches the temporary file `save_options` writes before its atomic replace.
+// A surviving temp never committed, so the sidecar (or its absence) is the
+// authoritative state and the draft is discarded during recovery.
+fn settings_temp(name: &str) -> bool {
+    let Some(rest) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    let Some((rest, sequence)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    let Some((owner, pid)) = rest.rsplit_once('.') else {
+        return false;
+    };
+    decimal(sequence) && decimal(pid) && owner.to_ascii_lowercase().ends_with(".webm.json")
+}
+
+// Matches the staged copy `video::import_action` writes before publishing.
+fn asset_staging(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".tmp") else {
+        return false;
+    };
+    stem.strip_prefix("asset-").is_some_and(decimal)
+}
+
+fn decimal(part: &str) -> bool {
+    !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn discard_staging(path: &Path, directory: bool) {
+    let removed = if directory {
+        fs::remove_dir_all(path)
+    } else {
+        fs::remove_file(path)
+    };
+    if let Err(error) = removed {
+        eprintln!("{}: 无法清理暂存文件：{error}", path.display());
+    }
+}
+
+// Settings with no video are kept, never deleted: an interrupted publication
+// can leave the sidecar behind even though its clip never arrived, and the
+// user may only have these values. The archive keeps them out of the namespace
+// so a later import of the same name starts from defaults instead of silently
+// inheriting them, and a companion video is never touched.
+fn archive_orphan_settings(sidecar: &Path) -> crate::Result<()> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let directory = sidecar
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let archive = directory.join(ORPHAN_SETTINGS);
+    fs::create_dir_all(&archive)?;
+    let time = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let name = sidecar.file_name().ok_or("动作设置缺少文件名")?;
+    let target = archive.join(format!("{time}-{sequence}-{}", name.to_string_lossy()));
+    crate::video::publish_new(sidecar, &target)
+        .map_err(|error| format!("{}: {error}", sidecar.display()))?;
+    Ok(())
 }
 
 fn load_options(path: &Path) -> ActionOptions {
@@ -440,18 +516,50 @@ impl Catalog {
             Err(error) => return Err(error.into()),
         };
         let mut paths = Vec::new();
+        // Loading runs once at startup, before any action task starts, so every
+        // recognized staging name below belongs to an interrupted job.
         for entry in entries.into_iter().flatten() {
             let entry = entry?;
-            if !entry.file_type()?.is_file() {
+            let path = entry.path();
+            let file_type = entry.file_type()?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if file_type.is_dir() {
+                if !file_type.is_symlink() && action_staging_dir(&name) {
+                    discard_staging(&path, true);
+                }
                 continue;
             }
-            let path = entry.path();
-            let imported = path
+            if !file_type.is_file() {
+                continue;
+            }
+            if path
                 .extension()
                 .and_then(|value| value.to_str())
-                .is_some_and(|value| value.eq_ignore_ascii_case("webm"));
-            if imported {
+                .is_some_and(|value| value.eq_ignore_ascii_case("webm"))
+            {
                 paths.push(path);
+            } else if name.to_ascii_lowercase().ends_with(".webm.json") {
+                // `file_stem` drops the `.json` extension and keeps the Unicode
+                // file name intact, so the companion lookup never rewrites it.
+                let Some(stem) = path.file_stem() else {
+                    continue;
+                };
+                let video = path.with_file_name(stem);
+                match fs::symlink_metadata(&video) {
+                    Ok(_) => {}
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        if let Err(error) = archive_orphan_settings(&path) {
+                            eprintln!("{}: 无法归档孤立动作设置：{error}", path.display());
+                        }
+                    }
+                    Err(error) => eprintln!(
+                        "{}: 无法确认配套视频：{error}，保留动作设置",
+                        video.display()
+                    ),
+                }
+            } else if settings_temp(&name) || asset_staging(&name) {
+                discard_staging(&path, false);
             }
         }
         paths.sort();
@@ -604,18 +712,24 @@ impl Catalog {
             Err(error) if error.kind() == ErrorKind::NotFound => false,
             Err(error) => return Err(format!("{}: {error}", sidecar.display()).into()),
         };
-        if let Err(error) = fs::remove_file(path) {
-            if has_sidecar {
-                if let Err(rollback) = crate::video::publish_new(&staged, &sidecar) {
-                    return Err(format!(
-                        "{}: {error}；无法恢复动作设置：{rollback}，副本保存在 {}",
-                        path.display(),
-                        staged.display()
-                    )
-                    .into());
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            // The clip vanished while the library still listed it: nothing is
+            // left to play, so the action still leaves the library.
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => {
+                if has_sidecar {
+                    if let Err(rollback) = crate::video::publish_new(&staged, &sidecar) {
+                        return Err(format!(
+                            "{}: {error}；无法恢复动作设置：{rollback}，副本保存在 {}",
+                            path.display(),
+                            staged.display()
+                        )
+                        .into());
+                    }
                 }
+                return Err(format!("{}: {error}", path.display()).into());
             }
-            return Err(format!("{}: {error}", path.display()).into());
         }
         self.actions[index].removed = true;
         if has_sidecar {
@@ -662,17 +776,23 @@ impl Catalog {
                 self.actions[index].id
             ));
         }
+        // Only the edge this edit proposes must resolve. Edges deeper in the
+        // chain already live in the catalog: their clip may have been removed
+        // since, and playback falls back to idle, so they must not block an
+        // unrelated edit (or a later reimport of the missing clip).
+        let mut proposed = true;
         for _ in 0..self.actions.len() {
             let Some(id) = next else {
                 return Ok(());
             };
             let Some(target) = self.index_by_id(id) else {
-                return if allow_missing {
+                return if allow_missing || !proposed {
                     Ok(())
                 } else {
                     Err(format!("找不到后续动作 {id}"))
                 };
             };
+            proposed = false;
             if target == index {
                 return Err(format!("后续动作形成循环：{id}"));
             }
@@ -789,6 +909,51 @@ mod tests {
     }
 
     #[test]
+    fn recovers_an_interrupted_import_and_archives_orphan_settings() {
+        let temp = Temp::new("recovery");
+        let mut catalog = catalog(&temp);
+        let clip = write_clip(&temp, "clip.webm");
+        let sidecar = clip_options_path(&clip);
+        let settings_bytes = r#"{"label":"保留"}"#.as_bytes();
+        fs::write(&sidecar, settings_bytes).unwrap();
+        let orphan = temp.0.join("gone.webm.json");
+        let orphan_bytes = r#"{"label":"孤立"}"#.as_bytes();
+        fs::write(&orphan, orphan_bytes).unwrap();
+        let staging = temp.0.join(".action-pack-123-456-0");
+        fs::create_dir(&staging).unwrap();
+        fs::write(staging.join("partial.webm"), b"partial").unwrap();
+        let removal = temp.0.join(".removed-123-0.tmp");
+        fs::write(&removal, b"kept").unwrap();
+        let draft = temp.0.join("clip.webm.json.123.0.tmp");
+        fs::write(&draft, b"draft").unwrap();
+        let staged_clip = temp.0.join("asset-456.tmp");
+        fs::write(&staged_clip, b"staged").unwrap();
+
+        catalog.load_imported(&temp.0).unwrap();
+
+        assert_eq!(catalog.actions.len(), 2);
+        assert_eq!(catalog.actions[1].label, "保留");
+        assert_eq!(fs::read(&sidecar).unwrap(), settings_bytes);
+        assert!(!orphan.exists());
+        assert!(!staging.exists());
+        assert!(!draft.exists());
+        assert!(!staged_clip.exists());
+        assert_eq!(fs::read(&removal).unwrap(), b"kept");
+
+        let archived = fs::read_dir(temp.0.join(ORPHAN_SETTINGS))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect::<Vec<_>>();
+        assert_eq!(archived.len(), 1);
+        assert!(archived[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("gone.webm.json"));
+        assert_eq!(fs::read(&archived[0]).unwrap(), orphan_bytes);
+    }
+
+    #[test]
     fn imports_sidecars_and_uses_idle_when_a_successor_is_missing() {
         let temp = Temp::new("sidecars");
         let mut catalog = catalog(&temp);
@@ -875,6 +1040,74 @@ mod tests {
         assert_eq!(catalog.actions[1].label, "first");
         let anchor = catalog.actions[1].anchor(256);
         assert_eq!((anchor.x, anchor.y), (128, 247));
+    }
+
+    #[test]
+    fn unrelated_edits_survive_a_removed_deeper_successor() {
+        let temp = Temp::new("removed-tail");
+        let mut catalog = catalog(&temp);
+        let first = write_clip(&temp, "a.webm");
+        catalog.add_imported(first.clone());
+        catalog.add_imported(write_clip(&temp, "b.webm"));
+        catalog.add_imported(write_clip(&temp, "c.webm"));
+        catalog
+            .update_imported(
+                1,
+                ActionOptions {
+                    next: Some("imported:b".into()),
+                    ..ActionOptions::default()
+                },
+            )
+            .unwrap();
+        catalog
+            .update_imported(
+                2,
+                ActionOptions {
+                    next: Some("imported:c".into()),
+                    ..ActionOptions::default()
+                },
+            )
+            .unwrap();
+
+        catalog.remove_imported(3).unwrap();
+        assert_eq!(catalog.after(1), 2);
+        assert_eq!(catalog.after(2), catalog.idle);
+
+        // A still points at the existing b, so its own edge stays valid even
+        // though b's existing edge now targets the removed c.
+        let edited = ActionOptions {
+            scale: 125,
+            next: Some("imported:b".into()),
+            ..ActionOptions::default()
+        };
+        catalog.update_imported(1, edited.clone()).unwrap();
+        assert_eq!(catalog.actions[1].options, edited);
+        assert_eq!(load_options(&first), edited);
+        assert_eq!(catalog.after(1), 2);
+
+        // A newly proposed successor that does not exist is still rejected.
+        let missing = ActionOptions {
+            scale: 130,
+            next: Some("imported:c".into()),
+            ..ActionOptions::default()
+        };
+        assert!(catalog.update_imported(1, missing).is_err());
+        assert_eq!(catalog.actions[1].options, edited);
+        assert_eq!(load_options(&first), edited);
+        assert!(catalog
+            .update_imported(
+                2,
+                ActionOptions {
+                    scale: 140,
+                    next: Some("imported:c".into()),
+                    ..ActionOptions::default()
+                },
+            )
+            .is_err());
+
+        // Reimporting the removed clip restores the original chain.
+        catalog.add_imported(write_clip(&temp, "c.webm"));
+        assert_eq!(catalog.after(2), 4);
     }
 
     #[test]
@@ -998,6 +1231,30 @@ mod tests {
 
         catalog.remove_imported(1).unwrap();
         assert!(!clip.exists() && !sidecar.exists());
+    }
+
+    #[test]
+    fn removal_succeeds_when_the_clip_already_disappeared() {
+        let temp = Temp::new("vanished-clip-removal");
+        let mut catalog = catalog(&temp);
+        let clip = write_clip(&temp, "vanished.webm");
+        let sidecar = clip_options_path(&clip);
+        fs::write(&sidecar, br#"{"scale":125}"#).unwrap();
+        catalog.add_imported(clip.clone());
+        fs::remove_file(&clip).unwrap();
+
+        catalog.remove_imported(1).unwrap();
+
+        assert!(catalog.actions[1].removed);
+        assert!(!catalog.actions[1].editable());
+        assert!(catalog.index_by_id("imported:vanished").is_none());
+        assert!(!sidecar.exists());
+        let leftovers = fs::read_dir(&temp.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with(".removed-"))
+            .collect::<Vec<_>>();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]

@@ -161,6 +161,16 @@ extern "C" void tbji_recycle_unregister(void *handle) {
     OleUninitialize();
 }
 
+// Confirmed batches run on their own worker thread; the shell item factory and
+// IFileOperation need COM initialized on that thread.
+extern "C" HRESULT tbji_recycle_thread_init() {
+    return CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+}
+
+extern "C" void tbji_recycle_thread_uninit() {
+    CoUninitialize();
+}
+
 extern "C" HRESULT tbji_recycle_item(PCWSTR path) {
     const wchar_t drive[] = {path[0], L':', L'\\', L'\0'};
     if (GetDriveTypeW(drive) == DRIVE_REMOTE) return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);

@@ -6,7 +6,7 @@ use std::{
     ptr::NonNull,
     sync::mpsc::{self, Receiver, Sender},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
@@ -15,6 +15,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use crate::motion::Source;
 use crate::{
     config::{self, AvatarMode},
+    diagnostics::{self, Code, DecodeKind},
     images::{self, Avatar},
 };
 
@@ -39,9 +40,17 @@ extern "C" {
         capacity: usize,
     ) -> i32;
     fn tbji_video_duration(video: *mut c_void) -> i64;
+    fn tbji_video_size(video: *mut c_void, width: *mut u32, height: *mut u32);
+    fn tbji_video_seek(
+        video: *mut c_void,
+        timestamp: i64,
+        error: *mut c_char,
+        capacity: usize,
+    ) -> i32;
     fn tbji_video_close(video: *mut c_void);
 }
 
+#[derive(Debug)]
 pub struct Frame {
     pub pixels: Vec<u8>,
     pub canvas: u32,
@@ -49,8 +58,15 @@ pub struct Frame {
     pub duration: Duration,
 }
 
+#[derive(Debug)]
+pub(super) struct ClipThumbnail {
+    pub frame: Frame,
+    pub size: [u32; 2],
+    pub duration: Option<Duration>,
+}
+
 fn preview_frame(source: &Source, canvas: u32) -> Result<Frame, String> {
-    Decoder::open(source, true)?
+    Decoder::open(source, true, true)?
         .read(canvas, Vec::new())?
         .ok_or_else(|| format!("{}: missing first frame", source.path.display()))
 }
@@ -58,15 +74,20 @@ fn preview_frame(source: &Source, canvas: u32) -> Result<Frame, String> {
 struct Decoder {
     handle: NonNull<c_void>,
     path: PathBuf,
+    report_path: bool,
     next_pts: i64,
     total: Option<Duration>,
 }
 
 impl Decoder {
-    fn open(source: &Source, still: bool) -> Result<Self, String> {
+    fn open(source: &Source, still: bool, report_path: bool) -> Result<Self, String> {
         let path = &source.path;
         if !path.is_file() {
-            return Err(format!("{}: expected a local media file", path.display()));
+            return Err(if report_path {
+                format!("{}: expected a local media file", path.display())
+            } else {
+                "expected a local media file".into()
+            });
         }
         let file_name = CString::new(path.to_str().ok_or("media path is not valid Unicode")?)
             .map_err(|error| error.to_string())?;
@@ -81,11 +102,12 @@ impl Decoder {
                 error.len(),
             )
         };
-        let handle = NonNull::new(handle).ok_or_else(|| media_error(path, &error))?;
+        let handle = NonNull::new(handle).ok_or_else(|| media_error(path, &error, report_path))?;
         let total = unsafe { tbji_video_duration(handle.as_ptr()) };
         Ok(Self {
             handle,
             path: path.clone(),
+            report_path,
             next_pts: 0,
             total: (total > 0).then(|| Duration::from_micros(total as u64)),
         })
@@ -123,8 +145,42 @@ impl Decoder {
                 }))
             }
             0 => Ok(None),
-            _ => Err(media_error(&self.path, &error)),
+            _ => Err(media_error(&self.path, &error, self.report_path)),
         }
+    }
+}
+
+impl Decoder {
+    fn seek(&mut self, timestamp: Duration) -> Result<(), String> {
+        let mut error = [0; 512];
+        let micros = i64::try_from(timestamp.as_micros()).unwrap_or(i64::MAX);
+        let result = unsafe {
+            tbji_video_seek(
+                self.handle.as_ptr(),
+                micros,
+                error.as_mut_ptr(),
+                error.len(),
+            )
+        };
+        if result < 0 {
+            return Err(media_error(&self.path, &error, self.report_path));
+        }
+        self.next_pts = micros;
+        Ok(())
+    }
+
+    /// Opens near the end of the clip so a seam comparison reaches its last
+    /// frames without decoding the whole file. Videos shorter than the margin,
+    /// or files that cannot seek, still decode from the start.
+    fn open_tail(source: &Source) -> Result<Self, String> {
+        const TAIL_MARGIN: Duration = Duration::from_secs(3);
+        let mut decoder = Self::open(source, false, true)?;
+        if let Some(total) = decoder.total {
+            if total > TAIL_MARGIN && decoder.seek(total - TAIL_MARGIN).is_err() {
+                return Self::open(source, false, true);
+            }
+        }
+        Ok(decoder)
     }
 }
 
@@ -134,38 +190,49 @@ impl Drop for Decoder {
     }
 }
 
-fn media_error(path: &Path, error: &[c_char]) -> String {
-    format!(
-        "{}: {}",
-        path.display(),
-        unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy()
-    )
+fn media_error(path: &Path, error: &[c_char], report_path: bool) -> String {
+    let detail = unsafe { CStr::from_ptr(error.as_ptr()) }.to_string_lossy();
+    if report_path {
+        format!("{}: {detail}", path.display())
+    } else {
+        detail.into_owned()
+    }
 }
 
 const PREVIEW_CANVAS: u32 = 192;
 
-pub(super) fn probe_action(path: &Path) -> crate::Result<()> {
+fn first_frame(path: &Path) -> Result<ClipThumbnail, String> {
     let source = Source {
         path: path.to_path_buf(),
         canvas: [0, 0],
         foot: [0, 0],
     };
-    let frame = Decoder::open(&source, false)
-        .and_then(|mut decoder| decoder.read(PREVIEW_CANVAS, Vec::new()))
-        .map_err(|error| {
-            eprintln!("导入动作：{error}");
-            "请使用可解码的透明 VP9 WebM"
-        })?;
-    if frame.is_none() {
-        return Err("视频没有可用画面".into());
-    }
-    Ok(())
+    let mut decoder = Decoder::open(&source, false, false)?;
+    let frame = decoder.read(96, Vec::new())?.ok_or("视频没有可用画面")?;
+    let (mut width, mut height) = (0, 0);
+    unsafe { tbji_video_size(decoder.handle.as_ptr(), &mut width, &mut height) };
+    Ok(ClipThumbnail {
+        frame,
+        size: [width, height],
+        duration: decoder.total,
+    })
+}
+
+fn probe_action_frame(path: &Path) -> crate::Result<ClipThumbnail> {
+    first_frame(path).map_err(|error| {
+        eprintln!("导入动作 {}：{error}", path.display());
+        format!("{error}；请使用可解码的透明 VP9 WebM").into()
+    })
+}
+
+pub(super) fn probe_action(path: &Path) -> crate::Result<()> {
+    probe_action_frame(path).map(drop)
 }
 
 /// Copies a user-selected VP9 WebM into the action library. The staged copy is
 /// decoded before it becomes visible, and the final name keeps the source file's
 /// stem so the library never depends on a generated timestamp.
-fn import_action(source: &Path, directory: &Path) -> Result<PathBuf, String> {
+fn import_action(source: &Path, directory: &Path) -> Result<(PathBuf, ClipThumbnail), String> {
     if !source
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("webm"))
@@ -187,7 +254,7 @@ fn import_action(source: &Path, directory: &Path) -> Result<PathBuf, String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("{}: {error}", sidecar.display())),
     }
-    let ((), staged) = config::import_asset(source, directory, "tmp", probe_action)
+    let (thumb, staged) = config::import_asset(source, directory, "tmp", probe_action_frame)
         .map_err(|error| format!("{error}（{}）", name.to_string_lossy()))?;
     if let Err(error) = publish_new(&staged, &target) {
         if let Err(cleanup) = fs::remove_file(&staged) {
@@ -199,7 +266,7 @@ fn import_action(source: &Path, directory: &Path) -> Result<PathBuf, String> {
             Err(format!("{error}（{}）", target.display()))
         };
     }
-    Ok(target)
+    Ok((target, thumb))
 }
 
 /// Moves the staged file to its final name without replacing an existing file.
@@ -249,9 +316,9 @@ pub enum Request {
     Background(u64, ImageRequest),
     Preview(u64, Option<(PathBuf, AvatarMode)>),
     ActionPreview(u64, Source),
+    ActionPreviewTail(u64, Source),
     ActionPreviewNext(u64, Vec<u8>),
     ActionPreviewStop,
-    ImportAction(PathBuf, PathBuf),
     Accept(u64),
     Next(u64, u32, Vec<u8>),
     Clear,
@@ -264,20 +331,38 @@ pub enum Response {
     Background(u64, Result<(image::RgbaImage, PathBuf), String>),
     Preview(u64, Result<Frame, String>),
     ActionPreview(u64, Result<Option<Frame>, String>, Option<Duration>),
-    ImportedAction(Result<PathBuf, String>),
+    ImportedAction(Result<(PathBuf, ClipThumbnail), String>),
+    Thumbnail(PathBuf, Result<ClipThumbnail, String>),
     Next(u64, Result<Option<Frame>, String>),
+}
+
+enum ImportRequest {
+    Action(PathBuf, PathBuf),
+    Thumbnail(PathBuf),
+    Stop,
+}
+
+/// Publishes one media response through the worker's single response channel
+/// and wakes the UI thread with `FRAME_READY`. The playback thread and the
+/// import thread both use this entry so the UI keeps one receiver.
+fn notify(output: &Sender<Response>, hwnd: usize, reply: Response) -> bool {
+    output.send(reply).is_ok() && unsafe { PostMessageW(hwnd as _, FRAME_READY, 0, 0) } != 0
 }
 
 pub struct Worker {
     pub requests: Sender<Request>,
     pub responses: Receiver<Response>,
     thread: Option<JoinHandle<()>>,
+    import_requests: Sender<ImportRequest>,
+    import_thread: Option<JoinHandle<()>>,
 }
 
 impl Worker {
     pub fn start(hwnd: usize, fallback: Source) -> Result<Self, std::io::Error> {
         let (requests, input) = mpsc::channel();
         let (output, responses) = mpsc::channel();
+        let (import_requests, import_input) = mpsc::channel();
+        let import_output = output.clone();
         let thread = thread::Builder::new()
             .name("pet-media".into())
             .spawn(move || {
@@ -288,21 +373,37 @@ impl Worker {
                     let reply = match request {
                         Request::Prepare(id, clip, canvas) => {
                             drop(prepared.take());
+                            let started = Instant::now();
                             let still = clip.is_none();
                             let source = clip.as_ref().unwrap_or(&fallback);
-                            let result = Decoder::open(source, still).and_then(|mut decoder| {
-                                let frame = decoder.read(canvas, Vec::new())?.ok_or_else(|| {
-                                    format!("{}: missing first frame", source.path.display())
-                                })?;
-                                if !still {
-                                    prepared = Some((id, PlaybackDecoder::WebM(decoder)));
-                                }
-                                Ok(frame)
-                            });
+                            let result =
+                                Decoder::open(source, still, true).and_then(|mut decoder| {
+                                    let frame =
+                                        decoder.read(canvas, Vec::new())?.ok_or_else(|| {
+                                            format!(
+                                                "{}: missing first frame",
+                                                source.path.display()
+                                            )
+                                        })?;
+                                    if !still {
+                                        prepared = Some((id, PlaybackDecoder::WebM(decoder)));
+                                    }
+                                    Ok(frame)
+                                });
+                            if result.is_ok() {
+                                diagnostics::decode_succeeded(DecodeKind::Video, started.elapsed());
+                            } else {
+                                diagnostics::decode_failed(
+                                    DecodeKind::Video,
+                                    Code::VideoOpen,
+                                    started.elapsed(),
+                                );
+                            }
                             Response::Prepared(id, result)
                         }
                         Request::Avatar(id, source, mode, canvas) => {
                             drop(prepared.take());
+                            let started = Instant::now();
                             let result = source
                                 .load(|path| Avatar::open(path, mode == AvatarMode::Direct, canvas))
                                 .map(|((frame, animation), path)| {
@@ -315,12 +416,39 @@ impl Worker {
                                         path,
                                     }
                                 });
+                            if result.is_ok() {
+                                diagnostics::decode_succeeded(
+                                    DecodeKind::Avatar,
+                                    started.elapsed(),
+                                );
+                            } else {
+                                diagnostics::decode_failed(
+                                    DecodeKind::Avatar,
+                                    Code::AvatarLoad,
+                                    started.elapsed(),
+                                );
+                            }
                             Response::Avatar(id, result)
                         }
                         Request::Background(id, source) => {
-                            Response::Background(id, source.load(images::background))
+                            let started = Instant::now();
+                            let result = source.load(images::background);
+                            if result.is_ok() {
+                                diagnostics::decode_succeeded(
+                                    DecodeKind::Background,
+                                    started.elapsed(),
+                                );
+                            } else {
+                                diagnostics::decode_failed(
+                                    DecodeKind::Background,
+                                    Code::BackgroundLoad,
+                                    started.elapsed(),
+                                );
+                            }
+                            Response::Background(id, result)
                         }
                         Request::Preview(id, avatar) => {
+                            let started = Instant::now();
                             let result = match avatar {
                                 Some((path, mode)) => {
                                     let preview = Avatar::preview(
@@ -343,11 +471,24 @@ impl Worker {
                                 }
                                 None => preview_frame(&fallback, PREVIEW_CANVAS),
                             };
+                            if result.is_ok() {
+                                diagnostics::decode_succeeded(
+                                    DecodeKind::Preview,
+                                    started.elapsed(),
+                                );
+                            } else {
+                                diagnostics::decode_failed(
+                                    DecodeKind::Preview,
+                                    Code::AvatarLoad,
+                                    started.elapsed(),
+                                );
+                            }
                             Response::Preview(id, result)
                         }
                         Request::ActionPreview(id, source) => {
                             drop(action_preview.take());
-                            match Decoder::open(&source, false) {
+                            let started = Instant::now();
+                            match Decoder::open(&source, false, true) {
                                 Ok(mut decoder) => {
                                     let total = decoder.total;
                                     let result = decoder.read(PREVIEW_CANVAS, Vec::new()).and_then(
@@ -362,10 +503,68 @@ impl Worker {
                                     );
                                     if result.is_ok() {
                                         action_preview = Some((id, decoder));
+                                        diagnostics::decode_succeeded(
+                                            DecodeKind::Video,
+                                            started.elapsed(),
+                                        );
+                                    } else {
+                                        diagnostics::decode_failed(
+                                            DecodeKind::Video,
+                                            Code::VideoOpen,
+                                            started.elapsed(),
+                                        );
                                     }
                                     Response::ActionPreview(id, result.map(Some), total)
                                 }
-                                Err(error) => Response::ActionPreview(id, Err(error), None),
+                                Err(error) => {
+                                    diagnostics::decode_failed(
+                                        DecodeKind::Video,
+                                        Code::VideoOpen,
+                                        started.elapsed(),
+                                    );
+                                    Response::ActionPreview(id, Err(error), None)
+                                }
+                            }
+                        }
+                        Request::ActionPreviewTail(id, source) => {
+                            drop(action_preview.take());
+                            let started = Instant::now();
+                            match Decoder::open_tail(&source) {
+                                Ok(mut decoder) => {
+                                    let total = decoder.total;
+                                    let result = decoder.read(PREVIEW_CANVAS, Vec::new()).and_then(
+                                        |frame| {
+                                            frame.ok_or_else(|| {
+                                                format!(
+                                                    "{}: missing first frame",
+                                                    source.path.display()
+                                                )
+                                            })
+                                        },
+                                    );
+                                    if result.is_ok() {
+                                        action_preview = Some((id, decoder));
+                                        diagnostics::decode_succeeded(
+                                            DecodeKind::Video,
+                                            started.elapsed(),
+                                        );
+                                    } else {
+                                        diagnostics::decode_failed(
+                                            DecodeKind::Video,
+                                            Code::VideoRead,
+                                            started.elapsed(),
+                                        );
+                                    }
+                                    Response::ActionPreview(id, result.map(Some), total)
+                                }
+                                Err(error) => {
+                                    diagnostics::decode_failed(
+                                        DecodeKind::Video,
+                                        Code::VideoOpen,
+                                        started.elapsed(),
+                                    );
+                                    Response::ActionPreview(id, Err(error), None)
+                                }
                             }
                         }
                         Request::ActionPreviewNext(id, pixels) => {
@@ -375,8 +574,16 @@ impl Worker {
                             if *key != id {
                                 continue;
                             }
+                            let started = Instant::now();
                             let result = decoder.read(PREVIEW_CANVAS, pixels);
                             let total = decoder.total;
+                            if result.is_err() {
+                                diagnostics::decode_failed(
+                                    DecodeKind::Video,
+                                    Code::VideoRead,
+                                    started.elapsed(),
+                                );
+                            }
                             if !matches!(&result, Ok(Some(_))) {
                                 drop(action_preview.take());
                             }
@@ -385,9 +592,6 @@ impl Worker {
                         Request::ActionPreviewStop => {
                             drop(action_preview.take());
                             continue;
-                        }
-                        Request::ImportAction(source, directory) => {
-                            Response::ImportedAction(import_action(&source, &directory))
                         }
                         Request::Accept(id) => {
                             if prepared.as_ref().is_some_and(|(key, _)| *key == id) {
@@ -402,12 +606,25 @@ impl Worker {
                             if *key != id {
                                 continue;
                             }
+                            let started = Instant::now();
+                            let kind = match decoder {
+                                PlaybackDecoder::WebM(_) => DecodeKind::Video,
+                                PlaybackDecoder::Image(_) => DecodeKind::Avatar,
+                            };
                             let result = match decoder {
                                 PlaybackDecoder::WebM(decoder) => decoder.read(canvas, pixels),
                                 PlaybackDecoder::Image(decoder) => decoder
                                     .next(canvas, pixels)
                                     .map_err(|error| error.to_string()),
                             };
+                            if result.is_err() {
+                                let code = if kind == DecodeKind::Video {
+                                    Code::VideoRead
+                                } else {
+                                    Code::AvatarLoad
+                                };
+                                diagnostics::decode_failed(kind, code, started.elapsed());
+                            }
                             Response::Next(id, result)
                         }
                         Request::Clear => {
@@ -417,26 +634,100 @@ impl Worker {
                         }
                         Request::Stop => break,
                     };
-                    if output.send(reply).is_err() {
-                        break;
-                    }
-                    if unsafe { PostMessageW(hwnd as _, FRAME_READY, 0, 0) } == 0 {
+                    if !notify(&output, hwnd, reply) {
                         break;
                     }
                 }
             })?;
+        let import_thread =
+            match thread::Builder::new()
+                .name("pet-import".into())
+                .spawn(move || {
+                    while let Ok(request) = import_input.recv() {
+                        let reply = match request {
+                            ImportRequest::Action(source, directory) => {
+                                let started = Instant::now();
+                                let result = import_action(&source, &directory);
+                                if result.is_ok() {
+                                    diagnostics::decode_succeeded(
+                                        DecodeKind::Video,
+                                        started.elapsed(),
+                                    );
+                                } else {
+                                    diagnostics::decode_failed(
+                                        DecodeKind::Video,
+                                        Code::VideoOpen,
+                                        started.elapsed(),
+                                    );
+                                }
+                                Response::ImportedAction(result)
+                            }
+                            ImportRequest::Thumbnail(path) => {
+                                let started = Instant::now();
+                                let result = first_frame(&path);
+                                if result.is_ok() {
+                                    diagnostics::decode_succeeded(
+                                        DecodeKind::Preview,
+                                        started.elapsed(),
+                                    );
+                                } else {
+                                    diagnostics::decode_failed(
+                                        DecodeKind::Preview,
+                                        Code::VideoOpen,
+                                        started.elapsed(),
+                                    );
+                                }
+                                Response::Thumbnail(path, result)
+                            }
+                            ImportRequest::Stop => break,
+                        };
+                        if !notify(&import_output, hwnd, reply) {
+                            break;
+                        }
+                    }
+                }) {
+                Ok(thread) => thread,
+                Err(error) => {
+                    let _ = requests.send(Request::Stop);
+                    let _ = thread.join();
+                    return Err(error);
+                }
+            };
         Ok(Self {
             requests,
             responses,
             thread: Some(thread),
+            import_requests,
+            import_thread: Some(import_thread),
         })
+    }
+
+    /// Queues a single-file action import without touching the playback
+    /// request queue, so copying and probing a WebM never delays a frame.
+    pub fn import_action(&self, source: PathBuf, directory: PathBuf) -> crate::Result<()> {
+        self.import_requests
+            .send(ImportRequest::Action(source, directory))
+            .map_err(|_| "动作导入线程已停止，请重启应用后重试".into())
+    }
+
+    pub(super) fn thumbnail(&self, path: PathBuf) -> bool {
+        self.import_requests
+            .send(ImportRequest::Thumbnail(path))
+            .is_ok()
     }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
+        // Both stop markers are queued after every request already sent. An
+        // import already copying or probing finishes before its thread exits,
+        // so shutdown never abandons a staged file mid-publish.
         let _ = self.requests.send(Request::Stop);
+        let _ = self.import_requests.send(ImportRequest::Stop);
         if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        if let Some(thread) = self.import_thread.take() {
             let _ = thread.join();
         }
     }
@@ -572,11 +863,49 @@ mod tests {
         fs::copy(bundled_idle(), &source).unwrap();
         let directory = temp.0.join("library");
 
-        let target = import_action(&source, &directory).expect("a valid webm must import");
+        let (target, thumb) = import_action(&source, &directory).expect("a valid webm must import");
+        assert_eq!(thumb.size, [640, 640]);
+        assert!(thumb.duration.is_some());
 
         assert_eq!(target, directory.join("Dance.WEBM"));
         assert_eq!(fs::read(&target).unwrap(), fs::read(&source).unwrap());
         assert!(leftovers(&directory).is_empty());
+    }
+
+    #[test]
+    fn import_action_reports_through_the_worker_channel() {
+        let temp = Temp::new("worker-import");
+        let source = temp.0.join("Dance.WEBM");
+        fs::copy(bundled_idle(), &source).unwrap();
+        let directory = temp.0.join("library");
+        let worker = Worker::start(
+            0,
+            Source {
+                path: bundled_idle(),
+                canvas: [640, 640],
+                foot: [320, 616],
+            },
+        )
+        .unwrap();
+
+        worker.import_action(source, directory.clone()).unwrap();
+        match worker
+            .responses
+            .recv_timeout(Duration::from_secs(30))
+            .unwrap()
+        {
+            Response::ImportedAction(Ok((target, thumb))) => {
+                assert_eq!(thumb.size, [640, 640]);
+                assert_eq!(target, directory.join("Dance.WEBM"));
+                assert_eq!(
+                    fs::read(&target).unwrap(),
+                    fs::read(bundled_idle()).unwrap()
+                );
+                assert!(leftovers(&directory).is_empty());
+            }
+            Response::ImportedAction(Err(error)) => panic!("import failed: {error}"),
+            _ => panic!("unexpected media response"),
+        }
     }
 
     #[test]
@@ -602,6 +931,10 @@ mod tests {
         let error = import_action(&source, &directory).unwrap_err();
 
         assert!(error.contains("clip.webm"), "{error}");
+        assert!(
+            error.contains("Invalid data"),
+            "the decoder reason must reach the import UI: {error}"
+        );
         assert!(leftovers(&directory).is_empty());
     }
 

@@ -1,11 +1,15 @@
 #[path = "panel_chrome.rs"]
 mod chrome;
+#[path = "panel_combo_popup.rs"]
+mod combo_popup;
 #[path = "panel_geometry.rs"]
 mod geometry;
 #[path = "panel_pages.rs"]
 mod pages;
 #[path = "panel_preview.rs"]
 pub(super) mod preview;
+#[path = "panel_search_accessibility.rs"]
+mod search_accessibility;
 #[path = "panel_thumbnails.rs"]
 mod thumbnails;
 
@@ -23,7 +27,7 @@ use windows_sys::Win32::{
     },
     System::{
         LibraryLoader::GetModuleHandleW,
-        SystemServices::{SS_NOPREFIX, SS_OWNERDRAW, SS_RIGHT},
+        SystemServices::{SS_ENDELLIPSIS, SS_NOPREFIX, SS_OWNERDRAW, SS_RIGHT},
     },
     UI::{
         Controls::{
@@ -31,11 +35,12 @@ use windows_sys::Win32::{
             InitCommonControlsEx, CDDS_PREPAINT, CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, EM_SETMARGINS,
             ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, MEASUREITEMSTRUCT, NMCUSTOMDRAW, NMHDR,
             NM_CUSTOMDRAW, ODT_BUTTON, ODT_COMBOBOX, TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN,
-            TBS_NOTICKS,
+            TBM_SETTHUMBLENGTH, TBS_FIXEDLENGTH, TBS_NOTICKS,
         },
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
-            EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_SHIFT, VK_TAB,
+            EnableWindow, GetFocus, GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN,
+            VK_SHIFT, VK_TAB,
         },
         Shell::SetWindowSubclass,
         WindowsAndMessaging::*,
@@ -71,6 +76,8 @@ const CB_GETDROPPEDSTATE: u32 = 0x0157;
 const EDIT_INSET_X: i32 = 5;
 const EDIT_INSET_Y: i32 = 2;
 const FIELD_HEIGHT: i32 = 22;
+const COMBO_ROW_HEIGHT: i32 = 24;
+const DROPDOWN_SELECTION: i32 = 2 * mem::size_of::<isize>() as i32;
 
 pub const SCALE: i32 = 10;
 pub const SQUASH: i32 = 11;
@@ -98,6 +105,9 @@ pub const FOCUS_MINUTES: i32 = 42;
 pub const BREAK_MINUTES: i32 = 43;
 pub const RECYCLE_ENABLED: i32 = 44;
 pub const RECYCLE_DIRECT: i32 = 45;
+const FOCUS_PRESET_STATUS: i32 = 47;
+pub const FOCUS_SAVE_PRESET: i32 = 48;
+pub const FOCUS_REMINDER: i32 = 49;
 pub const WANDER_ENABLED: i32 = 50;
 pub const WANDER_MODE: i32 = 51;
 pub const WANDER_EDGE: i32 = 52;
@@ -108,6 +118,8 @@ pub const WANDER_MAX: i32 = 56;
 pub const WANDER_DISTANCE: i32 = 57;
 pub const WANDER_MOVEMENT: i32 = 58;
 pub const WANDER_PAUSE: i32 = 59;
+pub const FOCUS_REMINDER_MINUTES: i32 = 60;
+pub const FOCUS_PRESET: i32 = 61;
 pub const FOLLOW: i32 = 62;
 pub const FOLLOW_INTERVAL: i32 = 63;
 pub const PEEK: i32 = 64;
@@ -153,6 +165,12 @@ const FOCUS_STATUS: i32 = 125;
 const FOCUS_BUTTONS: [i32; 3] = [126, 127, 128];
 pub const LAUNCH_AT_LOGIN: i32 = 129;
 const SYSTEM_STATUS: i32 = 130;
+pub const QUIET: i32 = 601;
+pub const HOTKEY_FIELDS: [i32; 4] = [602, 603, 604, 605];
+const HOTKEY_STATUS: i32 = 606;
+pub const BACKUP_EXPORT: i32 = 607;
+pub const BACKUP_RESTORE: i32 = 608;
+pub const DIAGNOSTICS_EXPORT: i32 = 609;
 
 pub const ACTION_PAGE: i32 = 500;
 pub const ACTION_SELECT: i32 = 501;
@@ -173,6 +191,14 @@ const ACTION_WEIGHT: i32 = 515;
 const ACTION_NO_MIRROR: i32 = 516;
 const ACTION_TRIGGER: i32 = 517;
 const ACTION_NEXT: i32 = 518;
+pub const ACTION_GROUP: i32 = 560;
+pub const ACTION_SEAM: i32 = 561;
+pub const ACTION_SEAM_PREV: i32 = 562;
+pub const ACTION_SEAM_NEXT: i32 = 563;
+pub const ACTION_QUERY: i32 = 580;
+pub const ACTION_FILTER: i32 = 581;
+pub const ACTION_FAVORITE: i32 = 582;
+const ACTION_QUERY_LABEL: i32 = 583;
 
 const ACTION_TRIGGERS: [(Trigger, &str); 6] = [
     (Trigger::Manual, "手动"),
@@ -187,15 +213,14 @@ pub(super) const ACTION_BACKGROUNDS: [(i32, &str); 3] = [
     (pages::ACTION_BG_WHITE, "白底"),
     (pages::ACTION_BG_BLACK, "黑底"),
 ];
-const ACTION_EDITS: [i32; 6] = [
+const ACTION_EDITS: [i32; 5] = [
     ACTION_LABEL,
     ACTION_FOOT_X,
     ACTION_FOOT_Y,
     ACTION_SCALE,
     ACTION_WEIGHT,
-    ACTION_NEXT,
 ];
-const ACTION_FIELDS: [i32; 10] = [
+const ACTION_FIELDS: [i32; 12] = [
     ACTION_LABEL,
     ACTION_FOOT_X,
     ACTION_FOOT_Y,
@@ -206,6 +231,8 @@ const ACTION_FIELDS: [i32; 10] = [
     ACTION_NO_MIRROR,
     ACTION_PREVIEW,
     ACTION_APPLY,
+    ACTION_GROUP,
+    ACTION_SEAM,
 ];
 
 pub(super) const SPEECH_FONTS: [(&str, &str); 6] = [
@@ -233,10 +260,11 @@ const WANDER_COMBOS: [(i32, &str); 3] = [
     (WANDER_EDGE, "边缘行为"),
     (WANDER_DURATION, "连续运行时长"),
 ];
-const OTHER_COMBOS: [(i32, &str); 3] = [
+const OTHER_COMBOS: [(i32, &str); 4] = [
     (PROXIMITY_MODE, "反应方式"),
     (PRESS_MODE, "按压模式"),
     (SPEECH_FONT, "系统字体"),
+    (FOCUS_PRESET, "常用预设"),
 ];
 
 const MEDIA_BUTTONS: [(i32, &str); 7] = [
@@ -249,7 +277,7 @@ const MEDIA_BUTTONS: [(i32, &str); 7] = [
     (ACTION_IMPORT, "导入动作视频"),
 ];
 
-const CHECKBOXES: [(i32, &str); 27] = [
+const CHECKBOXES: [(i32, &str); 28] = [
     (SIZE_LOCK, "锁定角色大小"),
     (MIRROR, "镜像角色"),
     (TURN, "随移动方向转身"),
@@ -262,6 +290,7 @@ const CHECKBOXES: [(i32, &str); 27] = [
     (AVATAR_DIRECT, "保留原图（支持动图）"),
     (FOCUS_ENABLED, "启用专注计时"),
     (FOCUS_NOTIFY, "到期时发送 Windows 通知"),
+    (FOCUS_REMINDER, "结束前轻提醒"),
     (RECYCLE_ENABLED, "启用拖入文件回收"),
     (RECYCLE_DIRECT, "直接放入回收站"),
     (FOLLOW, "逗猫棒模式"),
@@ -280,12 +309,13 @@ const CHECKBOXES: [(i32, &str); 27] = [
 ];
 const SCALE_MIN: i32 = 30;
 const SCALE_MAX: i32 = 140;
-const SLIDERS: [(i32, &str, i32, i32); 23] = [
+const SLIDERS: [(i32, &str, i32, i32); 24] = [
     (SCALE, "角色大小", SCALE_MIN, SCALE_MAX),
     (SQUASH, "Q 弹强度", 0, 100),
     (OPACITY, "气泡不透明度", 35, 100),
     (FOCUS_MINUTES, "专注时长", 5, 180),
     (BREAK_MINUTES, "休息时长", 1, 60),
+    (FOCUS_REMINDER_MINUTES, "提前提醒", 1, 15),
     (FOLLOW_INTERVAL, "逗猫棒刷新间隔", 1, 100),
     (PEEK_VISIBLE, "露出宽度", 24, 180),
     (PEEK_TRIGGER, "恢复距离", 8, 240),
@@ -424,7 +454,10 @@ unsafe extern "system" fn window_proc(
             }
             WM_COMMAND
                 if wparam >> 16 == EN_CHANGE as usize
-                    && matches!((wparam & 0xffff) as i32, CUSTOM_LINES | CLICK_LINES) =>
+                    && matches!(
+                        (wparam & 0xffff) as i32,
+                        CUSTOM_LINES | CLICK_LINES | ACTION_QUERY
+                    ) =>
             {
                 PostMessageW(owner, FIELD_CHANGED, wparam & 0xffff, 0);
                 0
@@ -436,10 +469,44 @@ unsafe extern "system" fn window_proc(
                 PostMessageW(owner, FIELD_CHANGED, ACTION_SELECT as usize, 0);
                 0
             }
+            WM_COMMAND if wparam >> 16 == CBN_DROPDOWN as usize => {
+                let combo = lparam as HWND;
+                // Offset by two to represent both no selection (-1) and no open list (0).
+                let choice = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+                SetWindowLongPtrW(hwnd, DROPDOWN_SELECTION, choice + 2);
+                combo_popup::style(combo);
+                InvalidateRect(combo, ptr::null(), 0);
+                0
+            }
+            WM_COMMAND if wparam >> 16 == CBN_SELENDCANCEL as usize => {
+                let original = GetWindowLongPtrW(hwnd, DROPDOWN_SELECTION);
+                SetWindowLongPtrW(hwnd, DROPDOWN_SELECTION, -original.abs());
+                0
+            }
+            WM_COMMAND if wparam >> 16 == CBN_CLOSEUP as usize => {
+                let combo = lparam as HWND;
+                let original = SetWindowLongPtrW(hwnd, DROPDOWN_SELECTION, 0);
+                let choice = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+                let id = wparam & 0xffff;
+                if original < 0 {
+                    SendMessageW(combo, CB_SETCURSEL, (-original - 2) as usize, 0);
+                } else if original != 0
+                    && original != choice + 2
+                    && id as i32 != ACTION_TRIGGER
+                    && choice != CB_ERR as isize
+                {
+                    PostMessageW(owner, FIELD_CHANGED, id, choice);
+                }
+                InvalidateRect(combo, ptr::null(), 0);
+                0
+            }
             WM_COMMAND if wparam >> 16 == CBN_SELCHANGE as usize => {
                 let id = (wparam & 0xffff) as i32;
                 let choice = SendMessageW(lparam as HWND, CB_GETCURSEL, 0, 0);
-                if id != ACTION_TRIGGER && choice != CB_ERR as isize {
+                if GetWindowLongPtrW(hwnd, DROPDOWN_SELECTION) == 0
+                    && id != ACTION_TRIGGER
+                    && choice != CB_ERR as isize
+                {
                     PostMessageW(owner, FIELD_CHANGED, id as usize, choice);
                 }
                 0
@@ -465,14 +532,52 @@ unsafe extern "system" fn window_proc(
         }
     }
 }
+
+fn combo_fields() -> impl Iterator<Item = i32> {
+    WANDER_COMBOS
+        .iter()
+        .chain(OTHER_COMBOS.iter())
+        .map(|(id, _)| *id)
+        .chain([ACTION_TRIGGER, ACTION_NEXT, ACTION_FILTER])
+        .chain(HOTKEY_FIELDS)
+}
+
+/// The catalog values an action-library row was built from.
+struct ActionRow {
+    label: String,
+    imported: bool,
+    segments: usize,
+    trigger: Trigger,
+}
+
+/// Raw, not-yet-applied editor values for one action. Text fields keep the
+/// user's exact input, including empty and invalid numbers.
+#[derive(Clone)]
+struct ActionDraft {
+    label: String,
+    foot_x: String,
+    foot_y: String,
+    scale: String,
+    weight: String,
+    trigger: Option<usize>,
+    no_mirror: bool,
+    successor: Option<String>,
+}
+
 pub struct Panel {
     pub hwnd: HWND,
     pub(super) preview: Box<RefCell<Preview>>,
     action_busy: Cell<bool>,
+    action_rows: RefCell<Vec<ActionRow>>,
     thumbnails: Box<thumbnails::Thumbnails>,
     action_imported: Cell<(bool, bool)>,
+    action_successors: RefCell<Vec<Option<String>>>,
+    action_drafts: RefCell<Vec<(String, ActionDraft)>>,
+    action_clips: RefCell<Vec<usize>>,
+    seam_ready: Cell<bool>,
     preview_playing: Cell<bool>,
     preview_seconds: Cell<u64>,
+    preview_modes: Cell<(bool, bool)>,
     fonts: RefCell<[Font; 6]>,
     layout_shape: Cell<Option<(u32, i32, i32, bool, bool)>>,
     focus_display: Cell<Option<(focus::Phase, bool, u64)>>,
@@ -480,6 +585,12 @@ pub struct Panel {
 }
 
 impl Panel {
+    pub(super) fn set_profile_busy(&self, busy: bool) {
+        for id in [BACKUP_EXPORT, BACKUP_RESTORE] {
+            unsafe { EnableWindow(self.item(id), i32::from(!busy)) };
+        }
+    }
+
     pub(super) fn refresh_system(&self, enabled: bool, available: bool, status: &str) {
         unsafe {
             SendMessageW(
@@ -548,9 +659,15 @@ impl Panel {
             preview: Box::default(),
             thumbnails,
             action_busy: Cell::default(),
+            action_rows: RefCell::default(),
+            action_clips: RefCell::default(),
             action_imported: Cell::default(),
+            action_successors: RefCell::default(),
+            action_drafts: RefCell::default(),
+            seam_ready: Cell::default(),
             preview_playing: Cell::default(),
             preview_seconds: Cell::default(),
+            preview_modes: Cell::default(),
             fonts: RefCell::default(),
             layout_shape: Cell::default(),
             _rounded_paint: rounded_paint,
@@ -569,10 +686,10 @@ impl Panel {
             )?;
         }
         for (id, title) in pages::LABELS {
-            let style = if matches!(id, pages::ACTION_PREVIEW_NAME | pages::ACTION_FOOTER) {
-                SS_RIGHT
-            } else {
-                SS_NOPREFIX
+            let style = match id {
+                pages::ACTION_PREVIEW_NAME => SS_RIGHT | SS_ENDELLIPSIS,
+                pages::ACTION_FOOTER => SS_RIGHT,
+                _ => SS_NOPREFIX,
             };
             panel.control(instance, "STATIC", title, id, style)?;
         }
@@ -583,6 +700,14 @@ impl Panel {
         for id in FOCUS_BUTTONS {
             panel.control(instance, "BUTTON", "", id, WS_TABSTOP)?;
         }
+        panel.control(
+            instance,
+            "BUTTON",
+            "保存当前时长",
+            FOCUS_SAVE_PRESET,
+            WS_TABSTOP,
+        )?;
+        panel.control(instance, "STATIC", "", FOCUS_PRESET_STATUS, SS_NOPREFIX)?;
         panel.control(instance, "STATIC", "", SYSTEM_STATUS, 0)?;
         panel.control(
             instance,
@@ -591,6 +716,39 @@ impl Panel {
             LAUNCH_AT_LOGIN,
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         )?;
+        panel.control(
+            instance,
+            "BUTTON",
+            "静默模式",
+            QUIET,
+            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        )?;
+        for (id, title) in [
+            (BACKUP_EXPORT, "备份配置"),
+            (BACKUP_RESTORE, "恢复配置"),
+            (DIAGNOSTICS_EXPORT, "导出诊断"),
+        ] {
+            panel.control(instance, "BUTTON", title, id, WS_TABSTOP)?;
+        }
+        panel.control(instance, "STATIC", "", HOTKEY_STATUS, SS_NOPREFIX)?;
+        for (id, title) in HOTKEY_FIELDS.into_iter().zip(crate::hotkeys::LABELS) {
+            panel.control(instance, "STATIC", title, id + 100, SS_NOPREFIX)?;
+            let combo = panel.control(
+                instance,
+                "COMBOBOX",
+                "",
+                id,
+                WS_TABSTOP
+                    | CBS_DROPDOWNLIST as u32
+                    | CBS_OWNERDRAWFIXED as u32
+                    | CBS_HASSTRINGS as u32
+                    | WS_VSCROLL,
+            )?;
+            add_combo_text(combo, "停用");
+            for key in 1..=11 {
+                add_combo_text(combo, &format!("Ctrl + Alt + F{key}"));
+            }
+        }
         let view = panel.control(instance, "STATIC", "", pages::PREVIEW, SS_OWNERDRAW)?;
         unsafe {
             SetWindowLongPtrW(
@@ -608,7 +766,7 @@ impl Panel {
                 "msctls_trackbar32",
                 "",
                 id,
-                WS_TABSTOP | TBS_NOTICKS,
+                WS_TABSTOP | TBS_NOTICKS | TBS_FIXEDLENGTH,
             )?;
             unsafe {
                 SendMessageW(slider, TBM_SETRANGEMIN, 0, min as isize);
@@ -681,6 +839,7 @@ impl Panel {
                         add(&format!("{seconds} 秒"));
                     }
                 }),
+                FOCUS_PRESET => {}
                 _ => unreachable!(),
             }
         }
@@ -695,6 +854,7 @@ impl Panel {
         panel.control(instance, "BUTTON", "", THEME, WS_TABSTOP)?;
         panel.set_theme(settings.settings_studio)?;
         panel.refresh(settings, allow_size);
+        panel.populate_focus_presets(settings, "");
         panel.set_line_count(CUSTOM_LINES, settings.custom_lines.len(), 0);
         panel.set_line_count(CLICK_LINES, settings.press_squash_lines.len(), 0);
         pages::show(hwnd, pages::WELCOME);
@@ -739,14 +899,22 @@ impl Panel {
             return Err(io::Error::last_os_error());
         }
         let combo = class == "COMBOBOX";
-        let checkbox = class == "BUTTON" && style & BS_TYPEMASK as u32 == BS_AUTOCHECKBOX as u32;
-        if combo || checkbox {
+        let kind = style & BS_TYPEMASK as u32;
+        let check = class == "BUTTON"
+            && [BS_AUTOCHECKBOX as u32, BS_AUTORADIOBUTTON as u32].contains(&kind);
+        if combo || class == "BUTTON" || class == "msctls_trackbar32" {
             if unsafe {
                 SetWindowSubclass(
                     hwnd,
                     Some(chrome::control_proc),
                     id as usize,
-                    usize::from(combo),
+                    if combo {
+                        1
+                    } else if check {
+                        0
+                    } else {
+                        2
+                    },
                 )
             } == 0
             {
@@ -813,6 +981,26 @@ impl Panel {
         for (_, label) in ACTION_TRIGGERS {
             add_combo_text(trigger, label);
         }
+        self.control(instance, "COMBOBOX", "", ACTION_NEXT, combo_style)?;
+        self.control(
+            instance,
+            "STATIC",
+            search_accessibility::NAME,
+            ACTION_QUERY_LABEL,
+            SS_NOPREFIX,
+        )?;
+        self.control(
+            instance,
+            "EDIT",
+            "",
+            ACTION_QUERY,
+            WS_TABSTOP | ES_AUTOHSCROLL as u32,
+        )?;
+        let filter = self.control(instance, "COMBOBOX", "", ACTION_FILTER, combo_style)?;
+        for filter_type in crate::action_library::FILTERS {
+            add_combo_text(filter, filter_type.label());
+        }
+        unsafe { SendMessageW(filter, CB_SETCURSEL, 0, 0) };
         self.control(
             instance,
             "BUTTON",
@@ -827,13 +1015,24 @@ impl Panel {
             (ACTION_PAGE_IMPORT, "导入视频"),
             (ACTION_PACK_IN, "导入动作包"),
             (ACTION_PACK_OUT, "导出动作包"),
+            (ACTION_GROUP, "整组预览"),
+            (ACTION_SEAM, "接缝对比"),
+            (ACTION_SEAM_PREV, "上一帧"),
+            (ACTION_SEAM_NEXT, "下一帧"),
+            (ACTION_FAVORITE, "收藏"),
         ] {
             self.control(instance, "BUTTON", label, id, WS_TABSTOP)?;
         }
         for (id, label) in ACTION_BACKGROUNDS {
-            let button = self.control(instance, "BUTTON", label, id, WS_TABSTOP)?;
+            let style = BS_AUTORADIOBUTTON as u32
+                | if id == ACTION_BG {
+                    WS_GROUP | WS_TABSTOP
+                } else {
+                    0
+                };
+            let button = self.control(instance, "BUTTON", label, id, style)?;
             if id == ACTION_BG {
-                unsafe { SetWindowLongPtrW(button, GWLP_USERDATA, 1) };
+                unsafe { SendMessageW(button, BM_SETCHECK, 1, 0) };
             }
         }
         self.control(
@@ -841,10 +1040,105 @@ impl Panel {
             "BUTTON",
             "待机参考",
             ACTION_REFERENCE,
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            WS_GROUP | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         )?;
         self.action_busy(false);
         Ok(())
+    }
+
+    pub(super) fn action_query(&self) -> String {
+        self.text(ACTION_QUERY)
+    }
+
+    pub(super) fn action_filter(&self) -> crate::action_library::Filter {
+        crate::action_library::Filter::from_index(self.combo_index(ACTION_FILTER).unwrap_or(0))
+    }
+
+    pub(super) fn set_library_clips(&self, clips: Vec<usize>) {
+        let mut old = self.action_clips.borrow_mut();
+        if *old != clips {
+            *old = clips;
+            unsafe { InvalidateRect(self.item(ACTION_SELECT), ptr::null(), 0) };
+        }
+    }
+
+    pub(super) fn action_clip(&self, row: usize) -> Option<usize> {
+        self.action_clips.borrow().get(row).copied()
+    }
+
+    pub(super) fn set_action_favorite(&self, favorite: bool) {
+        let label = if favorite { "取消收藏" } else { "收藏" };
+        let button = self.item(ACTION_FAVORITE);
+        unsafe {
+            SetWindowTextW(button, window::wide(label).as_ptr());
+            InvalidateRect(button, ptr::null(), 0);
+        }
+    }
+
+    pub(super) fn schedule_thumbnails(&self, worker: &crate::video::Worker) {
+        if !self.showing_actions() || unsafe { IsIconic(self.hwnd) } != 0 {
+            return;
+        }
+        let list = self.item(ACTION_SELECT);
+        let range = unsafe {
+            let count = SendMessageW(list, LB_GETCOUNT, 0, 0).max(0) as usize;
+            let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+            let height = SendMessageW(list, LB_GETITEMHEIGHT, 0, 0).max(1) as u32;
+            let mut rc = RECT::default();
+            GetClientRect(list, &mut rc);
+            top..count.min(top + (rc.bottom.max(0) as u32).div_ceil(height) as usize)
+        };
+        for path in self.thumbnails.visible_requests(range) {
+            if !worker.thumbnail(path.clone()) {
+                eprintln!("缩略图解码线程已停止");
+                self.thumbnails.mark_failed(&path);
+            }
+        }
+    }
+
+    pub(super) fn store_library_thumbnail(
+        &self,
+        path: &std::path::Path,
+        result: Result<crate::video::ClipThumbnail, String>,
+    ) {
+        match result {
+            Ok(thumb)
+                if self.thumbnails.store(
+                    path,
+                    thumb.frame.canvas,
+                    &thumb.frame.pixels,
+                    thumb.size,
+                    thumb.duration,
+                ) =>
+            {
+                unsafe { InvalidateRect(self.item(ACTION_SELECT), ptr::null(), 0) };
+            }
+            Ok(_) => self.thumbnails.mark_failed(path),
+            Err(error) => {
+                eprintln!("无法解码动作缩略图：{error}");
+                self.thumbnails.mark_failed(path);
+            }
+        }
+    }
+
+    pub(super) fn set_action_details(&self, action: Option<&crate::motion::Action>) {
+        let details = action.map(|action| {
+            let path = &action.source.path;
+            crate::action_library::format_clip(
+                self.thumbnails.size(path).unwrap_or(action.source.canvas),
+                self.thumbnails.duration(path),
+            )
+        });
+        unsafe {
+            SetWindowTextW(
+                self.item(pages::ACTION_PREVIEW_NAME),
+                window::wide(details.as_deref().unwrap_or("")).as_ptr(),
+            );
+        }
+    }
+
+    pub(super) fn action_editor_id(&self) -> String {
+        self.text(ACTION_ID)
     }
 
     pub fn action_index(&self) -> Option<usize> {
@@ -856,38 +1150,58 @@ impl Panel {
         actions: &[(&crate::motion::Action, usize)],
         selected: Option<usize>,
         preserve_editor: bool,
+        has_imported: bool,
     ) {
         let list = self.item(ACTION_SELECT);
-        unsafe { SendMessageW(list, LB_RESETCONTENT, 0, 0) };
-        for &(action, segments) in actions {
-            let detail = match (action.imported, segments) {
-                (true, _) => "导入动作".to_owned(),
-                (false, 1) => "内置动作".to_owned(),
-                (false, 3) => "内置·三段接力".to_owned(),
-                (false, count) => format!("内置·{count}段接力"),
-            };
-            let label = window::wide(&format!("{}\n{detail}", action.label));
-            unsafe {
-                let item = SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as isize);
-                if item >= 0 {
-                    SendMessageW(
-                        list,
-                        LB_SETITEMDATA,
-                        item as usize,
-                        thumbnail(action) as isize,
-                    );
-                }
+        self.thumbnails.sync_actions(actions);
+        self.sync_action_rows(list, actions, selected);
+        let action = selected.map(|index| actions[index].0);
+        self.show_action(action, has_imported, preserve_editor);
+    }
+
+    /// Moves the action selection and reloads the editor's target without
+    /// touching the list rows or their scroll position.
+    pub(super) fn select_action(
+        &self,
+        action: Option<&crate::motion::Action>,
+        selected: Option<usize>,
+        preserve_editor: bool,
+    ) {
+        select_action_row(self.item(ACTION_SELECT), selected);
+        let (_, has_imported) = self.action_imported.get();
+        self.show_action(action, has_imported, preserve_editor);
+    }
+
+    fn show_action(
+        &self,
+        action: Option<&crate::motion::Action>,
+        has_imported: bool,
+        preserve_editor: bool,
+    ) {
+        self.preview.borrow_mut().set_poster(action.map(thumbnail));
+        self.action_imported
+            .set((action.is_some_and(|action| action.imported), has_imported));
+        let id = action.map(|action| action.id.as_str());
+        let current_id = self.text(ACTION_ID);
+        let same_target = id.is_some_and(|id| current_id == id);
+        if preserve_editor && same_target {
+            self.action_busy(self.action_busy.get());
+            return;
+        }
+        if !current_id.is_empty() && !same_target {
+            self.capture_action_draft(&current_id);
+        }
+        if same_target {
+            if let Some(id) = id {
+                self.action_drafts
+                    .borrow_mut()
+                    .retain(|(draft_id, _)| draft_id.as_str() != id);
             }
         }
-        unsafe { SendMessageW(list, LB_SETCURSEL, selected.unwrap_or(usize::MAX), 0) };
-        let action = selected.map(|index| actions[index].0);
-        self.preview.borrow_mut().set_poster(action.map(thumbnail));
-        self.action_imported.set((
-            action.is_some_and(|action| action.imported),
-            actions.iter().any(|(action, _)| action.imported),
-        ));
-        let id = action.map(|action| action.id.as_str());
-        if preserve_editor && id.is_some_and(|id| self.text(ACTION_ID) == id) {
+        let draft = id.and_then(|id| self.action_draft(id));
+        if let (Some(id), Some(draft)) = (id, draft) {
+            unsafe { SetWindowTextW(self.item(ACTION_ID), window::wide(id).as_ptr()) };
+            self.restore_action_draft(&draft);
             self.action_busy(self.action_busy.get());
             return;
         }
@@ -912,19 +1226,11 @@ impl Panel {
         unsafe {
             for (field, value) in [
                 (ACTION_ID, id),
-                (
-                    pages::ACTION_PREVIEW_NAME,
-                    action.map(|action| action.label.as_str()),
-                ),
                 (ACTION_LABEL, label),
                 (ACTION_FOOT_X, foot_x.as_deref()),
                 (ACTION_FOOT_Y, foot_y.as_deref()),
                 (ACTION_SCALE, scale.as_deref()),
                 (ACTION_WEIGHT, weight.as_deref()),
-                (
-                    ACTION_NEXT,
-                    options.and_then(|options| options.next.as_deref()),
-                ),
             ] {
                 SetWindowTextW(self.item(field), window::wide(value.unwrap_or("")).as_ptr());
             }
@@ -942,6 +1248,199 @@ impl Panel {
             );
         }
         self.action_busy(self.action_busy.get());
+    }
+
+    /// Mirrors the catalog into the owner-draw list box. A pure selection change
+    /// touches no rows; a renamed row is replaced at its index; only a changed
+    /// row count resets the content. The scroll offset survives a rebuild unless
+    /// the selected row would be left off the visible page.
+    fn sync_action_rows(
+        &self,
+        list: HWND,
+        actions: &[(&crate::motion::Action, usize)],
+        selected: Option<usize>,
+    ) {
+        let count = unsafe { SendMessageW(list, LB_GETCOUNT, 0, 0) }.max(0) as usize;
+        let cached_len = self.action_rows.borrow().len();
+        if count == actions.len() && cached_len == actions.len() {
+            let mut cached = self.action_rows.borrow_mut();
+            let mut changed = false;
+            for (index, &(action, segments)) in actions.iter().enumerate() {
+                let old = &cached[index];
+                let relabel = old.label != action.label
+                    || old.imported != action.imported
+                    || old.segments != segments
+                    || old.trigger != action.options.trigger;
+                if !relabel {
+                    continue;
+                }
+                changed = true;
+                replace_action_row(list, index, &action_label(action, segments));
+                let old = &mut cached[index];
+                old.label = action.label.clone();
+                old.imported = action.imported;
+                old.segments = segments;
+                old.trigger = action.options.trigger;
+            }
+            drop(cached);
+            if changed {
+                unsafe { InvalidateRect(list, ptr::null(), 0) };
+            }
+            select_action_row(list, selected);
+            return;
+        }
+        unsafe {
+            let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+            SendMessageW(list, LB_RESETCONTENT, 0, 0);
+            for &(action, segments) in actions {
+                let label = window::wide(&action_label(action, segments));
+                SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as isize);
+            }
+            SendMessageW(list, LB_SETCURSEL, selected.unwrap_or(usize::MAX), 0);
+            let mut area = RECT::default();
+            GetClientRect(list, &mut area);
+            let height = SendMessageW(list, LB_GETITEMHEIGHT, 0, 0).max(1) as i32;
+            let visible = ((area.bottom - area.top) / height).max(1) as usize;
+            SendMessageW(
+                list,
+                LB_SETTOPINDEX,
+                restored_top(top, selected, actions.len(), visible),
+                0,
+            );
+        }
+        *self.action_rows.borrow_mut() = actions
+            .iter()
+            .map(|&(action, segments)| ActionRow {
+                label: action.label.clone(),
+                imported: action.imported,
+                segments,
+                trigger: action.options.trigger,
+            })
+            .collect();
+    }
+
+    pub(super) fn set_action_successors(
+        &self,
+        choices: &[(Option<String>, String)],
+        selected: Option<&str>,
+    ) {
+        let combo = self.item(ACTION_NEXT);
+        let mut ids = self.action_successors.borrow_mut();
+        ids.clear();
+        unsafe { SendMessageW(combo, CB_RESETCONTENT, 0, 0) };
+        for (id, label) in choices {
+            add_combo_text(combo, label);
+            ids.push(id.clone());
+        }
+        let row = ids
+            .iter()
+            .position(|id| id.as_deref() == selected)
+            .unwrap_or(0);
+        unsafe { SendMessageW(combo, CB_SETCURSEL, row, 0) };
+    }
+
+    pub(super) fn action_successor(&self) -> Option<String> {
+        let row = self.combo_index(ACTION_NEXT)?;
+        self.action_successors.borrow()[row].clone()
+    }
+
+    fn action_draft(&self, id: &str) -> Option<ActionDraft> {
+        self.action_drafts
+            .borrow()
+            .iter()
+            .find(|entry| entry.0.as_str() == id)
+            .map(|(_, draft)| draft.clone())
+    }
+
+    fn editor_draft(&self) -> ActionDraft {
+        ActionDraft {
+            label: self.text(ACTION_LABEL),
+            foot_x: self.text(ACTION_FOOT_X),
+            foot_y: self.text(ACTION_FOOT_Y),
+            scale: self.text(ACTION_SCALE),
+            weight: self.text(ACTION_WEIGHT),
+            trigger: self.combo_index(ACTION_TRIGGER),
+            no_mirror: unsafe { SendMessageW(self.item(ACTION_NO_MIRROR), BM_GETCHECK, 0, 0) != 0 },
+            successor: self.action_successor(),
+        }
+    }
+
+    fn capture_action_draft(&self, id: &str) {
+        let draft = self.editor_draft();
+        let mut drafts = self.action_drafts.borrow_mut();
+        if let Some(index) = drafts.iter().position(|entry| entry.0.as_str() == id) {
+            drafts[index].1 = draft;
+        } else {
+            drafts.push((id.to_owned(), draft));
+        }
+    }
+
+    /// Restores a captured draft. The successor picker still holds the previous
+    /// action's choices, so its row is only advisory; the owner rebuilds it.
+    fn restore_action_draft(&self, draft: &ActionDraft) {
+        unsafe {
+            for (field, value) in [
+                (ACTION_LABEL, draft.label.as_str()),
+                (ACTION_FOOT_X, draft.foot_x.as_str()),
+                (ACTION_FOOT_Y, draft.foot_y.as_str()),
+                (ACTION_SCALE, draft.scale.as_str()),
+                (ACTION_WEIGHT, draft.weight.as_str()),
+            ] {
+                SetWindowTextW(self.item(field), window::wide(value).as_ptr());
+            }
+            SendMessageW(
+                self.item(ACTION_TRIGGER),
+                CB_SETCURSEL,
+                draft.trigger.unwrap_or(usize::MAX),
+                0,
+            );
+            SendMessageW(
+                self.item(ACTION_NO_MIRROR),
+                BM_SETCHECK,
+                usize::from(draft.no_mirror),
+                0,
+            );
+        }
+        let row = self
+            .action_successors
+            .borrow()
+            .iter()
+            .position(|next| next.as_deref() == draft.successor.as_deref());
+        unsafe {
+            SendMessageW(
+                self.item(ACTION_NEXT),
+                CB_SETCURSEL,
+                row.unwrap_or(usize::MAX),
+                0,
+            );
+        }
+    }
+
+    pub fn discard_action_draft(&self, id: &str) {
+        self.action_drafts
+            .borrow_mut()
+            .retain(|(draft_id, _)| draft_id.as_str() != id);
+    }
+
+    pub fn draft_action_successor(&self, id: &str) -> Option<Option<String>> {
+        self.action_drafts
+            .borrow()
+            .iter()
+            .find(|entry| entry.0.as_str() == id)
+            .map(|(_, draft)| draft.successor.clone())
+    }
+
+    pub(super) fn set_seam_nav_enabled(&self, ready: bool) {
+        self.seam_ready.set(ready);
+        self.apply_seam_navigation();
+    }
+
+    fn apply_seam_navigation(&self) {
+        let enabled =
+            self.seam_ready.get() && !self.action_busy.get() && self.action_index().is_some();
+        for id in [ACTION_SEAM_PREV, ACTION_SEAM_NEXT] {
+            unsafe { EnableWindow(self.item(id), i32::from(enabled)) };
+        }
     }
 
     pub fn action_options(&self) -> Result<ActionOptions, String> {
@@ -972,7 +1471,7 @@ impl Panel {
             weight: parse(&self.text(ACTION_WEIGHT), "权重")?,
             no_mirror: unsafe { SendMessageW(self.item(ACTION_NO_MIRROR), BM_GETCHECK, 0, 0) != 0 },
             trigger: ACTION_TRIGGERS[trigger].0,
-            next: optional_text(ACTION_NEXT),
+            next: self.action_successor(),
         };
         options.validate()?;
         Ok(options)
@@ -981,7 +1480,7 @@ impl Panel {
     pub fn action_preview_style(&self) -> (u8, bool) {
         let bg = ACTION_BACKGROUNDS
             .iter()
-            .position(|(id, _)| unsafe { GetWindowLongPtrW(self.item(*id), GWLP_USERDATA) != 0 })
+            .position(|(id, _)| unsafe { SendMessageW(self.item(*id), BM_GETCHECK, 0, 0) != 0 })
             .expect("one preview background is selected") as u8;
         let reference =
             unsafe { SendMessageW(self.item(ACTION_REFERENCE), BM_GETCHECK, 0, 0) != 0 };
@@ -990,11 +1489,7 @@ impl Panel {
 
     pub(super) fn select_action_background(&self, selected: i32) {
         for (id, _) in ACTION_BACKGROUNDS {
-            let button = self.item(id);
-            unsafe {
-                SetWindowLongPtrW(button, GWLP_USERDATA, isize::from(id == selected));
-                InvalidateRect(button, ptr::null(), 0);
-            }
+            unsafe { SendMessageW(self.item(id), BM_SETCHECK, usize::from(id == selected), 0) };
         }
     }
 
@@ -1031,6 +1526,10 @@ impl Panel {
                 EnableWindow(self.item(id), i32::from(!busy));
             }
             EnableWindow(self.item(ACTION_SELECT), i32::from(!busy && has_actions));
+            for id in [ACTION_QUERY, ACTION_FILTER] {
+                EnableWindow(self.item(id), i32::from(!busy));
+            }
+            EnableWindow(self.item(ACTION_FAVORITE), i32::from(editable));
             EnableWindow(self.item(ACTION_PACK_OUT), i32::from(!busy && has_imported));
             EnableWindow(
                 self.item(ACTION_REMOVE),
@@ -1044,6 +1543,7 @@ impl Panel {
                 EnableWindow(self.item(id), i32::from(editable));
             }
         }
+        self.apply_seam_navigation();
     }
 
     fn combo_index(&self, id: i32) -> Option<usize> {
@@ -1146,6 +1646,34 @@ impl Panel {
                 _ => fonts[0].0,
             };
             SendMessageW(item, WM_SETFONT, font as usize, 0);
+            if chrome::is_slider(id) {
+                SendMessageW(item, TBM_SETTHUMBLENGTH, physical(18, dpi) as usize, 0);
+            } else if combo_fields().any(|combo| combo == id) {
+                SendMessageW(
+                    item,
+                    CB_SETITEMHEIGHT,
+                    0,
+                    physical(COMBO_ROW_HEIGHT, dpi) as isize,
+                );
+                if matches!(id, ACTION_TRIGGER | ACTION_NEXT | ACTION_FILTER) {
+                    // An owner-drawn dropdown sizes its closed face from the selection item.
+                    // The popup rows use their own height (index 0 above).
+                    let mut client = RECT::default();
+                    GetClientRect(item, &mut client);
+                    let old = SendMessageW(item, CB_GETITEMHEIGHT, usize::MAX, 0) as i32;
+                    let padding = client.bottom - old;
+                    let face = physical(y + FIELD_HEIGHT, dpi) - physical(y, dpi);
+                    SendMessageW(
+                        item,
+                        CB_SETITEMHEIGHT,
+                        usize::MAX,
+                        (face - padding).max(1) as isize,
+                    );
+                }
+                if id == ACTION_FILTER {
+                    SendMessageW(item, CB_SETDROPPEDWIDTH, physical(118, dpi) as usize, 0);
+                }
+            }
             if pages::NAV.contains(&id)
                 || matches!(
                     id,
@@ -1171,24 +1699,26 @@ impl Panel {
         });
         drop(old_fonts);
         if actions {
-            self.size_action_list(dpi, height);
+            self.size_action_list(dpi, width);
         }
         self.layout_shape.set(Some(shape));
         self.preview.borrow_mut().invalidate_style();
         Ok(true)
     }
 
-    fn size_action_list(&self, dpi: u32, height: i32) {
+    fn size_action_list(&self, dpi: u32, width: i32) {
         let list = self.item(ACTION_SELECT);
         unsafe {
+            let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0);
             SendMessageW(
                 list,
                 LB_SETITEMHEIGHT,
                 0,
-                physical(if height >= 460 { 47 } else { 39 }, dpi) as isize,
+                physical(pages::action_row_height(width), dpi) as isize,
             );
             let selected = SendMessageW(list, LB_GETCURSEL, 0, 0);
             SendMessageW(list, LB_SETCURSEL, selected as usize, 0);
+            SendMessageW(list, LB_SETTOPINDEX, top.max(0) as usize, 0);
         }
     }
 
@@ -1252,6 +1782,33 @@ impl Panel {
             unsafe { SetWindowTextW(self.item(ACTION_PREVIEW), window::wide(caption).as_ptr()) };
         }
         if self.showing_actions() {
+            let modes = (preview.action_group_playing(), preview.seam_active());
+            if self.preview_modes.replace(modes) != modes {
+                for (id, caption) in [
+                    (
+                        ACTION_GROUP,
+                        if modes.0 {
+                            "停止整组"
+                        } else {
+                            "整组预览"
+                        },
+                    ),
+                    (
+                        ACTION_SEAM,
+                        if modes.1 {
+                            "停止对比"
+                        } else {
+                            "接缝对比"
+                        },
+                    ),
+                ] {
+                    let button = self.item(id);
+                    unsafe {
+                        SetWindowTextW(button, window::wide(caption).as_ptr());
+                        InvalidateRect(button, ptr::null(), 0);
+                    }
+                }
+            }
             let (elapsed, total) = preview.action_progress().unwrap_or_default();
             let progress = total.filter(|total| !total.is_zero()).map_or(0, |total| {
                 (elapsed.as_nanos() * 1000 / total.as_nanos()).min(1000) as isize
@@ -1289,11 +1846,7 @@ impl Panel {
     }
 
     fn open_dropdown(&self) -> Option<HWND> {
-        WANDER_COMBOS
-            .iter()
-            .chain(OTHER_COMBOS.iter())
-            .map(|(id, _)| *id)
-            .chain([ACTION_TRIGGER])
+        combo_fields()
             .map(|id| self.item(id))
             .find(|combo| unsafe { SendMessageW(*combo, CB_GETDROPPEDSTATE, 0, 0) != 0 })
     }
@@ -1304,14 +1857,26 @@ impl Panel {
             if message.message == WM_KEYDOWN {
                 if message.wParam == VK_ESCAPE as usize {
                     if let Some(combo) = self.open_dropdown() {
-                        if message.hwnd == combo || IsChild(combo, message.hwnd) != 0 {
-                            return false;
-                        }
-                        SendMessageW(combo, WM_KEYDOWN, message.wParam, message.lParam);
+                        let original = GetWindowLongPtrW(self.hwnd, DROPDOWN_SELECTION);
+                        SetWindowLongPtrW(self.hwnd, DROPDOWN_SELECTION, -original.abs());
+                        SendMessageW(combo, CB_SHOWDROPDOWN, 0, 0);
                         return true;
                     }
                 }
                 if inside {
+                    if message.wParam == VK_RETURN as usize {
+                        let control = message.hwnd;
+                        let id = GetDlgCtrlID(control);
+                        if combo_fields().any(|combo| combo == id)
+                            && SendMessageW(control, CB_GETDROPPEDSTATE, 0, 0) == 0
+                        {
+                            SendMessageW(control, CB_SHOWDROPDOWN, 1, 0);
+                            return true;
+                        }
+                        if id == ACTION_SELECT || id == ACTION_QUERY || ACTION_EDITS.contains(&id) {
+                            return true;
+                        }
+                    }
                     if message.wParam == VK_ESCAPE as usize {
                         PostMessageW(self.hwnd, WM_CLOSE, 0, 0);
                         return true;
@@ -1326,202 +1891,197 @@ impl Panel {
         }
     }
 
+    pub(super) fn refresh_focus_presets(&self, settings: &Settings, status: &str) {
+        self.populate_focus_presets(settings, status);
+        for id in [FOCUS_MINUTES, BREAK_MINUTES] {
+            self.set_slider(settings, true, id);
+        }
+    }
+
+    fn populate_focus_presets(&self, settings: &Settings, status: &str) {
+        let combo = self.item(FOCUS_PRESET);
+        unsafe { SendMessageW(combo, CB_RESETCONTENT, 0, 0) };
+        for preset in &settings.focus_presets {
+            add_combo_text(combo, &preset.label());
+        }
+        unsafe {
+            SendMessageW(combo, CB_SETCURSEL, settings.focus_preset, 0);
+            SetWindowTextW(
+                self.item(FOCUS_SAVE_PRESET),
+                window::wide(crate::focus_presets::save_label(&settings.focus_presets)).as_ptr(),
+            );
+            SetWindowTextW(
+                self.item(FOCUS_PRESET_STATUS),
+                window::wide(status).as_ptr(),
+            );
+        }
+    }
+
     pub fn refresh(&self, settings: &Settings, allow_size: bool) {
         self.preview.borrow_mut().invalidate_style();
         self.refresh_materials(settings);
-        let percent = |value: f64| (value * 100.).round() as i32;
-        for (id, value) in [
-            (SCALE, percent(settings.scale)),
-            (SQUASH, settings.squash_strength.round() as i32),
-            (OPACITY, percent(settings.speech_opacity)),
-            (
-                FOCUS_MINUTES,
-                settings.focus_duration_minutes.round() as i32,
-            ),
-            (
-                BREAK_MINUTES,
-                settings.break_duration_minutes.round() as i32,
-            ),
-            (
-                FOLLOW_INTERVAL,
-                settings.follow_mouse_interval_ms.round() as i32,
-            ),
-            (PEEK_VISIBLE, settings.peek_visible_pixels.round() as i32),
-            (PEEK_TRIGGER, settings.peek_trigger_distance.round() as i32),
-            (
-                PROXIMITY_RADIUS,
-                settings.proximity_reaction_distance.round() as i32,
-            ),
-            (
-                PROXIMITY_AMPLITUDE,
-                settings.proximity_reaction_amplitude.round() as i32,
-            ),
-            (IDLE_DELAY, settings.idle_delay_seconds.round() as i32),
-            (SLEEP_DELAY, settings.sleep_delay_seconds.round() as i32),
-            (PRESS_SQUASH_COUNT, settings.press_squash_count as i32),
-            (PRESS_WOBBLE_COUNT, settings.press_wobble_count as i32),
-            (PRESS_SQUASH_SPEED, percent(settings.press_squash_speed)),
-            (PRESS_WOBBLE_SPEED, percent(settings.press_wobble_speed)),
-            (PRESS_COMBO_SPEED, percent(settings.press_combo_speed)),
-            (SNAP_DISTANCE, settings.edge_snap_distance.round() as i32),
-            (
-                SPEECH_INTERVAL,
-                settings.speech_interval_minutes.round() as i32,
-            ),
-            (SPEECH_WIDTH, settings.speech_width.round() as i32),
-            (SPEECH_HEIGHT, settings.speech_height.round() as i32),
-            (SPEECH_X, settings.speech_text_x.round() as i32),
-            (SPEECH_Y, settings.speech_text_y.round() as i32),
-        ] {
-            let value = slider_value(id, value);
-            let label = if id == SCALE && !allow_size {
-                "固定像素".to_owned()
-            } else if matches!(id, FOCUS_MINUTES | BREAK_MINUTES | SPEECH_INTERVAL) {
-                format!("{value} 分钟")
-            } else if id == FOLLOW_INTERVAL {
-                format!("{value} ms")
-            } else if matches!(id, IDLE_DELAY | SLEEP_DELAY) {
-                format!("{value} 秒")
-            } else if matches!(
-                id,
-                PEEK_VISIBLE
-                    | PEEK_TRIGGER
-                    | PROXIMITY_RADIUS
-                    | SNAP_DISTANCE
-                    | SPEECH_WIDTH
-                    | SPEECH_HEIGHT
-                    | SPEECH_X
-                    | SPEECH_Y
-            ) {
-                format!("{value} px")
-            } else if matches!(id, PRESS_SQUASH_COUNT | PRESS_WOBBLE_COUNT) {
-                format!("{value} 次")
-            } else if matches!(
-                id,
-                PRESS_SQUASH_SPEED | PRESS_WOBBLE_SPEED | PRESS_COMBO_SPEED
-            ) {
-                format!("{:.2}×", f64::from(value) / 100.)
-            } else {
-                format!("{value}%")
-            };
-            unsafe {
-                if SendMessageW(self.item(id), TBM_GETPOS, 0, 0) != value as isize {
-                    SendMessageW(self.item(id), TBM_SETPOS, 1, value as isize);
-                }
-                SetWindowTextW(self.item(id + 200), window::wide(&label).as_ptr());
-            }
+        for (id, ..) in SLIDERS {
+            self.set_slider(settings, allow_size, id);
         }
-        for (id, on) in [
-            (SIZE_LOCK, settings.pet_size_locked),
-            (MIRROR, settings.mirrored),
-            (TURN, settings.mirror_on_move),
-            (HIDE_GEAR, settings.settings_button_hidden),
-            (SPEECH, settings.speech_enabled),
-            (KEEP_SPEECH, settings.speech_always_visible),
-            (SPEECH_SIZE_LOCK, settings.speech_size_locked),
-            (SPEECH_FOLLOW, settings.speech_follow_pet),
-            (SPEECH_POSITION_LOCK, settings.speech_position_locked),
-            (SNAP, settings.edge_snap_enabled),
-            (PIN, settings.bottom_pinned),
-            (THROUGH, settings.click_through),
-            (FOLLOW, settings.follow_mouse),
-            (PEEK, settings.auto_peek_enabled),
-            (PROXIMITY, settings.proximity_reaction_enabled),
-            (IDLE_ENABLED, settings.idle_state_enabled),
-            (IDLE_SNAP, settings.idle_snap_enabled),
-            (IDLE_WAKE, settings.idle_wake_on_input),
-            (PRESS_HOLD, settings.press_squash_hold),
-            (PRESS_RANDOM, settings.press_random_enabled),
-            (PRESS_RANDOM_COUNT, settings.press_random_count_enabled),
-            (RETURN_EDGE, settings.drag_return_to_edge_enabled),
-            (
-                AVATAR_DIRECT,
-                settings.avatar_import_mode == AvatarMode::Direct,
-            ),
-            (FOCUS_ENABLED, settings.focus_timer_enabled),
-            (FOCUS_NOTIFY, settings.focus_notify_windows),
-            (RECYCLE_ENABLED, settings.recycle_drop_enabled),
-            (RECYCLE_DIRECT, settings.recycle_drop_skip_confirmation),
-        ] {
-            unsafe {
-                SendMessageW(self.item(id), BM_SETCHECK, usize::from(on), 0);
-            }
+        for (id, _) in CHECKBOXES {
+            self.set_checkbox(settings, allow_size, id);
         }
-        unsafe {
-            EnableWindow(
-                self.item(SCALE),
-                i32::from(allow_size && !settings.pet_size_locked),
-            );
-            let mode = settings.press_mode();
-            SendMessageW(
-                self.item(PRESS_MODE),
-                CB_SETCURSEL,
-                mode.map_or(3, |mode| mode.index()),
-                0,
-            );
-            for id in [
-                PRESS_RANDOM,
-                PRESS_RANDOM_COUNT,
-                PRESS_SQUASH_COUNT,
-                PRESS_WOBBLE_COUNT,
-                PRESS_SQUASH_SPEED,
-                PRESS_WOBBLE_SPEED,
-                PRESS_COMBO_SPEED,
-            ] {
-                EnableWindow(self.item(id), i32::from(mode.is_some()));
-            }
-            EnableWindow(
-                self.item(SNAP_DISTANCE),
-                i32::from(settings.edge_snap_enabled),
-            );
-            EnableWindow(
-                self.item(SPEECH_INTERVAL),
-                i32::from(settings.speech_enabled),
-            );
-            for id in [SPEECH_WIDTH, SPEECH_HEIGHT] {
-                EnableWindow(self.item(id), i32::from(!settings.speech_size_locked));
-            }
-            for (id, label, color) in [
-                (SPEECH_BACKGROUND, "背景色", &settings.speech_background),
-                (SPEECH_TEXT_COLOR, "文字色", &settings.speech_text_color),
-            ] {
-                SetWindowTextW(
-                    self.item(id),
-                    window::wide(&format!("{label} {color}")).as_ptr(),
-                );
-            }
-            self.refresh_speech_font(settings);
-            for id in [PIN, THROUGH] {
-                EnableWindow(self.item(id), i32::from(!settings.follow_mouse));
-            }
-            EnableWindow(
-                self.item(SPEECH_POSITION_LOCK),
-                i32::from(!settings.speech_follow_pet),
-            );
-            SendMessageW(
-                self.item(PROXIMITY_MODE),
-                CB_SETCURSEL,
-                settings.proximity_reaction_mode.index(),
-                0,
-            );
-            for id in [PEEK_VISIBLE, PEEK_TRIGGER] {
-                EnableWindow(self.item(id), i32::from(settings.auto_peek_enabled));
-            }
-            for id in [PROXIMITY_MODE, PROXIMITY_RADIUS, PROXIMITY_AMPLITUDE] {
-                EnableWindow(
-                    self.item(id),
-                    i32::from(settings.proximity_reaction_enabled),
-                );
-            }
-            for id in [IDLE_DELAY, SLEEP_DELAY, IDLE_SNAP, IDLE_WAKE] {
-                EnableWindow(self.item(id), i32::from(settings.idle_state_enabled));
-            }
-            EnableWindow(
-                self.item(RECYCLE_DIRECT),
-                i32::from(settings.recycle_drop_enabled),
-            );
+        for id in [PRESS_MODE, PROXIMITY_MODE, SPEECH_FONT] {
+            self.set_combo(settings, id);
+        }
+        for id in [SPEECH_BACKGROUND, SPEECH_TEXT_COLOR] {
+            self.set_color(settings, id);
         }
         self.refresh_wander(settings);
+    }
+
+    /// Refreshes only the controls one changed field owns: its slider, combo or
+    /// checkbox plus the controls that field enables or rewrites. Main calls
+    /// this for single-value edits; `refresh` still covers opening the panel.
+    pub fn refresh_field(&self, settings: &Settings, allow_size: bool, field: i32) {
+        if bubble_style_field(field) {
+            self.preview.borrow_mut().invalidate_style();
+        } else if preview_layout_field(field) {
+            self.preview.borrow_mut().invalidate_frame();
+        }
+        if SLIDERS.iter().any(|(id, ..)| *id == field) {
+            self.set_slider(settings, allow_size, field);
+        } else if CHECKBOXES.iter().any(|(id, _)| *id == field) {
+            self.set_checkbox(settings, allow_size, field);
+        } else if (WANDER_ENABLED..=WANDER_PAUSE).contains(&field) {
+            self.refresh_wander(settings);
+        } else if matches!(field, SPEECH_BACKGROUND | SPEECH_TEXT_COLOR) {
+            self.set_color(settings, field);
+        } else if matches!(field, PRESS_MODE | PROXIMITY_MODE | SPEECH_FONT) {
+            self.set_combo(settings, field);
+        }
+    }
+
+    fn set_slider(&self, settings: &Settings, allow_size: bool, id: i32) {
+        let value = slider_value(id, slider_raw(settings, id));
+        let label = slider_label(id, value, allow_size);
+        let slider = self.item(id);
+        unsafe {
+            if SendMessageW(slider, TBM_GETPOS, 0, 0) != value as isize {
+                SendMessageW(slider, TBM_SETPOS, 1, value as isize);
+            }
+            SetWindowTextW(self.item(id + 200), window::wide(&label).as_ptr());
+            EnableWindow(slider, i32::from(slider_enabled(settings, allow_size, id)));
+        }
+    }
+
+    fn set_checkbox(&self, settings: &Settings, allow_size: bool, id: i32) {
+        let on = checkbox_value(settings, id);
+        unsafe {
+            SendMessageW(self.item(id), BM_SETCHECK, usize::from(on), 0);
+            match id {
+                SIZE_LOCK => {
+                    EnableWindow(self.item(SCALE), i32::from(allow_size && !on));
+                }
+                SPEECH => {
+                    EnableWindow(self.item(SPEECH_INTERVAL), i32::from(on));
+                }
+                SPEECH_SIZE_LOCK => {
+                    for id in [SPEECH_WIDTH, SPEECH_HEIGHT] {
+                        EnableWindow(self.item(id), i32::from(!on));
+                    }
+                }
+                SPEECH_FOLLOW => {
+                    EnableWindow(self.item(SPEECH_POSITION_LOCK), i32::from(!on));
+                }
+                SNAP => {
+                    EnableWindow(self.item(SNAP_DISTANCE), i32::from(on));
+                }
+                PEEK => {
+                    for id in [PEEK_VISIBLE, PEEK_TRIGGER] {
+                        EnableWindow(self.item(id), i32::from(on));
+                    }
+                }
+                PROXIMITY => {
+                    for id in [PROXIMITY_MODE, PROXIMITY_RADIUS, PROXIMITY_AMPLITUDE] {
+                        EnableWindow(self.item(id), i32::from(on));
+                    }
+                }
+                IDLE_ENABLED => {
+                    for id in [IDLE_DELAY, SLEEP_DELAY, IDLE_SNAP, IDLE_WAKE] {
+                        EnableWindow(self.item(id), i32::from(on));
+                    }
+                }
+                FOCUS_REMINDER => {
+                    EnableWindow(self.item(FOCUS_REMINDER_MINUTES), i32::from(on));
+                }
+                RECYCLE_ENABLED => {
+                    EnableWindow(self.item(RECYCLE_DIRECT), i32::from(on));
+                }
+                PIN | THROUGH | FOLLOW => self.set_follow_checks(settings),
+                _ => {}
+            }
+        }
+    }
+
+    /// `follow_mouse` owns `bottom_pinned` and `click_through` in the model, so
+    /// all three controls move together.
+    fn set_follow_checks(&self, settings: &Settings) {
+        unsafe {
+            for (id, on) in [
+                (PIN, settings.bottom_pinned),
+                (THROUGH, settings.click_through),
+            ] {
+                SendMessageW(self.item(id), BM_SETCHECK, usize::from(on), 0);
+                EnableWindow(self.item(id), i32::from(!settings.follow_mouse));
+            }
+        }
+    }
+
+    fn set_combo(&self, settings: &Settings, id: i32) {
+        unsafe {
+            match id {
+                PRESS_MODE => {
+                    let mode = settings.press_mode();
+                    SendMessageW(
+                        self.item(PRESS_MODE),
+                        CB_SETCURSEL,
+                        mode.map_or(3, |mode| mode.index()),
+                        0,
+                    );
+                    for id in [
+                        PRESS_RANDOM,
+                        PRESS_RANDOM_COUNT,
+                        PRESS_SQUASH_COUNT,
+                        PRESS_WOBBLE_COUNT,
+                        PRESS_SQUASH_SPEED,
+                        PRESS_WOBBLE_SPEED,
+                        PRESS_COMBO_SPEED,
+                    ] {
+                        EnableWindow(self.item(id), i32::from(mode.is_some()));
+                    }
+                }
+                PROXIMITY_MODE => {
+                    SendMessageW(
+                        self.item(PROXIMITY_MODE),
+                        CB_SETCURSEL,
+                        settings.proximity_reaction_mode.index(),
+                        0,
+                    );
+                }
+                SPEECH_FONT => self.refresh_speech_font(settings),
+                _ => unreachable!("combo field"),
+            }
+        }
+    }
+
+    fn set_color(&self, settings: &Settings, id: i32) {
+        let (label, color) = match id {
+            SPEECH_BACKGROUND => ("背景色", &settings.speech_background),
+            SPEECH_TEXT_COLOR => ("文字色", &settings.speech_text_color),
+            _ => unreachable!("color field"),
+        };
+        unsafe {
+            SetWindowTextW(
+                self.item(id),
+                window::wide(&format!("{label} {color}")).as_ptr(),
+            );
+        }
     }
 
     pub(super) fn refresh_wander(&self, settings: &Settings) {
@@ -1565,6 +2125,24 @@ impl Panel {
                 );
                 EnableWindow(control, i32::from(active && enabled));
             }
+        }
+    }
+
+    pub(super) fn refresh_desktop_options(
+        &self,
+        settings: &Settings,
+        quiet: bool,
+        status: Option<&str>,
+    ) {
+        unsafe {
+            SendMessageW(self.item(QUIET), BM_SETCHECK, usize::from(quiet), 0);
+            for (id, key) in HOTKEY_FIELDS.into_iter().zip(settings.hotkeys) {
+                SendMessageW(self.item(id), CB_SETCURSEL, usize::from(key), 0);
+            }
+            SetWindowTextW(
+                self.item(HOTKEY_STATUS),
+                window::wide(status.unwrap_or("")).as_ptr(),
+            );
         }
     }
 
@@ -1730,6 +2308,203 @@ fn slider_value(id: i32, value: i32) -> i32 {
     }
 }
 
+fn action_detail(imported: bool, segments: usize) -> String {
+    match (imported, segments) {
+        (true, _) => "导入动作".to_owned(),
+        (false, 1) => "内置动作".to_owned(),
+        (false, 3) => "内置·三段接力".to_owned(),
+        (false, count) => format!("内置·{count}段接力"),
+    }
+}
+
+fn action_label(action: &crate::motion::Action, segments: usize) -> String {
+    let trigger = crate::action_library::Filter::Trigger(action.options.trigger).label();
+    format!(
+        "{}\n{} · {}",
+        action.label,
+        trigger,
+        action_detail(action.imported, segments)
+    )
+}
+
+/// Replaces one owner-draw row in place, keeping the selection and scroll offset.
+fn replace_action_row(list: HWND, index: usize, label: &str) {
+    unsafe {
+        let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
+        let cursor = SendMessageW(list, LB_GETCURSEL, 0, 0);
+        SendMessageW(list, LB_DELETESTRING, index, 0);
+        let text = window::wide(label);
+        SendMessageW(list, LB_INSERTSTRING, index, text.as_ptr() as isize);
+        SendMessageW(list, LB_SETCURSEL, cursor as usize, 0);
+        SendMessageW(list, LB_SETTOPINDEX, top, 0);
+    }
+}
+
+fn select_action_row(list: HWND, selected: Option<usize>) {
+    let target = selected.map_or(-1, |index| index as isize);
+    if unsafe { SendMessageW(list, LB_GETCURSEL, 0, 0) } != target {
+        unsafe { SendMessageW(list, LB_SETCURSEL, target as usize, 0) };
+    }
+}
+
+/// Scroll offset after a rebuild: keep the old offset while the selected row is
+/// on the visible page, otherwise move just enough to bring it into view.
+fn restored_top(top: usize, selected: Option<usize>, count: usize, visible: usize) -> usize {
+    let last = count.saturating_sub(1);
+    let top = top.min(last);
+    let visible = visible.max(1);
+    let Some(selected) = selected else {
+        return top;
+    };
+    if selected < top {
+        selected
+    } else if selected >= top + visible {
+        (selected + 1 - visible).min(last)
+    } else {
+        top
+    }
+}
+
+/// Settings fields the cached bubble sprite is drawn from.
+fn bubble_style_field(field: i32) -> bool {
+    matches!(
+        field,
+        OPACITY
+            | SPEECH_WIDTH
+            | SPEECH_HEIGHT
+            | SPEECH_X
+            | SPEECH_Y
+            | SPEECH_FONT
+            | SPEECH_BACKGROUND
+            | SPEECH_TEXT_COLOR
+    )
+}
+
+/// Settings fields that recompose the preview without redrawing the bubble sprite.
+fn preview_layout_field(field: i32) -> bool {
+    matches!(
+        field,
+        SCALE | MIRROR | TURN | SQUASH | PRESS_MODE | PRESS_HOLD | SPEECH_FOLLOW
+    )
+}
+
+fn slider_raw(settings: &Settings, id: i32) -> i32 {
+    let percent = |value: f64| (value * 100.).round() as i32;
+    match id {
+        SCALE => percent(settings.scale),
+        SQUASH => settings.squash_strength.round() as i32,
+        OPACITY => percent(settings.speech_opacity),
+        FOCUS_MINUTES => settings.focus_duration_minutes.round() as i32,
+        BREAK_MINUTES => settings.break_duration_minutes.round() as i32,
+        FOCUS_REMINDER_MINUTES => settings.focus_ending_reminder_minutes.round() as i32,
+        FOLLOW_INTERVAL => settings.follow_mouse_interval_ms.round() as i32,
+        PEEK_VISIBLE => settings.peek_visible_pixels.round() as i32,
+        PEEK_TRIGGER => settings.peek_trigger_distance.round() as i32,
+        PROXIMITY_RADIUS => settings.proximity_reaction_distance.round() as i32,
+        PROXIMITY_AMPLITUDE => settings.proximity_reaction_amplitude.round() as i32,
+        IDLE_DELAY => settings.idle_delay_seconds.round() as i32,
+        SLEEP_DELAY => settings.sleep_delay_seconds.round() as i32,
+        PRESS_SQUASH_COUNT => settings.press_squash_count as i32,
+        PRESS_WOBBLE_COUNT => settings.press_wobble_count as i32,
+        PRESS_SQUASH_SPEED => percent(settings.press_squash_speed),
+        PRESS_WOBBLE_SPEED => percent(settings.press_wobble_speed),
+        PRESS_COMBO_SPEED => percent(settings.press_combo_speed),
+        SNAP_DISTANCE => settings.edge_snap_distance.round() as i32,
+        SPEECH_INTERVAL => settings.speech_interval_minutes.round() as i32,
+        SPEECH_WIDTH => settings.speech_width.round() as i32,
+        SPEECH_HEIGHT => settings.speech_height.round() as i32,
+        SPEECH_X => settings.speech_text_x.round() as i32,
+        SPEECH_Y => settings.speech_text_y.round() as i32,
+        _ => unreachable!("slider field"),
+    }
+}
+
+fn slider_label(id: i32, value: i32, allow_size: bool) -> String {
+    if id == SCALE && !allow_size {
+        "固定像素".to_owned()
+    } else if matches!(
+        id,
+        FOCUS_MINUTES | BREAK_MINUTES | SPEECH_INTERVAL | FOCUS_REMINDER_MINUTES
+    ) {
+        format!("{value} 分钟")
+    } else if id == FOLLOW_INTERVAL {
+        format!("{value} ms")
+    } else if matches!(id, IDLE_DELAY | SLEEP_DELAY) {
+        format!("{value} 秒")
+    } else if matches!(
+        id,
+        PEEK_VISIBLE
+            | PEEK_TRIGGER
+            | PROXIMITY_RADIUS
+            | SNAP_DISTANCE
+            | SPEECH_WIDTH
+            | SPEECH_HEIGHT
+            | SPEECH_X
+            | SPEECH_Y
+    ) {
+        format!("{value} px")
+    } else if matches!(id, PRESS_SQUASH_COUNT | PRESS_WOBBLE_COUNT) {
+        format!("{value} 次")
+    } else if matches!(
+        id,
+        PRESS_SQUASH_SPEED | PRESS_WOBBLE_SPEED | PRESS_COMBO_SPEED
+    ) {
+        format!("{:.2}×", f64::from(value) / 100.)
+    } else {
+        format!("{value}%")
+    }
+}
+
+fn slider_enabled(settings: &Settings, allow_size: bool, id: i32) -> bool {
+    match id {
+        SCALE => allow_size && !settings.pet_size_locked,
+        PRESS_SQUASH_COUNT | PRESS_WOBBLE_COUNT | PRESS_SQUASH_SPEED | PRESS_WOBBLE_SPEED
+        | PRESS_COMBO_SPEED => settings.press_mode().is_some(),
+        SNAP_DISTANCE => settings.edge_snap_enabled,
+        SPEECH_INTERVAL => settings.speech_enabled,
+        FOCUS_REMINDER_MINUTES => settings.focus_ending_reminder_enabled,
+        SPEECH_WIDTH | SPEECH_HEIGHT => !settings.speech_size_locked,
+        PEEK_VISIBLE | PEEK_TRIGGER => settings.auto_peek_enabled,
+        PROXIMITY_RADIUS | PROXIMITY_AMPLITUDE => settings.proximity_reaction_enabled,
+        IDLE_DELAY | SLEEP_DELAY => settings.idle_state_enabled,
+        _ => true,
+    }
+}
+
+fn checkbox_value(settings: &Settings, id: i32) -> bool {
+    match id {
+        SIZE_LOCK => settings.pet_size_locked,
+        MIRROR => settings.mirrored,
+        TURN => settings.mirror_on_move,
+        HIDE_GEAR => settings.settings_button_hidden,
+        SPEECH => settings.speech_enabled,
+        KEEP_SPEECH => settings.speech_always_visible,
+        SPEECH_SIZE_LOCK => settings.speech_size_locked,
+        SPEECH_FOLLOW => settings.speech_follow_pet,
+        SPEECH_POSITION_LOCK => settings.speech_position_locked,
+        SNAP => settings.edge_snap_enabled,
+        PIN => settings.bottom_pinned,
+        THROUGH => settings.click_through,
+        FOLLOW => settings.follow_mouse,
+        PEEK => settings.auto_peek_enabled,
+        PROXIMITY => settings.proximity_reaction_enabled,
+        IDLE_ENABLED => settings.idle_state_enabled,
+        IDLE_SNAP => settings.idle_snap_enabled,
+        IDLE_WAKE => settings.idle_wake_on_input,
+        PRESS_HOLD => settings.press_squash_hold,
+        PRESS_RANDOM => settings.press_random_enabled,
+        PRESS_RANDOM_COUNT => settings.press_random_count_enabled,
+        RETURN_EDGE => settings.drag_return_to_edge_enabled,
+        AVATAR_DIRECT => settings.avatar_import_mode == AvatarMode::Direct,
+        FOCUS_ENABLED => settings.focus_timer_enabled,
+        FOCUS_NOTIFY => settings.focus_notify_windows,
+        FOCUS_REMINDER => settings.focus_ending_reminder_enabled,
+        RECYCLE_ENABLED => settings.recycle_drop_enabled,
+        RECYCLE_DIRECT => settings.recycle_drop_skip_confirmation,
+        _ => unreachable!("checkbox field"),
+    }
+}
+
 fn layout_dpi(hwnd: HWND) -> u32 {
     let mut area = RECT::default();
     unsafe { GetClientRect(hwnd, &mut area) };
@@ -1811,9 +2586,12 @@ fn named_font(dpi: u32, size: i32, weight: i32, name: &str) -> io::Result<Font> 
 #[cfg(test)]
 mod tests {
     use super::{
-        slider_value, PRESS_COUNT_MAX, PRESS_SQUASH_COUNT, PRESS_WOBBLE_COUNT, SCALE, SCALE_MAX,
-        SCALE_MIN, SLIDERS, SQUASH,
+        bubble_style_field, preview_layout_field, restored_top, slider_enabled, slider_value,
+        IDLE_DELAY, MIRROR, PRESS_COUNT_MAX, PRESS_MODE, PRESS_SQUASH_COUNT, PRESS_SQUASH_SPEED,
+        PRESS_WOBBLE_COUNT, RECYCLE_ENABLED, SCALE, SCALE_MAX, SCALE_MIN, SLIDERS, SNAP_DISTANCE,
+        SPEECH_FOLLOW, SPEECH_INTERVAL, SPEECH_TEXT_COLOR, SPEECH_WIDTH, SQUASH, WANDER_MIN,
     };
+    use crate::config::Settings;
 
     #[test]
     fn legacy_scale_values_display_at_the_new_slider_floor() {
@@ -1823,6 +2601,52 @@ mod tests {
         assert_eq!(slider_value(SCALE, 72), 72);
         assert_eq!(slider_value(SCALE, SCALE_MAX + 10), SCALE_MAX);
         assert_eq!(slider_value(SQUASH, 0), 0);
+    }
+
+    #[test]
+    fn field_refresh_enables_sliders_from_their_toggles() {
+        let mut settings = Settings::default();
+        assert!(slider_enabled(&settings, true, SCALE));
+        assert!(!slider_enabled(&settings, false, SCALE));
+        settings.pet_size_locked = true;
+        assert!(!slider_enabled(&settings, true, SCALE));
+        assert!(slider_enabled(&settings, true, SPEECH_WIDTH));
+        settings.speech_size_locked = true;
+        assert!(!slider_enabled(&settings, true, SPEECH_WIDTH));
+        assert!(!slider_enabled(&settings, true, SNAP_DISTANCE));
+        settings.edge_snap_enabled = true;
+        assert!(slider_enabled(&settings, true, SNAP_DISTANCE));
+        assert!(slider_enabled(&settings, true, PRESS_SQUASH_SPEED));
+        settings.press_squash_enabled = false;
+        assert!(!slider_enabled(&settings, true, PRESS_SQUASH_SPEED));
+    }
+
+    #[test]
+    fn field_refresh_leaves_unrelated_previews_alone() {
+        assert!(bubble_style_field(SPEECH_WIDTH));
+        assert!(bubble_style_field(SPEECH_TEXT_COLOR));
+        assert!(preview_layout_field(SCALE));
+        assert!(preview_layout_field(MIRROR));
+        assert!(preview_layout_field(PRESS_MODE));
+        assert!(preview_layout_field(SPEECH_FOLLOW));
+        for field in [
+            SNAP_DISTANCE,
+            RECYCLE_ENABLED,
+            WANDER_MIN,
+            IDLE_DELAY,
+            SPEECH_INTERVAL,
+        ] {
+            assert!(!bubble_style_field(field));
+            assert!(!preview_layout_field(field));
+        }
+    }
+
+    #[test]
+    fn list_rebuild_keeps_viewport_and_reveals_selection() {
+        assert_eq!(restored_top(4, Some(6), 20, 5), 4);
+        assert_eq!(restored_top(4, Some(2), 20, 5), 2);
+        assert_eq!(restored_top(4, Some(12), 20, 5), 8);
+        assert_eq!(restored_top(30, None, 20, 5), 19);
     }
 
     #[test]

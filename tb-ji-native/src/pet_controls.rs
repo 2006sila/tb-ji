@@ -32,6 +32,55 @@ pub(super) struct Controls {
 }
 
 impl Controls {
+    fn resize(&mut self, dpi: u32) {
+        if self.dpi != dpi {
+            self.dpi = dpi;
+            self.gear = None;
+            self.decision = None;
+            self.drop = None;
+        }
+    }
+
+    /// Builds the decision card bitmap unless the cached one already has the
+    /// size the current work area and DPI ask for.
+    fn build_decision(&mut self, area: RECT, dpi: u32) -> io::Result<(i32, i32)> {
+        let px = |n| scene::physical(n, dpi);
+        let width = px(290).min(area.right - area.left);
+        let height = px(82).min(area.bottom - area.top);
+        if self
+            .decision
+            .as_ref()
+            .is_none_or(|image| image.width != width || image.height != height)
+        {
+            let mut image = tile(width, height, CARD)?;
+            label(
+                &mut image,
+                rect(0, 0, width, height / 2),
+                "专注结束，休息一下吧。",
+                crate::font::DEFAULT_FAMILY,
+                px(14),
+            )?;
+            for (index, (_, text)) in focus::DECISION_ACTIONS.iter().enumerate() {
+                let button = decision_button(width, height, dpi, index);
+                for y in button.top..button.bottom {
+                    let offset = (y * width) as usize;
+                    image.pixels_mut()
+                        [offset + button.left as usize..offset + button.right as usize]
+                        .fill(BUTTON);
+                }
+                label(
+                    &mut image,
+                    button,
+                    text,
+                    crate::font::DEFAULT_FAMILY,
+                    px(13),
+                )?;
+            }
+            self.decision = Some(image);
+        }
+        Ok((width, height))
+    }
+
     pub fn overlays(
         &mut self,
         body: RECT,
@@ -42,15 +91,18 @@ impl Controls {
         decision: bool,
         drop_count: u32,
     ) -> io::Result<[Overlay<'_>; 3]> {
-        if self.dpi != dpi {
-            self.dpi = dpi;
-            self.gear = None;
-            self.decision = None;
-            self.drop = None;
-        }
+        self.resize(dpi);
         let px = |n| scene::physical(n, dpi);
         self.gear_rect = None;
         self.decision_rect = None;
+        let decision = if decision {
+            let (width, height) = self.build_decision(area, dpi)?;
+            let bounds = scene::bubble_rect(painted, area, width, height, dpi);
+            self.decision_rect = Some(bounds);
+            Some((bounds, self.decision.as_ref().unwrap()))
+        } else {
+            None
+        };
         let gear = if gear && drop_count == 0 {
             let size = px(30).min((body.right - body.left).min(body.bottom - body.top));
             if size > 0 {
@@ -90,46 +142,6 @@ impl Controls {
         } else {
             None
         };
-        let decision = if decision {
-            let width = px(290).min(area.right - area.left);
-            let height = px(82).min(area.bottom - area.top);
-            if self
-                .decision
-                .as_ref()
-                .is_none_or(|image| image.width != width || image.height != height)
-            {
-                let mut image = tile(width, height, CARD)?;
-                label(
-                    &mut image,
-                    rect(0, 0, width, height / 2),
-                    "专注结束，休息一下吧。",
-                    crate::font::DEFAULT_FAMILY,
-                    px(14),
-                )?;
-                for (index, (_, text)) in focus::DECISION_ACTIONS.iter().enumerate() {
-                    let button = decision_button(width, height, dpi, index);
-                    for y in button.top..button.bottom {
-                        let offset = (y * width) as usize;
-                        image.pixels_mut()
-                            [offset + button.left as usize..offset + button.right as usize]
-                            .fill(BUTTON);
-                    }
-                    label(
-                        &mut image,
-                        button,
-                        text,
-                        crate::font::DEFAULT_FAMILY,
-                        px(13),
-                    )?;
-                }
-                self.decision = Some(image);
-            }
-            let bounds = scene::bubble_rect(painted, area, width, height, dpi);
-            self.decision_rect = Some(bounds);
-            Some((bounds, self.decision.as_ref().unwrap()))
-        } else {
-            None
-        };
         let drop = if drop_count > 0 {
             let width = px(154).min(area.right - area.left);
             let height = px(30).min(area.bottom - area.top);
@@ -155,11 +167,6 @@ impl Controls {
             None
         };
         Ok([gear, decision, drop])
-    }
-
-    /// Screen bounds of the decision card drawn by the last overlay pass.
-    pub fn decision_bounds(&self) -> Option<RECT> {
-        self.decision_rect
     }
 
     /// Focus decision command under `point` on the card, not counting the card
@@ -205,7 +212,7 @@ fn rect(left: i32, top: i32, width: i32, height: i32) -> RECT {
     }
 }
 
-fn decision_button(width: i32, height: i32, dpi: u32, index: usize) -> RECT {
+pub(super) fn decision_button(width: i32, height: i32, dpi: u32, index: usize) -> RECT {
     let gap = scene::physical(6, dpi).min(width / 8).min(height / 4);
     let span = width - gap;
     let left = span * index as i32 / 3 + gap;

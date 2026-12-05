@@ -16,17 +16,19 @@ use windows_sys::Win32::Graphics::{
 };
 use windows_sys::Win32::UI::{
     Controls::{
-        EM_GETMARGINS, ODS_COMBOBOXEDIT, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT, ODS_SELECTED,
-        TBM_GETCHANNELRECT, TBM_GETTHUMBRECT,
+        BST_CHECKED, EM_GETMARGINS, ODS_COMBOBOXEDIT, ODS_DISABLED, ODS_FOCUS, ODS_NOFOCUSRECT,
+        ODS_SELECTED, TBM_GETCHANNELRECT, TBM_GETTHUMBRECT, WM_MOUSELEAVE,
     },
-    Input::KeyboardAndMouse::IsWindowEnabled,
+    Input::KeyboardAndMouse::{
+        GetCapture, IsWindowEnabled, TrackMouseEvent, TME_LEAVE, TME_QUERY, TRACKMOUSEEVENT,
+    },
     Shell::DefSubclassProc,
 };
 
 use super::*;
 
 const THEME_OFFSET: i32 = mem::size_of::<isize>() as i32;
-pub(super) const EXTRA: i32 = THEME_OFFSET * 2;
+pub(super) const EXTRA: i32 = THEME_OFFSET * 3;
 
 const fn rgb(hex: u32) -> u32 {
     ((hex & 0xff) << 16) | (hex & 0xff00) | (hex >> 16)
@@ -234,6 +236,54 @@ fn rounded(dc: HDC, rect: RECT, diameter: i32, color: u32, border: u32) {
     }
 }
 
+fn stroke<const N: usize>(dc: HDC, points: &[(f32, f32); N], width: f32, color: u32) {
+    unsafe {
+        let mut graphics = ptr::null_mut();
+        if gdip::GdipCreateFromHDC(dc, &mut graphics) != gdip::Ok {
+            return;
+        }
+        let mut pen = ptr::null_mut();
+        if gdip::GdipCreatePen1(argb(color), width, gdip::UnitPixel, &mut pen) == gdip::Ok {
+            gdip::GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias8x8);
+            gdip::GdipSetPenStartCap(pen, gdip::LineCapRound);
+            gdip::GdipSetPenEndCap(pen, gdip::LineCapRound);
+            gdip::GdipSetPenLineJoin(pen, gdip::LineJoinRound);
+            let vertices = points.map(|(x, y)| gdip::PointF { X: x, Y: y });
+            gdip::GdipDrawLines(graphics, pen, vertices.as_ptr(), N as i32);
+            gdip::GdipDeletePen(pen);
+        }
+        gdip::GdipDeleteGraphics(graphics);
+    }
+}
+
+fn checkmark(dc: HDC, bounds: RECT, dpi: u32, color: u32) {
+    let x = (bounds.left + bounds.right) as f32 / 2.;
+    let y = (bounds.top + bounds.bottom) as f32 / 2.;
+    let s = dpi as f32 / 96.;
+    stroke(
+        dc,
+        &[
+            (x - 4. * s, y),
+            (x - 1.2 * s, y + 2.6 * s),
+            (x + 4. * s, y - 3. * s),
+        ],
+        1.65 * s,
+        color,
+    );
+}
+
+fn hovering(control: HWND) -> bool {
+    let mut cursor = POINT::default();
+    unsafe { GetCursorPos(&mut cursor) != 0 && WindowFromPoint(cursor) == control }
+}
+
+/// Paints the pop-up border; the caller clips `dc` to the frame ring, so the
+/// band follows the window region exactly, including a square scroll bar
+/// column, instead of assuming a rounded outline.
+pub(super) fn paint_popup_frame(parent: HWND, dc: HDC, bounds: RECT) {
+    fill(dc, &bounds, palette(parent).line);
+}
+
 pub(super) fn client_dips(hwnd: HWND, dpi: u32) -> (i32, i32) {
     let mut client = RECT::default();
     unsafe { GetClientRect(hwnd, &mut client) };
@@ -303,7 +353,7 @@ pub(super) fn backdrop(hwnd: HWND, dc: HDC) {
 }
 
 pub(super) fn is_editor(id: i32) -> bool {
-    ACTION_EDITS.contains(&id) || matches!(id, CUSTOM_LINES | CLICK_LINES)
+    ACTION_EDITS.contains(&id) || matches!(id, CUSTOM_LINES | CLICK_LINES | ACTION_QUERY)
 }
 
 fn paint_edit_frames(hwnd: HWND, dc: HDC, dpi: u32, p: &Palette, actions: bool) {
@@ -410,7 +460,9 @@ pub(super) fn slider(hwnd: HWND, control: HWND, dc: HDC) {
     let x = (thumb.left + thumb.right) / 2;
     let y = (client.top + client.bottom) / 2;
     let track_height = px(4);
-    let knob = px(14);
+    let dragging = enabled && unsafe { GetCapture() == control };
+    let hot = enabled && hovering(control);
+    let knob = px(if dragging { 16 } else { 14 });
     let track = RECT {
         left: channel.left.min(x),
         right: channel.right.max(x),
@@ -433,13 +485,12 @@ pub(super) fn slider(hwnd: HWND, control: HWND, dc: HDC) {
             bottom: top + diameter,
         }
     };
-    if focused {
-        let halo = px(22);
-        rounded(dc, circle(halo), halo, p.tint, color);
+    if enabled && (focused || hot) {
+        let halo = px(22).min(client.bottom - client.top);
+        let edge = if focused { color } else { p.tint };
+        rounded(dc, circle(halo), halo, p.tint, edge);
     }
-    rounded(dc, circle(knob), knob, p.card, color);
-    let center = px(6);
-    rounded(dc, circle(center), center, color, color);
+    rounded(dc, circle(knob), knob, color, color);
 }
 
 fn static_colors(p: &Palette, id: i32, actions: bool) -> (u32, u32) {
@@ -509,14 +560,11 @@ pub(super) fn button(hwnd: HWND, draw: &DRAWITEMSTRUCT, id: i32) {
     let nav = pages::NAV.iter().position(|button| *button == id);
     let primary = matches!(id, ACTION_APPLY | ACTION_PREVIEW) || id == CLOSE && !actions;
     let flat = actions && matches!(id, ACTION_PACK_IN | ACTION_PACK_OUT | ACTION_REMOVE);
-    let backdrop = ACTION_BACKGROUNDS
-        .iter()
-        .position(|(button, _)| *button == id);
-    let selected = (nav.is_some() && unsafe { GetWindowLongPtrW(hwnd, 0) } == id as isize)
-        || (backdrop.is_some() && unsafe { GetWindowLongPtrW(draw.hwndItem, GWLP_USERDATA) != 0 });
+    let selected = nav.is_some() && unsafe { GetWindowLongPtrW(hwnd, 0) } == id as isize;
     let pressed = draw.itemState & ODS_SELECTED != 0;
     let disabled = draw.itemState & ODS_DISABLED != 0;
     let focused = draw.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS;
+    let hot = !disabled && hovering(draw.hwndItem);
     let outside = if nav.is_some() {
         p.sidebar
     } else if matches!(id, CLOSE | THEME) {
@@ -527,18 +575,27 @@ pub(super) fn button(hwnd: HWND, draw: &DRAWITEMSTRUCT, id: i32) {
     let (background, edge, text) = if disabled {
         (
             outside,
-            if nav.is_some() || flat || backdrop.is_some() {
+            if nav.is_some() || flat {
                 outside
             } else {
                 p.line
             },
             p.disabled,
         )
-    } else if primary && !pressed {
-        (p.accent, p.accent, p.on_accent)
-    } else if selected || pressed {
+    } else if primary {
+        let color = if pressed {
+            mix(p.accent, p.ink, 4)
+        } else if hot {
+            mix(p.accent, p.ink, 8)
+        } else {
+            p.accent
+        };
+        (color, color, p.on_accent)
+    } else if pressed {
+        (p.tint, p.accent, p.accent)
+    } else if selected || hot {
         (p.tint, p.tint, p.accent)
-    } else if nav.is_some() || flat || backdrop.is_some() {
+    } else if nav.is_some() || flat {
         (outside, outside, if flat { p.muted } else { p.ink })
     } else {
         (p.card, p.line, p.ink)
@@ -574,15 +631,8 @@ pub(super) fn button(hwnd: HWND, draw: &DRAWITEMSTRUCT, id: i32) {
         )
     } else if actions {
         match id {
-            ACTION_PREVIEW => Some(if label.first() == Some(&('停' as u16)) {
-                0xe71a
-            } else {
-                0xe768
-            }),
-            ACTION_PAGE_IMPORT => Some(0xe710),
-            ACTION_PACK_IN | ACTION_PACK_OUT if bounds.right - bounds.left >= px(89) => {
-                Some(0xe8a5)
-            }
+            ACTION_PREVIEW | ACTION_PAGE_IMPORT => Some(0),
+            ACTION_PACK_IN | ACTION_PACK_OUT if bounds.right - bounds.left >= px(82) => Some(0),
             CLOSE => Some(0xe74e),
             _ => None,
         }
@@ -591,7 +641,7 @@ pub(super) fn button(hwnd: HWND, draw: &DRAWITEMSTRUCT, id: i32) {
     };
     if let Some(icon) = icon {
         let font = unsafe { GetWindowLongPtrW(draw.hwndItem, GWLP_USERDATA) } as HFONT;
-        if !font.is_null() {
+        if icon == 0 || !font.is_null() {
             let left = if left_aligned {
                 bounds.left
             } else {
@@ -602,44 +652,23 @@ pub(super) fn button(hwnd: HWND, draw: &DRAWITEMSTRUCT, id: i32) {
                 right: left + px(15),
                 ..bounds
             };
-            draw_text(dc, font, &[icon], icon_area, text, DT_CENTER);
+            if icon == 0 {
+                action_icon(
+                    dc,
+                    icon_area,
+                    layout_dpi(hwnd),
+                    text,
+                    id,
+                    label.first() == Some(&('停' as u16)),
+                );
+            } else {
+                draw_text(dc, font, &[icon], icon_area, text, DT_CENTER);
+            }
             bounds.left = icon_area.right + px(if id == ACTION_PAGE_IMPORT { 1 } else { 4 });
             if !left_aligned {
                 bounds.right -= px(2);
             }
         }
-    } else if let Some(style) = backdrop.filter(|_| bounds.right - bounds.left >= px(42)) {
-        let middle = (bounds.top + bounds.bottom) / 2;
-        let swatch = RECT {
-            left: bounds.left + px(4),
-            right: bounds.left + px(11),
-            top: middle - px(3),
-            bottom: middle + px(4),
-        };
-        let color = [p.checker[1], rgb(0xffffff), rgb(0x17141e)][style];
-        rounded(dc, swatch, px(3), color, p.line);
-        if style == 0 {
-            let half = px(3);
-            fill(
-                dc,
-                &RECT {
-                    right: swatch.left + half,
-                    bottom: swatch.top + half,
-                    ..swatch
-                },
-                p.checker[0],
-            );
-            fill(
-                dc,
-                &RECT {
-                    left: swatch.right - half,
-                    top: swatch.bottom - half,
-                    ..swatch
-                },
-                p.checker[0],
-            );
-        }
-        bounds.left += px(12);
     }
     draw_label(
         dc,
@@ -651,92 +680,178 @@ pub(super) fn button(hwnd: HWND, draw: &DRAWITEMSTRUCT, id: i32) {
     );
 }
 
+fn mix(base: u32, overlay: u32, divisor: u32) -> u32 {
+    let channel = |shift| {
+        let a = (base >> shift) & 0xffu32;
+        let b = (overlay >> shift) & 0xffu32;
+        ((a * (divisor - 1) + b) / divisor) << shift
+    };
+    channel(0) | channel(8) | channel(16)
+}
+
+fn action_icon(dc: HDC, bounds: RECT, dpi: u32, color: u32, id: i32, stop: bool) {
+    let x = (bounds.left + bounds.right) as f32 / 2.;
+    let y = (bounds.top + bounds.bottom) as f32 / 2.;
+    let s = dpi as f32 / 96.;
+    let point = |dx: f32, dy: f32| (x + dx * s, y + dy * s);
+    let width = 1.4 * s;
+    if id == ACTION_PREVIEW {
+        if stop {
+            let half = physical(4, dpi);
+            let rect = RECT {
+                left: x as i32 - half,
+                top: y as i32 - half,
+                right: x as i32 + half,
+                bottom: y as i32 + half,
+            };
+            rounded(dc, rect, physical(2, dpi), color, color);
+        } else {
+            stroke(
+                dc,
+                &[
+                    point(-3., -4.),
+                    point(4., 0.),
+                    point(-3., 4.),
+                    point(-3., -4.),
+                ],
+                width,
+                color,
+            );
+        }
+    } else {
+        let direction = if id == ACTION_PACK_OUT { -1. } else { 1. };
+        stroke(dc, &[point(0., -5.), point(0., 2.)], width, color);
+        let tip = direction * 3. - 1.;
+        stroke(
+            dc,
+            &[
+                point(-2.5, tip - direction * 2.5),
+                point(0., tip),
+                point(2.5, tip - direction * 2.5),
+            ],
+            width,
+            color,
+        );
+        stroke(
+            dc,
+            &[point(-5., 2.), point(-5., 5.), point(5., 5.), point(5., 2.)],
+            width,
+            color,
+        );
+    }
+}
+
+fn combo_text(control: HWND, item: usize, mut draw: impl FnMut(&[u16])) {
+    unsafe {
+        let len = SendMessageW(control, CB_GETLBTEXTLEN, item, 0);
+        if len == CB_ERR as isize {
+            return;
+        }
+        let len = len as usize;
+        let mut small = [0u16; 64];
+        let mut large;
+        let label = if len < small.len() {
+            &mut small[..=len]
+        } else {
+            large = vec![0; len + 1];
+            &mut large[..]
+        };
+        SendMessageW(control, CB_GETLBTEXT, item, label.as_mut_ptr() as isize);
+        draw(&label[..len]);
+    }
+}
+
 pub(super) fn combo(hwnd: HWND, draw: &DRAWITEMSTRUCT) {
     let p = palette(hwnd);
+    let dpi = layout_dpi(hwnd);
+    let px = |value| physical(value, dpi);
     let control = draw.hwndItem;
-    let mut label = [0u16; 64];
-    let count = if draw.itemID == u32::MAX {
-        0
-    } else {
-        unsafe {
-            SendMessageW(
-                control,
-                CB_GETLBTEXT,
-                draw.itemID as usize,
-                label.as_mut_ptr() as isize,
-            )
-            .max(0) as usize
-        }
-    };
+    let dc = draw.hDC;
+    fill(dc, &draw.rcItem, p.card);
+    if draw.itemID == u32::MAX {
+        return;
+    }
+    let selected = unsafe { SendMessageW(control, CB_GETCURSEL, 0, 0) } == draw.itemID as isize;
     let highlighted = draw.itemState & (ODS_SELECTED | ODS_COMBOBOXEDIT) == ODS_SELECTED;
-    let background = if highlighted { p.tint } else { p.input };
-    let foreground = if draw.itemState & ODS_DISABLED != 0 {
+    let row = RECT {
+        left: draw.rcItem.left + px(3),
+        right: draw.rcItem.right - px(3),
+        top: draw.rcItem.top + px(1),
+        bottom: draw.rcItem.bottom - px(1),
+    };
+    if selected || highlighted {
+        let edge = if highlighted { p.line } else { p.tint };
+        rounded(dc, row, px(8), p.tint, edge);
+    }
+    let color = if draw.itemState & ODS_DISABLED != 0 {
         p.disabled
-    } else if highlighted {
+    } else if selected {
         p.accent
     } else {
         p.ink
     };
-    fill(draw.hDC, &draw.rcItem, background);
     let bounds = RECT {
-        left: draw.rcItem.left + physical(6, layout_dpi(hwnd)),
-        ..draw.rcItem
+        left: row.left + px(7),
+        right: row.right - px(21),
+        ..row
     };
-    draw_label(
-        draw.hDC,
-        control,
-        &label[..count],
-        bounds,
-        foreground,
-        DT_LEFT,
-    );
+    combo_text(control, draw.itemID as usize, |label| {
+        draw_label(dc, control, label, bounds, color, DT_LEFT);
+    });
+    if selected {
+        checkmark(
+            dc,
+            RECT {
+                left: bounds.right,
+                ..row
+            },
+            dpi,
+            color,
+        );
+    }
 }
 
 fn combo_face(control: HWND, dc: HDC) {
     let hwnd = unsafe { GetParent(control) };
     let p = palette(hwnd);
-    let px = |value| physical(value, layout_dpi(hwnd));
+    let dpi = layout_dpi(hwnd);
+    let px = |value| physical(value, dpi);
     let mut rect = RECT::default();
     unsafe { GetClientRect(control, &mut rect) };
     fill(dc, &rect, p.card);
-    if unsafe { GetDlgCtrlID(control) } == ACTION_TRIGGER {
-        rect.bottom = rect.bottom.min(px(FIELD_HEIGHT));
-    }
     let disabled = unsafe { IsWindowEnabled(control) } == 0;
-    let focused = unsafe { GetFocus() } == control;
+    let opened = unsafe { SendMessageW(control, CB_GETDROPPEDSTATE, 0, 0) } != 0;
+    let focused = !disabled && (unsafe { GetFocus() } == control || opened);
+    let hot = !disabled && hovering(control);
     rounded(
         dc,
         rect,
-        px(16),
-        p.input,
+        px(14),
+        if hot || opened { p.tint } else { p.input },
         if focused { p.accent } else { p.line },
     );
     let color = if disabled { p.disabled } else { p.ink };
     let selected = unsafe { SendMessageW(control, CB_GETCURSEL, 0, 0) };
     if selected >= 0 {
-        let mut label = [0u16; 64];
-        let count = unsafe {
-            SendMessageW(
-                control,
-                CB_GETLBTEXT,
-                selected as usize,
-                label.as_mut_ptr() as isize,
-            )
-            .max(0) as usize
-        };
         let bounds = RECT {
-            left: px(7),
-            right: rect.right - px(20),
+            left: px(6),
+            right: rect.right - px(18),
             ..rect
         };
-        draw_label(dc, control, &label[..count], bounds, color, DT_LEFT);
+        combo_text(control, selected as usize, |label| {
+            draw_label(dc, control, label, bounds, color, DT_LEFT);
+        });
     }
-    let arrow = RECT {
-        left: rect.right - px(22),
-        right: rect.right - px(3),
-        ..rect
-    };
-    draw_label(dc, control, &[0x2304], arrow, color, DT_CENTER);
+    let x = (rect.right - px(9)) as f32;
+    let y = (rect.top + rect.bottom) as f32 / 2.;
+    let s = dpi as f32 / 96.;
+    let d = if opened { -s } else { s };
+    stroke(
+        dc,
+        &[(x - 3. * s, y - d), (x, y + 1.7 * d), (x + 3. * s, y - d)],
+        1.4 * s,
+        color,
+    );
 }
 
 fn paint_control(hwnd: HWND, dc: HDC, combo: bool) {
@@ -798,13 +913,8 @@ pub(super) fn action_item(
         bottom: top + size,
     };
     rounded(dc, tile, px(10), p.checker[1], p.line);
-    let kind = match draw.itemData {
-        0 => thumbnails::Thumbnail::Wave,
-        1 => thumbnails::Thumbnail::Meal,
-        _ => thumbnails::Thumbnail::Imported,
-    };
     if let Some(thumbnails) = thumbnails {
-        thumbnails.paint(dc, tile, kind);
+        thumbnails.paint_row(dc, tile, draw.itemID as usize);
     }
     let label_rect = RECT {
         left: tile.right + px(5),
@@ -815,14 +925,15 @@ pub(super) fn action_item(
         .iter()
         .position(|code| *code == b'\n' as u16)
         .unwrap_or(count as usize);
-    let center = (label_rect.top + label_rect.bottom) / 2;
+    let title_bottom = r.top + px(16);
+    let row_font = unsafe { GetDlgItem(hwnd, pages::ACTION_TIME) };
     draw_label(
         dc,
-        unsafe { GetDlgItem(hwnd, pages::ACTION_EDITOR_TITLE) },
+        row_font,
         &label[..split],
         RECT {
-            top: center - px(18),
-            bottom: center + px(2),
+            top: r.top + px(1),
+            bottom: title_bottom,
             ..label_rect
         },
         p.ink,
@@ -831,11 +942,11 @@ pub(super) fn action_item(
     if split < count as usize {
         draw_label(
             dc,
-            unsafe { GetDlgItem(hwnd, pages::ACTION_TIME) },
+            row_font,
             &label[split + 1..count as usize],
             RECT {
-                top: center + px(1),
-                bottom: center + px(17),
+                top: title_bottom,
+                bottom: r.bottom - px(1),
                 right: card.right - px(4),
                 ..label_rect
             },
@@ -871,82 +982,146 @@ pub(super) fn action_item(
 fn checkbox(control: HWND, dc: HDC) {
     let mut rect = RECT::default();
     unsafe { GetClientRect(control, &mut rect) };
-    let hwnd = unsafe { GetParent(control) };
-    let p = palette(hwnd);
-    let px = |value| physical(value, layout_dpi(hwnd));
-    let checked = unsafe { SendMessageW(control, BM_GETCHECK, 0, 0) } != 0;
+    let parent = unsafe { GetParent(control) };
+    let id = unsafe { GetDlgCtrlID(control) };
+    let p = palette(parent);
+    let dpi = layout_dpi(parent);
+    let px = |value| physical(value, dpi);
+    let state = unsafe { SendMessageW(control, BM_GETSTATE, 0, 0) } as u32;
+    let checked = state & BST_CHECKED != 0;
     let enabled = unsafe { IsWindowEnabled(control) } != 0;
-    let switch = unsafe { GetDlgCtrlID(control) } == ACTION_NO_MIRROR;
-    fill(dc, &rect, p.card);
-    let width = px(if switch { 28 } else { 14 });
-    let y = (rect.bottom - px(14)) / 2;
-    let icon = RECT {
-        left: if switch { rect.right - width } else { 0 },
-        top: y,
-        right: if switch { rect.right } else { width },
-        bottom: y + px(14),
-    };
-    rounded(
-        dc,
-        icon,
-        px(if switch { 14 } else { 4 }),
-        if checked { p.accent } else { p.input },
-        if checked { p.accent } else { p.muted },
-    );
-    if switch {
-        let left = icon.left + if checked { width - px(12) } else { px(2) };
-        let color = if checked { p.on_accent } else { p.muted };
-        rounded(
-            dc,
-            RECT {
-                left,
-                top: y + px(2),
-                right: left + px(10),
-                bottom: y + px(12),
-            },
-            px(10),
-            color,
-            color,
-        );
-    } else if checked {
-        let mark = [b'v' as u16];
-        draw_label(dc, control, &mark, icon, p.on_accent, DT_CENTER);
-    }
+    let focused = enabled && unsafe { GetFocus() } == control;
+    let hot = enabled && (hovering(control) || state & BST_PUSHED != 0);
     let mut label = [0u16; 128];
     let count = unsafe { GetWindowTextW(control, label.as_mut_ptr(), label.len() as i32) };
-    let text = RECT {
-        left: if switch {
-            rect.left
+    let label = &label[..count as usize];
+    fill(dc, &rect, p.card);
+
+    if let Some(segment) = ACTION_BACKGROUNDS.iter().position(|&(item, _)| item == id) {
+        let mut preview = RECT::default();
+        unsafe { GetClientRect(GetDlgItem(parent, pages::PREVIEW), &mut preview) };
+        let stacked = rect.right == preview.right;
+        let mut shape = rect;
+        if !stacked && segment != 0 {
+            shape.left -= px(6);
+        }
+        if !stacked && segment != ACTION_BACKGROUNDS.len() - 1 {
+            shape.right += px(6);
+        }
+        let (surface, edge) = if !enabled {
+            (if checked { p.tint } else { p.input }, p.line)
+        } else if checked {
+            (p.accent, p.accent)
+        } else if hot {
+            (p.tint, p.accent)
+        } else if focused {
+            (p.input, p.accent)
         } else {
-            icon.right + px(6)
-        },
+            (p.input, p.line)
+        };
+        rounded(dc, shape, px(12), surface, edge);
+        if !stacked && segment != 0 {
+            fill(dc, &RECT { right: 1, ..rect }, p.line);
+        }
+        let color = if !enabled {
+            p.disabled
+        } else if checked {
+            p.on_accent
+        } else if hot || focused {
+            p.accent
+        } else {
+            p.ink
+        };
+        draw_label(dc, control, label, rect, color, DT_CENTER);
+        if focused && enabled {
+            let line = RECT {
+                left: rect.left + px(8),
+                right: rect.right - px(8),
+                top: rect.bottom - px(4),
+                bottom: rect.bottom - px(2),
+            };
+            fill(dc, &line, if checked { p.on_accent } else { p.accent });
+        }
+        return;
+    }
+
+    let switch = matches!(
+        id,
+        MIRROR | TURN | HIDE_GEAR | LAUNCH_AT_LOGIN | QUIET | ACTION_NO_MIRROR
+    );
+    let width = px(if switch { 30 } else { 16 });
+    let height = px(16);
+    let top = (rect.bottom - height) / 2;
+    let left = if switch {
+        rect.right - width - px(2)
+    } else {
+        px(2)
+    };
+    let icon = RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    };
+    let accent = if enabled { p.accent } else { p.disabled };
+    let surface = if checked {
+        accent
+    } else if hot {
+        p.tint
+    } else {
+        p.input
+    };
+    let edge = if checked || hot || focused {
+        accent
+    } else if enabled {
+        p.muted
+    } else {
+        p.line
+    };
+    rounded(dc, icon, px(if switch { 16 } else { 5 }), surface, edge);
+    if switch {
+        let left = icon.left + if checked { width - px(13) } else { px(3) };
+        let knob = RECT {
+            left,
+            top: top + px(3),
+            right: left + px(10),
+            bottom: icon.bottom - px(3),
+        };
+        let color = if checked {
+            p.on_accent
+        } else if enabled {
+            p.muted
+        } else {
+            p.disabled
+        };
+        rounded(dc, knob, px(10), color, color);
+    } else if checked {
+        checkmark(dc, icon, dpi, p.on_accent);
+    }
+    let text = RECT {
+        left: if switch { px(2) } else { icon.right + px(7) },
         right: if switch {
             icon.left - px(6)
         } else {
-            rect.right
+            rect.right - px(2)
         },
         ..rect
     };
     draw_label(
         dc,
         control,
-        &label[..count as usize],
+        label,
         text,
         if enabled { p.ink } else { p.disabled },
         DT_LEFT,
     );
-    if unsafe { GetFocus() } == control {
-        unsafe {
-            DrawFocusRect(
-                dc,
-                &RECT {
-                    left: px(1),
-                    top: px(2),
-                    bottom: rect.bottom - px(2),
-                    ..rect
-                },
-            )
+    if focused {
+        let line = RECT {
+            top: icon.bottom + 1,
+            bottom: icon.bottom + 2,
+            ..icon
         };
+        fill(dc, &line, p.accent);
     }
 }
 
@@ -1010,11 +1185,17 @@ pub(super) unsafe extern "system" fn edit_proc(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    if matches!(message, WM_GETOBJECT | WM_NCDESTROY) && GetDlgCtrlID(hwnd) == ACTION_QUERY {
+        if let Some(result) =
+            super::search_accessibility::window_message(hwnd, message, wparam, lparam)
+        {
+            return result;
+        }
+    }
     let result = DefSubclassProc(hwnd, message, wparam, lparam);
     if matches!(message, WM_PAINT | WM_PRINTCLIENT | WM_PRINT) && GetWindowTextLengthW(hwnd) == 0 {
         let hint = match GetDlgCtrlID(hwnd) {
             ACTION_FOOT_X | ACTION_FOOT_Y => "默认",
-            ACTION_NEXT => "播完回待机",
             _ => return result,
         };
         let mut bounds = RECT::default();
@@ -1068,27 +1249,44 @@ pub(super) unsafe extern "system" fn control_proc(
     wparam: WPARAM,
     lparam: LPARAM,
     _: usize,
-    combo: usize,
+    kind: usize,
 ) -> LRESULT {
     match message {
-        WM_PAINT if wparam != 0 => {
-            paint_control(hwnd, wparam as HDC, combo != 0);
+        WM_MOUSEMOVE => {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_QUERY,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            TrackMouseEvent(&mut track);
+            if track.dwFlags & TME_LEAVE == 0 || track.hwndTrack != hwnd {
+                track.dwFlags = TME_LEAVE;
+                track.hwndTrack = hwnd;
+                TrackMouseEvent(&mut track);
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
+            let result = DefSubclassProc(hwnd, message, wparam, lparam);
+            result
+        }
+        WM_PAINT if kind < 2 && wparam != 0 => {
+            paint_control(hwnd, wparam as HDC, kind == 1);
             0
         }
-        WM_PAINT => {
+        WM_PAINT if kind < 2 => {
             let mut paint = PAINTSTRUCT::default();
             let dc = BeginPaint(hwnd, &mut paint);
-            paint_control(hwnd, dc, combo != 0);
+            paint_control(hwnd, dc, kind == 1);
             EndPaint(hwnd, &paint);
             0
         }
-        WM_PRINTCLIENT | WM_PRINT => {
-            paint_control(hwnd, wparam as HDC, combo != 0);
+        WM_PRINTCLIENT | WM_PRINT if kind < 2 => {
+            paint_control(hwnd, wparam as HDC, kind == 1);
             0
         }
-        WM_ERASEBKGND => 1,
-        WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE | BM_SETCHECK | CB_SETCURSEL | WM_LBUTTONUP
-        | WM_KEYUP => {
+        WM_ERASEBKGND if kind < 2 => 1,
+        WM_SETFOCUS | WM_KILLFOCUS | WM_ENABLE | BM_SETCHECK | CB_SETCURSEL | CB_SHOWDROPDOWN
+        | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_CAPTURECHANGED | WM_MOUSELEAVE | WM_KEYUP => {
             let result = DefSubclassProc(hwnd, message, wparam, lparam);
             InvalidateRect(hwnd, ptr::null(), 0);
             result

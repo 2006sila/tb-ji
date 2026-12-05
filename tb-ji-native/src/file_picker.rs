@@ -25,6 +25,8 @@ pub(super) const READY: u32 = WM_APP + 32;
 pub(super) enum Operation {
     Asset(i32),
     Pack { export: bool },
+    Profile { export: bool },
+    Diagnostics,
 }
 
 pub(super) struct Picker {
@@ -74,9 +76,17 @@ impl Pet {
             Ok(Some(path)) => match operation {
                 Operation::Asset(field) => self.asset_picked(field, path)?,
                 Operation::Pack { export } => self.start_pack_job(path, export),
+                Operation::Profile { export } => self.start_profile_job(path, export),
+                Operation::Diagnostics => self.export_diagnostics(&path),
             },
             Ok(None) => {}
-            Err(error) => self.set_media_status(error),
+            Err(error) => match operation {
+                Operation::Profile { .. } | Operation::Diagnostics => {
+                    self.system_status = Some(error);
+                    self.refresh_system();
+                }
+                _ => self.set_media_status(error),
+            },
         }
         Ok(())
     }
@@ -100,9 +110,20 @@ fn show(owner: ShellWindow, operation: Operation) -> windows::core::Result<Optio
             w!("*.tbjactions"),
             Some(w!("tbjactions")),
         ),
+        Operation::Profile { .. } => (
+            w!("TB 姬配置备份"),
+            w!("*.tbjprofile"),
+            Some(w!("tbjprofile")),
+        ),
+        Operation::Diagnostics => (w!("TB 姬诊断报告"), w!("*.json"), Some(w!("json"))),
         Operation::Asset(_) => unreachable!("unexpected asset picker"),
     };
-    let save = matches!(operation, Operation::Pack { export: true });
+    let save = matches!(
+        operation,
+        Operation::Pack { export: true }
+            | Operation::Profile { export: true }
+            | Operation::Diagnostics
+    );
     let (class, options) = if save {
         (&FileSaveDialog, FOS_OVERWRITEPROMPT | FOS_PATHMUSTEXIST)
     } else {
@@ -122,6 +143,10 @@ fn show(owner: ShellWindow, operation: Operation) -> windows::core::Result<Optio
             }])?;
             if let Some(extension) = extension {
                 dialog.SetDefaultExtension(extension)?;
+            }
+            if matches!(operation, Operation::Diagnostics) {
+                let title = crate::window::wide(&crate::diagnostics::suggested_file_name());
+                dialog.SetFileName(windows::core::PCWSTR(title.as_ptr()))?;
             }
             match dialog.Show(Some(owner)) {
                 Ok(()) => {}

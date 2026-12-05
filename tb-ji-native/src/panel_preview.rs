@@ -13,6 +13,7 @@ use windows_sys::Win32::Graphics::Gdi::{
 
 use super::*;
 use crate::{
+    action_seam::{PreviewClip, Seam},
     motion::{self, ActionOptions, Source},
     scene::{self, Bubble, Scene},
     video::Request,
@@ -24,11 +25,13 @@ static NEXT_ACTION: AtomicU64 = AtomicU64::new(1);
 
 struct ActionPreview {
     id: u64,
-    source: Source,
-    options: ActionOptions,
+    clips: Vec<PreviewClip>,
+    current: usize,
+    group: bool,
     idle: Source,
     style: (u8, bool),
     playing: bool,
+    switching: bool,
     error: Option<String>,
     frame: Option<Frame>,
     queued: Option<(Instant, Option<Frame>)>,
@@ -37,6 +40,16 @@ struct ActionPreview {
     total: Option<Duration>,
     ended: bool,
     layout: Option<ActionLayout>,
+}
+
+impl ActionPreview {
+    fn clip(&self) -> &PreviewClip {
+        &self.clips[self.current]
+    }
+
+    fn options(&self) -> &ActionOptions {
+        &self.clip().options
+    }
 }
 
 struct ActionLayout {
@@ -57,6 +70,14 @@ impl ActionPreview {
     fn advance(&mut self, now: Instant) -> Option<Vec<u8>> {
         let (due, frame) = self.queued.take_if(|(due, _)| now >= *due)?;
         let Some(frame) = frame else {
+            if self.current + 1 < self.clips.len() {
+                self.current += 1;
+                self.first_pts = None;
+                self.clock = None;
+                self.layout = None;
+                self.switching = true;
+                return None;
+            }
             self.playing = false;
             self.ended = true;
             return None;
@@ -91,7 +112,8 @@ enum IdleReference {
 pub(crate) struct Preview {
     scene: Scene,
     bounds: RECT,
-    bubble: Option<Bubble>,
+    bubble: Option<((i32, i32, u32), Bubble)>,
+    bubble_bounds: RECT,
     avatar: Option<(PathBuf, AvatarMode)>,
     still: Option<Result<Frame, String>>,
     pending_still: Option<u64>,
@@ -99,6 +121,7 @@ pub(crate) struct Preview {
     ready: bool,
     failed: bool,
     action: Option<ActionPreview>,
+    seam: Option<Seam>,
     idle_reference: Option<IdleReference>,
     idle_scene: Scene,
     repaint: bool,
@@ -120,10 +143,7 @@ impl Preview {
         idle: &Source,
         requests: &Sender<Request>,
     ) -> crate::Result<()> {
-        let id = NEXT_ACTION.fetch_add(1, Ordering::Relaxed);
-        requests.send(Request::ActionPreview(id, action.source.clone()))?;
-        self.action = Some(ActionPreview {
-            id,
+        let clip = PreviewClip {
             source: action.source.clone(),
             options: ActionOptions {
                 foot: options.foot,
@@ -131,9 +151,41 @@ impl Preview {
                 no_mirror: options.no_mirror,
                 ..ActionOptions::default()
             },
+        };
+        self.start_clips(std::slice::from_ref(&clip), style, idle, requests, false)
+    }
+
+    /// Streams a whole action group. Each clip's own display options apply to
+    /// that clip, so a chain keeps its authored foot and scale across the seam.
+    pub(crate) fn start_group(
+        &mut self,
+        clips: &[PreviewClip],
+        style: (u8, bool),
+        idle: &Source,
+        requests: &Sender<Request>,
+    ) -> crate::Result<()> {
+        self.start_clips(clips, style, idle, requests, true)
+    }
+
+    fn start_clips(
+        &mut self,
+        clips: &[PreviewClip],
+        style: (u8, bool),
+        idle: &Source,
+        requests: &Sender<Request>,
+        group: bool,
+    ) -> crate::Result<()> {
+        let id = NEXT_ACTION.fetch_add(1, Ordering::Relaxed);
+        requests.send(Request::ActionPreview(id, clips[0].source.clone()))?;
+        self.action = Some(ActionPreview {
+            id,
+            clips: clips.to_vec(),
+            current: 0,
+            group,
             idle: idle.clone(),
             style,
             playing: true,
+            switching: false,
             error: None,
             frame: None,
             queued: None,
@@ -143,9 +195,49 @@ impl Preview {
             ended: false,
             layout: None,
         });
+        self.seam = None;
         self.ready = false;
         self.repaint = true;
         Ok(())
+    }
+
+    pub(crate) fn start_seam(
+        &mut self,
+        a: PreviewClip,
+        b: PreviewClip,
+        style: (u8, bool),
+        requests: &Sender<Request>,
+    ) -> crate::Result<()> {
+        let id = NEXT_ACTION.fetch_add(1, Ordering::Relaxed);
+        self.action = None;
+        self.seam = Some(Seam::start(id, a, b, requests)?);
+        self.background = style.0;
+        self.ready = false;
+        self.repaint = true;
+        Ok(())
+    }
+
+    pub(crate) fn seam_active(&self) -> bool {
+        self.seam.is_some()
+    }
+
+    pub(crate) fn seam_ready(&self) -> bool {
+        self.seam.as_ref().is_some_and(Seam::ready)
+    }
+
+    pub(crate) fn seam_step(&mut self, delta: i32) -> bool {
+        match &mut self.seam {
+            Some(seam) => seam.step(delta),
+            None => false,
+        }
+    }
+
+    pub(crate) fn seam_status(&self) -> Option<String> {
+        self.seam.as_ref()?.status()
+    }
+
+    pub(crate) fn seam_error(&self) -> Option<&str> {
+        self.seam.as_ref()?.error()
     }
 
     pub(crate) fn action_finished(
@@ -155,6 +247,13 @@ impl Preview {
         total: Option<Duration>,
         requests: &Sender<Request>,
     ) -> bool {
+        if let Some(seam) = &mut self.seam {
+            if seam.matches(id) {
+                seam.on_response(result, requests);
+                self.repaint = true;
+                return true;
+            }
+        }
         let Some(action) = &mut self.action else {
             return false;
         };
@@ -182,9 +281,7 @@ impl Preview {
     pub(super) fn action_progress(&self) -> Option<(Duration, Option<Duration>)> {
         let action = self.action.as_ref()?;
         let frame = action.frame.as_ref()?;
-        let first = action
-            .first_pts
-            .expect("preview frame follows its first PTS");
+        let first = action.first_pts?;
         let elapsed = Duration::from_micros(frame.pts.saturating_sub(first).max(0) as u64);
         if action.ended {
             let end = elapsed + frame.duration;
@@ -202,13 +299,26 @@ impl Preview {
         action.stop(requests);
     }
 
-    pub(crate) fn stop_action(&mut self, requests: &Sender<Request>) {
+    /// Stops an action group and any seam comparison. The worker accepts one
+    /// stop marker either way, so both are released through the same request.
+    pub(crate) fn stop_previews(&mut self, requests: &Sender<Request>) -> bool {
+        let mut stopped = false;
         if let Some(mut action) = self.action.take() {
             action.stop(requests);
+            stopped = true;
+        }
+        if self.seam.take().is_some() {
+            stopped = true;
+        }
+        if stopped {
+            if let Err(error) = requests.send(Request::ActionPreviewStop) {
+                eprintln!("停止动作预览：{error}");
+            }
             self.ready = false;
             self.repaint = true;
             self.frame_changed();
         }
+        stopped
     }
 
     pub(crate) fn action_deadline(&self) -> Option<Instant> {
@@ -221,6 +331,12 @@ impl Preview {
 
     pub(crate) fn action_playing(&self) -> bool {
         self.action.as_ref().is_some_and(|action| action.playing)
+    }
+
+    pub(crate) fn action_group_playing(&self) -> bool {
+        self.action
+            .as_ref()
+            .is_some_and(|action| action.group && action.playing)
     }
 
     pub(crate) fn set_action_style(&mut self, style: (u8, bool)) {
@@ -241,6 +357,9 @@ impl Preview {
         self.repaint = true;
         if let Some(action) = &mut self.action {
             action.layout = None;
+        }
+        if let Some(seam) = &mut self.seam {
+            seam.invalidate();
         }
     }
 
@@ -284,6 +403,13 @@ impl Preview {
         self.failed = false;
     }
 
+    /// Forces the next preview frame to recompose while keeping the cached
+    /// bubble sprite, whose pixels do not depend on these fields.
+    pub(super) fn invalidate_frame(&mut self) {
+        self.frame_changed();
+        self.repaint = true;
+    }
+
     pub(super) fn update(
         &mut self,
         view: HWND,
@@ -294,6 +420,18 @@ impl Preview {
     ) {
         if std::mem::take(&mut self.repaint) {
             unsafe { InvalidateRect(view, ptr::null(), 0) };
+        }
+        if self.seam.is_some() {
+            let result = self.render_seam(view, dpi, pet);
+            if let Err(error) = result {
+                let message = error.to_string();
+                if let Some(seam) = &mut self.seam {
+                    seam.set_error(message.clone());
+                }
+                eprintln!("接缝预览：{message}");
+                unsafe { InvalidateRect(view, ptr::null(), 0) };
+            }
+            return;
         }
         if self.action.is_some() {
             if let Err(error) = self.render_action(view, dpi, pet, now) {
@@ -312,6 +450,18 @@ impl Preview {
         }
     }
 
+    fn render_seam(&mut self, view: HWND, dpi: u32, pet: &crate::Pet) -> crate::Result<()> {
+        let mirrored = pet.store.settings.mirrored;
+        let mut area = RECT::default();
+        unsafe { GetClientRect(view, &mut area) };
+        let seam = self.seam.as_mut().unwrap();
+        if seam.needs_compose(area, dpi, mirrored) {
+            seam.compose(area, dpi, mirrored)?;
+            unsafe { InvalidateRect(view, ptr::null(), 0) };
+        }
+        Ok(())
+    }
+
     fn render_action(
         &mut self,
         view: HWND,
@@ -321,7 +471,7 @@ impl Preview {
     ) -> crate::Result<()> {
         let action = self.action.as_mut().unwrap();
         let idle_mirror = pet.store.settings.mirrored;
-        let mirror = idle_mirror && !action.options.no_mirror;
+        let mirror = idle_mirror && !action.options().no_mirror;
         if action.style.1 && self.idle_reference.is_none() {
             let id = NEXT_STILL.fetch_add(1, Ordering::Relaxed);
             pet.worker.requests.send(Request::Preview(id, None))?;
@@ -330,6 +480,13 @@ impl Preview {
         let ended_before = action.ended;
         let pixels = action.advance(now);
         let finished = action.ended && !ended_before;
+        let switched = std::mem::take(&mut action.switching);
+        if switched {
+            let source = action.clip().source.clone();
+            pet.worker
+                .requests
+                .send(Request::ActionPreview(action.id, source))?;
+        }
         let layout_changed = action
             .layout
             .as_ref()
@@ -340,8 +497,8 @@ impl Preview {
             let width = area.right - area.left;
             let height = area.bottom - area.top;
             let base = (width.min(height) * 4 / 5).max(1) as u32;
-            let size = (base * u32::from(action.options.scale) + 50) / 100;
-            let anchor = action.options.anchor(&action.source, size);
+            let size = (base * u32::from(action.options().scale) + 50) / 100;
+            let anchor = action.options().anchor(&action.clip().source, size);
             let idle_anchor = action.idle.anchor(base);
             let idle_x = if idle_mirror {
                 base as i32 - idle_anchor.x
@@ -376,7 +533,10 @@ impl Preview {
                 idle_bounds,
             });
         }
-        if pixels.is_some() || layout_changed || finished {
+        // While a group switches clips the previous frame stays on screen; it
+        // is recomposed only after the new clip's first frame sets its PTS.
+        let ready_frame = action.first_pts.is_some();
+        if (pixels.is_some() || layout_changed || finished) && ready_frame {
             if let Some(frame) = &action.frame {
                 let body = action.layout.as_ref().unwrap().body;
                 self.bounds = compose_frame(&mut self.scene, frame, body, mirror)?;
@@ -423,58 +583,75 @@ impl Preview {
         self.next = Some(now + Duration::from_millis(66));
         let mut area = RECT::default();
         unsafe { GetClientRect(view, &mut area) };
-        let mut size = (f64::from(physical(104, dpi)) * settings.scale / 0.72).round() as u32;
-        let anchor = if let Some(id) = clip {
-            let action = &pet.catalog.actions[id];
-            size = (size * u32::from(action.options.scale) + 50) / 100;
-            action.anchor(size)
-        } else {
-            pet.catalog.fallback.anchor(size)
-        };
+        let base_body = pet.body(clip, None);
         let mirror = pet.clip_mirrored(clip);
-        let anchor_x = if mirror {
-            size as i32 - anchor.x
-        } else {
-            anchor.x
-        };
-        let foot = POINT {
-            x: (area.right - size as i32) / 2 + anchor_x,
-            y: area.bottom - physical(36, dpi),
-        };
         let press = pet.press_pose();
-        let body = scene::body_rect(foot, size as i32, anchor, mirror, press);
+        let body = pet.body(clip, press);
         let (body, angle) = if let Some(pose) = press {
             (body, pose.angle)
         } else if let Some(pose) = pet.idle_pose(now) {
-            (crate::idle::pose_rect(body, dpi, pose), pose.angle)
+            (crate::idle::pose_rect(body, pet.dpi, pose), pose.angle)
         } else {
             (body, 0.)
         };
         let reaction = crate::proximity::Reaction { dx: 0., angle };
-        if self.bubble.is_none() {
-            self.bubble = Some(Bubble::new(
+        let bubble_rect = pet.bubble_rect(body);
+        let bubble_size = (
+            bubble_rect.right - bubble_rect.left,
+            bubble_rect.bottom - bubble_rect.top,
+            pet.dpi,
+        );
+        if self
+            .bubble
+            .as_ref()
+            .is_none_or(|(size, _)| *size != bubble_size)
+        {
+            let bubble = Bubble::new(
                 Cow::Borrowed("我在。"),
                 now,
                 crate::speech::Priority::Ambient,
-                dpi,
+                pet.dpi,
                 settings,
                 pet.media.background.as_ref(),
                 pet.bubble_font(),
-                area,
-            )?);
+                pet.work_area,
+            )?;
+            self.bubble = Some((bubble_size, bubble));
         }
-        let bubble = self
-            .bubble
-            .as_ref()
-            .map(|bubble| (bubble.rect(body, area), bubble));
+        // Fit the desktop layout with one scale for the character, bubble and
+        // their separation. Keep the unsquashed body in the fit during poses.
+        let content = scene::union(base_body, bubble_rect);
+        let width = f64::from(content.right - content.left);
+        let height = f64::from(content.bottom - content.top);
+        let pad = physical(12, dpi);
+        let zoom = (f64::from(physical(104, dpi)) / f64::from(crate::character_size(None, 0.72)))
+            .min(f64::from((area.right - 2 * pad).max(1)) / width)
+            .min(f64::from((area.bottom - 2 * pad).max(1)) / height);
+        let left = (area.right - (width * zoom).round() as i32) / 2;
+        let top = (area.bottom - (height * zoom).round() as i32) / 2;
+        let point = |x, y| POINT {
+            x: left + (f64::from(x - content.left) * zoom).round() as i32,
+            y: top + (f64::from(y - content.top) * zoom).round() as i32,
+        };
+        let rect = |bounds: RECT| {
+            let start = point(bounds.left, bounds.top);
+            let end = point(bounds.right, bounds.bottom);
+            RECT {
+                left: start.x,
+                top: start.y,
+                right: end.x.max(start.x + 1),
+                bottom: end.y.max(start.y + 1),
+            }
+        };
+        self.bubble_bounds = rect(bubble_rect);
         let (bounds, _) = self.scene.compose(
             &frame.pixels,
             frame.canvas,
-            body,
+            rect(body),
             mirror,
-            bubble,
+            None,
             reaction,
-            press.map(|_| foot),
+            press.map(|_| point(pet.foot.x, pet.foot.y)),
             &[],
             scene::BodyTint::None,
         )?;
@@ -495,6 +672,24 @@ impl Preview {
         let region = begin_preview_clip(draw, hwnd, p.card);
         if actions {
             paint_action_background(draw, self.background, p.checker);
+            if let Some(seam) = &self.seam {
+                let backdrop = match self.background {
+                    1 => 0xffffff,
+                    2 => 0x151319,
+                    _ => p.checker[0],
+                };
+                let red = (backdrop >> 16) & 0xff;
+                let green = (backdrop >> 8) & 0xff;
+                let blue = backdrop & 0xff;
+                let text = if 299 * red + 587 * green + 114 * blue > 140_000 {
+                    0x27233c
+                } else {
+                    0xffffff
+                };
+                seam.paint(draw, text);
+                end_preview_clip(draw, region);
+                return;
+            }
             if self.action.is_none() {
                 if let (Some(kind), Some(thumbnails)) = (self.poster, thumbnails) {
                     let bounds = draw.rcItem;
@@ -521,6 +716,19 @@ impl Preview {
         }
         if self.ready {
             paint_scene(draw, &self.scene, self.bounds, 255);
+            if self.action.is_none() {
+                if let Some((_, bubble)) = &self.bubble {
+                    let sprite = bubble.sprite();
+                    paint_bitmap(
+                        draw,
+                        sprite,
+                        self.bubble_bounds,
+                        sprite.width,
+                        sprite.height,
+                        255,
+                    );
+                }
+            }
         }
         if let Some(action) = &self.action {
             if let (true, Some(layout)) = (action.style.1, &action.layout) {
@@ -562,12 +770,12 @@ fn end_preview_clip(draw: &DRAWITEMSTRUCT, saved: i32) {
     }
 }
 
-fn compose_frame(
+pub(crate) fn compose_frame(
     scene: &mut Scene,
     frame: &Frame,
     body: RECT,
     mirror: bool,
-) -> crate::Result<RECT> {
+) -> std::io::Result<RECT> {
     let (bounds, _) = scene.compose(
         &frame.pixels,
         frame.canvas,
@@ -582,8 +790,25 @@ fn compose_frame(
     Ok(bounds)
 }
 
-fn paint_scene(draw: &DRAWITEMSTRUCT, scene: &Scene, bounds: RECT, alpha: u8) {
-    let bitmap = scene.bitmap.as_ref().unwrap();
+pub(crate) fn paint_scene(draw: &DRAWITEMSTRUCT, scene: &Scene, bounds: RECT, alpha: u8) {
+    paint_bitmap(
+        draw,
+        scene.bitmap.as_ref().unwrap(),
+        bounds,
+        bounds.right - bounds.left,
+        bounds.bottom - bounds.top,
+        alpha,
+    );
+}
+
+fn paint_bitmap(
+    draw: &DRAWITEMSTRUCT,
+    bitmap: &window::Bitmap,
+    bounds: RECT,
+    source_width: i32,
+    source_height: i32,
+    alpha: u8,
+) {
     let width = bounds.right - bounds.left;
     let height = bounds.bottom - bounds.top;
     unsafe {
@@ -596,8 +821,8 @@ fn paint_scene(draw: &DRAWITEMSTRUCT, scene: &Scene, bounds: RECT, alpha: u8) {
             bitmap.dc,
             0,
             0,
-            width,
-            height,
+            source_width,
+            source_height,
             BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
                 BlendFlags: 0,

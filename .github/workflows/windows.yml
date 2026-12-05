@@ -1,0 +1,67 @@
+name: Windows x64
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  portable:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Set up Rust
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt
+          rustup default 1.100.1
+      - uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/tbji-deps/*.zip
+          key: windows-media-${{ hashFiles('scripts/package_windows.py') }}
+      - name: Verify and prepare FFmpeg inputs
+        run: |
+          $sdk = python -B scripts/package_windows.py prepare "$env:RUNNER_TEMP/tbji-deps"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "FFMPEG_DIR=$sdk" >> $env:GITHUB_ENV
+          "$sdk\bin" >> $env:GITHUB_PATH
+      - name: Check formatting and run Rust tests
+        run: |
+          cargo fmt --check --manifest-path tb-ji-native/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path tb-ji-native/Cargo.toml
+      - name: Build and package
+        run: |
+          cargo build --locked --release --manifest-path tb-ji-native/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -B scripts/package_windows.py package tb-ji-native/target/release/tb-ji-native.exe "$env:RUNNER_TEMP/tbji-deps/TB-Ji-Pet-Windows-x64-0.5.2.zip" dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $portable = Get-Item dist/TB-Ji-Pet-Windows-x64-*.zip
+          $version = $portable.BaseName -replace '^TB-Ji-Pet-Windows-x64-', ''
+          git archive --format=zip --prefix="tb-ji-$version/" -o "dist/TB-Ji-Pet-Source-$version.zip" HEAD
+      - name: Verify final portable ZIP
+        run: |
+          $portable = Get-Item dist/TB-Ji-Pet-Windows-x64-*.zip
+          python -B scripts/smoke_windows.py $portable.FullName
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tb-ji-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error

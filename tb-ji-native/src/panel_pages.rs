@@ -74,7 +74,7 @@ pub(super) const LABELS: [(i32, &str); 24] = [
     (ACTION_SCALE_LABEL, "缩放 %"),
     (ACTION_WEIGHT_LABEL, "权重"),
     (ACTION_TRIGGER_LABEL, "触发方式"),
-    (ACTION_NEXT_LABEL, "后续动作 ID"),
+    (ACTION_NEXT_LABEL, "后续动作"),
     (ACTION_PREVIEW_NAME, ""),
     (ACTION_NOTE, "管理内置和导入的动作，预览并调整播放设置。"),
     (ACTION_FOOTER, "TB 姬桌宠"),
@@ -228,14 +228,19 @@ const PAGES: [(&str, &[Placement]); 10] = [
     (
         "专注计时",
         &[
-            control(FOCUS_ENABLED, 185, 106, 286, 29),
-            control(FOCUS_NOTIFY, 185, 143, 286, 29),
-            slider(FOCUS_MINUTES, 185, 191, 137),
-            slider(BREAK_MINUTES, 334, 191, 137),
-            control(FOCUS_STATUS, 185, 262, 286, 26),
-            control(FOCUS_BUTTONS[0], 185, 300, 88, 30),
-            control(FOCUS_BUTTONS[1], 282, 300, 92, 30),
-            control(FOCUS_BUTTONS[2], 383, 300, 88, 30),
+            control(FOCUS_ENABLED, 185, 98, 286, 26),
+            control(FOCUS_NOTIFY, 185, 128, 286, 26),
+            slider(FOCUS_MINUTES, 185, 166, 137),
+            slider(BREAK_MINUTES, 334, 166, 137),
+            combo(FOCUS_PRESET, 215),
+            control(FOCUS_SAVE_PRESET, 185, 244, 137, 26),
+            control(FOCUS_REMINDER, 334, 244, 137, 26),
+            slider(FOCUS_REMINDER_MINUTES, 185, 276, 137),
+            control(FOCUS_PRESET_STATUS, 334, 276, 137, 44),
+            control(FOCUS_STATUS, 185, 330, 286, 26),
+            control(FOCUS_BUTTONS[0], 185, 366, 88, 30),
+            control(FOCUS_BUTTONS[1], 282, 366, 92, 30),
+            control(FOCUS_BUTTONS[2], 383, 366, 88, 30),
         ],
     ),
     (
@@ -263,7 +268,16 @@ const PAGES: [(&str, &[Placement]); 10] = [
         "系统",
         &[
             control(LAUNCH_AT_LOGIN, 185, 106, 286, 29),
-            control(SYSTEM_STATUS, 185, 151, 286, 100),
+            control(QUIET, 185, 139, 286, 27),
+            combo(HOTKEY_FIELDS[0], 173),
+            combo(HOTKEY_FIELDS[1], 208),
+            combo(HOTKEY_FIELDS[2], 243),
+            combo(HOTKEY_FIELDS[3], 278),
+            control(HOTKEY_STATUS, 185, 309, 286, 40),
+            control(BACKUP_EXPORT, 185, 352, 89, 30),
+            control(BACKUP_RESTORE, 283, 352, 89, 30),
+            control(DIAGNOSTICS_EXPORT, 382, 352, 89, 30),
+            control(SYSTEM_STATUS, 185, 389, 286, 64),
         ],
     ),
 ];
@@ -309,6 +323,14 @@ const ACTION_CONTROLS: &[i32] = &[
     ACTION_BG_WHITE,
     ACTION_BG_BLACK,
     ACTION_REFERENCE,
+    ACTION_GROUP,
+    ACTION_SEAM,
+    ACTION_SEAM_PREV,
+    ACTION_SEAM_NEXT,
+    ACTION_QUERY_LABEL,
+    ACTION_QUERY,
+    ACTION_FILTER,
+    ACTION_FAVORITE,
     ACTION_PREVIEW_NAME,
     ACTION_PROGRESS,
     ACTION_TIME,
@@ -414,7 +436,7 @@ pub(super) fn show(hwnd: HWND, selected: i32) {
                 GetDlgItem(hwnd, HEADING),
                 window::wide(ACTION_TITLE).as_ptr(),
             );
-            "动作预览"
+            "预览"
         } else {
             "即时预览"
         };
@@ -453,20 +475,68 @@ const CONTENT_LEFT: i32 = SIDEBAR_WIDTH + 12;
 const CONTENT_TOP: i32 = 70;
 const CONTENT_MARGIN: i32 = 12;
 const GAP: i32 = 8;
+const GAP_MIN: i32 = 2;
+const GAP_MAX: i32 = 16;
 const LABEL_HEIGHT: i32 = 15;
-const COMBO_HEIGHT: i32 = 150;
+const COMBO_HEIGHT: i32 = FIELD_HEIGHT + 8 * COMBO_ROW_HEIGHT + 4;
 const WIDE_CARDS: i32 = 756;
-const MIN_WIDE_LIBRARY: i32 = 152;
-const WIDE_INSET: i32 = 12;
-const COMPACT_INSET: i32 = 10;
+const WIDE_INSET: i32 = 8;
+const COMPACT_INSET: i32 = 8;
 const FOOTER_HEIGHT: i32 = 18;
 const FOOTER_GAP: i32 = 8;
 const BOTTOM_MARGIN: i32 = 6;
+const MIN_WIDE_LIBRARY: i32 = 152;
+const MIN_WIDE_EDITOR: i32 = 329;
+const MIN_SHORT_LIBRARY: i32 = 148;
+const MIN_SHORT_PREVIEW: i32 = 110;
+const MIN_SHORT_EDITOR: i32 = 150;
+const COMPACT_LEFT_PERCENT: i32 = 43;
+const LIBRARY_SPLIT_PERCENT: i32 = 42;
+const LIBRARY_MIN_HEIGHT: i32 = 154;
+const LIBRARY_MAX_HEIGHT: i32 = 200;
+const SEARCH_LABEL_WIDTH: i32 = 48;
+const SEARCH_GAP: i32 = 4;
+const SEARCH_MIN_EDIT: i32 = 80;
+const SEARCH_MIN_FILTER: i32 = 48;
+const SEARCH_MAX_FILTER: i32 = 94;
+const SEARCH_INLINE_MIN: i32 =
+    SEARCH_LABEL_WIDTH + 2 * SEARCH_GAP + SEARCH_MIN_EDIT + SEARCH_MIN_FILTER;
+const PREVIEW_LABEL_MIN: i32 = 58;
+const PREVIEW_NAME_MIN: i32 = 36;
+const PREVIEW_ROW: i32 = 20;
+const PREVIEW_IMAGE_MIN: i32 = 60;
+const PREVIEW_PAD: i32 = 4;
+const PREVIEW_TIGHT_PAD: i32 = 2;
+const PREVIEW_STEP: i32 = 40;
+const PLAY_WIDTH: i32 = 50;
+const TIME_WIDTH: i32 = 40;
+const PROGRESS_HEIGHT: i32 = 6;
+const PROGRESS_MIN: i32 = 40;
+const MIRROR_HEIGHT: i32 = 20;
+const BUTTON_HEIGHT: i32 = 24;
+const STACK_BUTTON_HEIGHT: i32 = 22;
+const EDITOR_BUTTON_STACK: i32 = 220;
+
+pub(super) fn action_row_height(width: i32) -> i32 {
+    if width < WIDE_CARDS {
+        32
+    } else {
+        30
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mode {
+    Compact,
+    Wide,
+    Short,
+}
 
 pub(super) struct ActionCards {
     pub library: RECT,
     pub editor: RECT,
     pub preview: RECT,
+    pub mode: Mode,
 }
 
 fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
@@ -478,8 +548,8 @@ fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
     }
 }
 
-fn card_inset(wide: bool) -> i32 {
-    if wide {
+fn card_inset(mode: Mode) -> i32 {
+    if mode == Mode::Wide {
         WIDE_INSET
     } else {
         COMPACT_INSET
@@ -494,6 +564,101 @@ fn footer_top(height: i32) -> i32 {
     height - FOOTER_HEIGHT - BOTTOM_MARGIN
 }
 
+fn preview_header_height(width: i32) -> i32 {
+    if width >= PREVIEW_LABEL_MIN + PREVIEW_PAD + PREVIEW_NAME_MIN {
+        PREVIEW_ROW
+    } else {
+        2 * PREVIEW_ROW
+    }
+}
+
+fn preview_button_rows(width: i32) -> i32 {
+    if width >= 4 * PREVIEW_STEP + 3 * PREVIEW_PAD {
+        1
+    } else if width >= 2 * PREVIEW_STEP + PREVIEW_PAD {
+        2
+    } else {
+        4
+    }
+}
+
+fn preview_transport_rows(width: i32) -> i32 {
+    if width >= PLAY_WIDTH + PROGRESS_MIN + TIME_WIDTH + 2 * PREVIEW_PAD {
+        1
+    } else {
+        3
+    }
+}
+
+fn preview_background_rows(width: i32) -> i32 {
+    if width >= 3 * PREVIEW_STEP + 2 * PREVIEW_PAD {
+        1
+    } else {
+        3
+    }
+}
+
+fn preview_controls_height(width: i32, pad: i32) -> i32 {
+    let buttons = match preview_button_rows(width) {
+        1 => PREVIEW_ROW,
+        2 => 2 * PREVIEW_ROW + pad,
+        _ => 4 * PREVIEW_ROW + 3 * pad,
+    };
+    let transport = if preview_transport_rows(width) == 1 {
+        PREVIEW_ROW
+    } else {
+        2 * PREVIEW_ROW + PROGRESS_HEIGHT + 2 * pad
+    };
+    let backgrounds = if preview_background_rows(width) == 1 {
+        PREVIEW_ROW
+    } else {
+        3 * PREVIEW_ROW + 2 * pad
+    };
+    buttons + transport + backgrounds + PREVIEW_ROW + 3 * pad
+}
+
+fn preview_geometry(width: i32, height: i32) -> (i32, i32, i32) {
+    if width <= 0 || height <= 0 {
+        return (PREVIEW_ROW, PREVIEW_PAD, 0);
+    }
+    let header = preview_header_height(width);
+    let mut pad = PREVIEW_PAD;
+    let mut image = height - header - preview_controls_height(width, pad) - 2 * pad;
+    if image < PREVIEW_IMAGE_MIN {
+        pad = PREVIEW_TIGHT_PAD;
+        image = height - header - preview_controls_height(width, pad) - 2 * pad;
+    }
+    (header, pad, image.max(0))
+}
+
+fn preview_image(card: RECT, inset: i32) -> i32 {
+    preview_geometry(
+        card.right - card.left - 2 * inset,
+        card.bottom - card.top - 2 * inset,
+    )
+    .2
+}
+
+fn library_list_top(card: RECT, inset: i32) -> i32 {
+    let width = card.right - card.left - 2 * inset;
+    let search = if width >= SEARCH_INLINE_MIN {
+        FIELD_HEIGHT + SEARCH_GAP
+    } else {
+        2 * FIELD_HEIGHT + 2 * SEARCH_GAP
+    };
+    card.top + inset + 22 + search
+}
+
+fn library_list_height(card: RECT, inset: i32) -> i32 {
+    let width = card.right - card.left - 2 * inset;
+    let pack = if width < 140 { 40 } else { 20 };
+    card.bottom - inset - pack - 4 - library_list_top(card, inset)
+}
+
+fn cards_have_two_rows(card: RECT, inset: i32, width: i32) -> bool {
+    library_list_height(card, inset) >= 2 * action_row_height(width)
+}
+
 pub(super) fn action_cards(width: i32, height: i32) -> ActionCards {
     let left = CONTENT_LEFT;
     let top = CONTENT_TOP;
@@ -503,22 +668,58 @@ pub(super) fn action_cards(width: i32, height: i32) -> ActionCards {
 
     if width >= WIDE_CARDS {
         let usable = available - 2 * GAP;
-        let library_width = (usable * 20 / 100).max(MIN_WIDE_LIBRARY);
-        let editor_width = usable * 37 / 100;
+        let library_width = (usable * 26 / 100).max(MIN_WIDE_LIBRARY);
+        let editor_width = (usable * 36 / 100).max(MIN_WIDE_EDITOR);
         let editor_left = left + library_width + GAP;
-        ActionCards {
-            library: rect(left, top, left + library_width, bottom),
-            editor: rect(editor_left, top, editor_left + editor_width, bottom),
-            preview: rect(editor_left + editor_width + GAP, top, right, bottom),
+        let library = rect(left, top, left + library_width, bottom);
+        let preview = rect(editor_left + editor_width + GAP, top, right, bottom);
+        if preview_image(preview, WIDE_INSET) >= PREVIEW_IMAGE_MIN
+            && cards_have_two_rows(library, WIDE_INSET, width)
+        {
+            return ActionCards {
+                library,
+                editor: rect(editor_left, top, editor_left + editor_width, bottom),
+                preview,
+                mode: Mode::Wide,
+            };
         }
     } else {
-        let split = left + ((available - GAP) * 43 / 100).min(232);
-        let library_height = ((bottom - top - GAP) * 44 / 100).clamp(126, 200);
-        ActionCards {
-            library: rect(left, top, split, top + library_height),
-            editor: rect(split + GAP, top, right, bottom),
-            preview: rect(left, top + library_height + GAP, split, bottom),
+        let content = bottom - top;
+        let library_width = (available - GAP) * COMPACT_LEFT_PERCENT / 100;
+        let library_height =
+            (content * LIBRARY_SPLIT_PERCENT / 100).clamp(LIBRARY_MIN_HEIGHT, LIBRARY_MAX_HEIGHT);
+        let library = rect(left, top, left + library_width, top + library_height);
+        let preview = rect(
+            left,
+            top + library_height + GAP,
+            left + library_width,
+            bottom,
+        );
+        if preview_image(preview, COMPACT_INSET) >= PREVIEW_IMAGE_MIN
+            && cards_have_two_rows(library, COMPACT_INSET, width)
+        {
+            return ActionCards {
+                library,
+                editor: rect(left + library_width + GAP, top, right, bottom),
+                preview,
+                mode: Mode::Compact,
+            };
         }
+    }
+    short_cards(left, top, right, bottom)
+}
+
+fn short_cards(left: i32, top: i32, right: i32, bottom: i32) -> ActionCards {
+    let usable = (right - left) - 2 * GAP;
+    let library_width = (usable * 24 / 100).max(MIN_SHORT_LIBRARY);
+    let preview_width = (usable * 28 / 100).max(MIN_SHORT_PREVIEW);
+    let editor_width = (usable - library_width - preview_width).max(MIN_SHORT_EDITOR);
+    let editor_left = left + library_width + GAP;
+    ActionCards {
+        library: rect(left, top, left + library_width, bottom),
+        editor: rect(editor_left, top, editor_left + editor_width, bottom),
+        preview: rect(right - preview_width, top, right, bottom),
+        mode: Mode::Short,
     }
 }
 
@@ -571,11 +772,11 @@ pub(super) fn layout(
     place(CLOSE, close_left, 24, close_width, button_height);
 
     if actions {
-        let wide = width >= WIDE_CARDS;
         let cards = action_cards(width, height);
-        layout_library(cards.library, wide, &mut place);
-        layout_editor(cards.editor, wide, &mut place);
-        layout_preview(cards.preview, wide, &mut place);
+        let inset = card_inset(cards.mode);
+        layout_library(cards.library, inset, &mut place);
+        layout_editor(cards.editor, inset, &mut place);
+        layout_preview(cards.preview, inset, &mut place);
         place(
             ACTION_NOTE,
             CONTENT_LEFT,
@@ -617,50 +818,91 @@ pub(super) fn layout(
     }
 }
 
-fn layout_library(card: RECT, wide: bool, place: &mut impl FnMut(i32, i32, i32, i32, i32)) {
-    let inset = card_inset(wide);
+fn layout_library(card: RECT, inset: i32, place: &mut impl FnMut(i32, i32, i32, i32, i32)) {
     let x = card.left + inset;
     let y = card.top + inset;
     let right = card.right - inset;
     let bottom = card.bottom - inset;
     let width = right - x;
     let import_width = 67;
-    let list_top = if width >= 117 {
-        place(ACTION_LIBRARY_TITLE, x, y, width - import_width - 4, 20);
+    place(ACTION_LIBRARY_TITLE, x, y, width - import_width - 4, 18);
+    place(
+        ACTION_PAGE_IMPORT,
+        right - import_width,
+        y - 1,
+        import_width,
+        22,
+    );
+    let search_y = y + 22;
+    if width >= SEARCH_INLINE_MIN {
+        let filter_width = (width - SEARCH_LABEL_WIDTH - 2 * SEARCH_GAP - SEARCH_MIN_EDIT)
+            .clamp(SEARCH_MIN_FILTER, SEARCH_MAX_FILTER);
+        let query_width = width - SEARCH_LABEL_WIDTH - 2 * SEARCH_GAP - filter_width;
         place(
-            ACTION_PAGE_IMPORT,
-            right - import_width,
-            y - 1,
-            import_width,
-            24,
+            ACTION_QUERY_LABEL,
+            x,
+            search_y,
+            SEARCH_LABEL_WIDTH,
+            FIELD_HEIGHT,
         );
-        y + 26
+        place(
+            ACTION_QUERY,
+            x + SEARCH_LABEL_WIDTH + SEARCH_GAP,
+            search_y,
+            query_width,
+            FIELD_HEIGHT,
+        );
+        place(
+            ACTION_FILTER,
+            right - filter_width,
+            search_y,
+            filter_width,
+            COMBO_HEIGHT,
+        );
     } else {
-        place(ACTION_LIBRARY_TITLE, x, y, width, 18);
-        place(ACTION_PAGE_IMPORT, x, y + 20, width, 22);
-        y + 48
-    };
-    let pack_top = if wide || width < 140 {
-        place(ACTION_PACK_IN, x, bottom - 44, width, 20);
-        place(ACTION_PACK_OUT, x, bottom - 22, width, 20);
-        bottom - 44
+        place(
+            ACTION_QUERY_LABEL,
+            x,
+            search_y,
+            SEARCH_LABEL_WIDTH,
+            FIELD_HEIGHT,
+        );
+        place(
+            ACTION_QUERY,
+            x + SEARCH_LABEL_WIDTH + SEARCH_GAP,
+            search_y,
+            width - SEARCH_LABEL_WIDTH - SEARCH_GAP,
+            FIELD_HEIGHT,
+        );
+        place(
+            ACTION_FILTER,
+            x,
+            search_y + FIELD_HEIGHT + SEARCH_GAP,
+            width,
+            COMBO_HEIGHT,
+        );
+    }
+    let list_top = library_list_top(card, inset);
+    let pack_top = if width < 140 {
+        place(ACTION_PACK_IN, x, bottom - 40, width, 20);
+        place(ACTION_PACK_OUT, x, bottom - 20, width, 20);
+        bottom - 40
     } else {
         let half = (width - 4) / 2;
-        place(ACTION_PACK_IN, x, bottom - 22, half, 22);
+        place(ACTION_PACK_IN, x, bottom - 20, half, 20);
         place(
             ACTION_PACK_OUT,
             x + half + 4,
-            bottom - 22,
+            bottom - 20,
             width - half - 4,
-            22,
+            20,
         );
-        bottom - 22
+        bottom - 20
     };
-    place(ACTION_SELECT, x, list_top, width, pack_top - 6 - list_top);
+    place(ACTION_SELECT, x, list_top, width, pack_top - 4 - list_top);
 }
 
-fn layout_editor(card: RECT, wide: bool, place: &mut impl FnMut(i32, i32, i32, i32, i32)) {
-    let inset = card_inset(wide);
+fn layout_editor(card: RECT, inset: i32, place: &mut impl FnMut(i32, i32, i32, i32, i32)) {
     let x = card.left + inset;
     let top = card.top + inset;
     let right = card.right - inset;
@@ -680,7 +922,7 @@ fn layout_editor(card: RECT, wide: bool, place: &mut impl FnMut(i32, i32, i32, i
         width: i32,
     ) {
         place(label, x, y, width, LABEL_HEIGHT);
-        let height = if id == ACTION_TRIGGER {
+        let height = if matches!(id, ACTION_TRIGGER | ACTION_NEXT) {
             COMBO_HEIGHT
         } else {
             FIELD_HEIGHT
@@ -688,16 +930,21 @@ fn layout_editor(card: RECT, wide: bool, place: &mut impl FnMut(i32, i32, i32, i
         place(id, x, y + LABEL_HEIGHT, width, height);
     }
 
-    let row_height = LABEL_HEIGHT + FIELD_HEIGHT;
+    let stacked_buttons = width < EDITOR_BUTTON_STACK;
+    let buttons_height = if stacked_buttons {
+        2 * STACK_BUTTON_HEIGHT + 4
+    } else {
+        BUTTON_HEIGHT
+    };
+    let buttons_top = bottom - buttons_height;
     let title_height = 16;
-    let mirror_height = 20;
-    let buttons_top = bottom - 24;
-    let mirror_y = buttons_top - 8 - mirror_height;
-    let first = top + 30;
-    let fixed = 3 * row_height + title_height + row_height + mirror_height;
-    let gap = ((buttons_top - first - fixed) / 5).clamp(6, 46);
+    let row_height = LABEL_HEIGHT + FIELD_HEIGHT;
+    let flow_first = top + 30;
+    let flow_fixed = 4 * row_height + title_height;
+    let space = buttons_top - 6 - MIRROR_HEIGHT - flow_first - flow_fixed;
+    let gap = (space / 5).clamp(GAP_MIN, GAP_MAX);
 
-    let mut y = first;
+    let mut y = flow_first;
     field(place, ACTION_LABEL_LABEL, ACTION_LABEL, x, y, width);
     y += row_height + gap;
     let trigger_width = (width - GAP) * 3 / 5;
@@ -736,171 +983,500 @@ fn layout_editor(card: RECT, wide: bool, place: &mut impl FnMut(i32, i32, i32, i
         place(label, x + offset, y, field_width, LABEL_HEIGHT);
         place(id, x + offset, y + LABEL_HEIGHT, field_width, FIELD_HEIGHT);
     }
-    place(ACTION_NO_MIRROR, x, mirror_y, width, mirror_height);
-    place(ACTION_REMOVE, x, buttons_top, 58, 24);
-    place(ACTION_APPLY, right - 68, buttons_top, 68, 24);
+    let mirror_y = y + row_height + gap;
+    place(ACTION_NO_MIRROR, x, mirror_y, width, MIRROR_HEIGHT);
+    if stacked_buttons {
+        let half = (width - 4) / 2;
+        place(ACTION_REMOVE, x, buttons_top, half, STACK_BUTTON_HEIGHT);
+        place(
+            ACTION_FAVORITE,
+            x + half + 4,
+            buttons_top,
+            width - half - 4,
+            STACK_BUTTON_HEIGHT,
+        );
+        place(
+            ACTION_APPLY,
+            x,
+            buttons_top + STACK_BUTTON_HEIGHT + 4,
+            width,
+            STACK_BUTTON_HEIGHT,
+        );
+    } else {
+        place(ACTION_REMOVE, x, buttons_top, 58, BUTTON_HEIGHT);
+        place(
+            ACTION_FAVORITE,
+            x + 62,
+            buttons_top,
+            (width - 134).min(72),
+            BUTTON_HEIGHT,
+        );
+        place(ACTION_APPLY, right - 68, buttons_top, 68, BUTTON_HEIGHT);
+    }
 }
 
-fn layout_preview(card: RECT, wide: bool, place: &mut impl FnMut(i32, i32, i32, i32, i32)) {
-    let inset = card_inset(wide);
+fn layout_preview(card: RECT, inset: i32, place: &mut impl FnMut(i32, i32, i32, i32, i32)) {
     let x = card.left + inset;
     let top = card.top + inset;
     let right = card.right - inset;
     let bottom = card.bottom - inset;
     let width = right - x;
+    let (header, pad, image) = preview_geometry(width, bottom - top);
 
-    let header = 22;
-    let name_width = (width / 3).clamp(40, 96);
-    place(PREVIEW_LABEL, x, top, width - name_width - GAP, header);
-    place(
-        ACTION_PREVIEW_NAME,
-        right - name_width,
-        top,
-        name_width,
-        header,
-    );
+    if header == PREVIEW_ROW {
+        let name_width = (width - PREVIEW_LABEL_MIN - PREVIEW_PAD).min(165);
+        place(
+            PREVIEW_LABEL,
+            x,
+            top,
+            width - name_width - PREVIEW_PAD,
+            PREVIEW_ROW,
+        );
+        place(
+            ACTION_PREVIEW_NAME,
+            right - name_width,
+            top,
+            name_width,
+            PREVIEW_ROW,
+        );
+    } else {
+        place(PREVIEW_LABEL, x, top, width, PREVIEW_ROW);
+        place(
+            ACTION_PREVIEW_NAME,
+            x,
+            top + PREVIEW_ROW,
+            width,
+            PREVIEW_ROW,
+        );
+    }
+    place(PREVIEW, x, top + header + pad, width, image);
 
-    let row = 20;
-    let last_row = bottom - row;
-    let wrap = width < 244;
-    let reference_row = if wrap { last_row - row - 4 } else { last_row };
-    let transport = (if wrap { reference_row } else { last_row }) - row - 6;
-    let image_top = top + header + 6;
-    place(PREVIEW, x, image_top, width, transport - 6 - image_top);
-
-    let time_width = 38;
-    place(ACTION_PREVIEW, x, transport, 52, row);
-    let progress_left = x + 58;
-    place(
-        ACTION_PROGRESS,
-        progress_left,
-        transport + 7,
-        right - time_width - 6 - progress_left,
-        6,
-    );
-    place(ACTION_TIME, right - time_width, transport, time_width, row);
-
-    let checker = 58;
-    let white = 46;
-    let black = 46;
-    place(ACTION_BG, x, last_row, checker, row);
-    place(ACTION_BG_WHITE, x + checker + 4, last_row, white, row);
-    place(
-        ACTION_BG_BLACK,
-        x + checker + 4 + white + 4,
-        last_row,
-        black,
-        row,
-    );
+    let mut cursor = bottom;
     place(
         ACTION_REFERENCE,
-        if wrap { x } else { right - 78 },
-        reference_row,
-        78,
-        row,
+        x,
+        cursor - PREVIEW_ROW,
+        width,
+        PREVIEW_ROW,
     );
+    cursor -= PREVIEW_ROW + pad;
+
+    if preview_background_rows(width) == 1 {
+        let segment = width / 3;
+        let y = cursor - PREVIEW_ROW;
+        place(ACTION_BG, x, y, segment, PREVIEW_ROW);
+        place(ACTION_BG_WHITE, x + segment, y, segment, PREVIEW_ROW);
+        place(
+            ACTION_BG_BLACK,
+            x + 2 * segment,
+            y,
+            width - 2 * segment,
+            PREVIEW_ROW,
+        );
+        cursor -= PREVIEW_ROW + pad;
+    } else {
+        place(
+            ACTION_BG,
+            x,
+            cursor - 3 * PREVIEW_ROW - 2 * pad,
+            width,
+            PREVIEW_ROW,
+        );
+        place(
+            ACTION_BG_WHITE,
+            x,
+            cursor - 2 * PREVIEW_ROW - pad,
+            width,
+            PREVIEW_ROW,
+        );
+        place(ACTION_BG_BLACK, x, cursor - PREVIEW_ROW, width, PREVIEW_ROW);
+        cursor -= 3 * PREVIEW_ROW + 3 * pad;
+    }
+
+    if preview_transport_rows(width) == 1 {
+        let y = cursor - PREVIEW_ROW;
+        let progress_width = width - PLAY_WIDTH - TIME_WIDTH - 2 * pad;
+        place(ACTION_PREVIEW, x, y, PLAY_WIDTH, PREVIEW_ROW);
+        place(
+            ACTION_PROGRESS,
+            x + PLAY_WIDTH + pad,
+            y + (PREVIEW_ROW - PROGRESS_HEIGHT) / 2,
+            progress_width,
+            PROGRESS_HEIGHT,
+        );
+        place(ACTION_TIME, right - TIME_WIDTH, y, TIME_WIDTH, PREVIEW_ROW);
+        cursor -= PREVIEW_ROW + pad;
+    } else {
+        place(ACTION_TIME, x, cursor - PREVIEW_ROW, width, PREVIEW_ROW);
+        cursor -= PREVIEW_ROW + pad;
+        place(
+            ACTION_PROGRESS,
+            x,
+            cursor - PROGRESS_HEIGHT,
+            width,
+            PROGRESS_HEIGHT,
+        );
+        cursor -= PROGRESS_HEIGHT + pad;
+        place(ACTION_PREVIEW, x, cursor - PREVIEW_ROW, width, PREVIEW_ROW);
+        cursor -= PREVIEW_ROW + pad;
+    }
+
+    match preview_button_rows(width) {
+        1 => {
+            let y = cursor - PREVIEW_ROW;
+            let group_area = width - 2 * PREVIEW_STEP - 2 * pad;
+            let half = (group_area - pad) / 2;
+            place(ACTION_GROUP, x, y, half, PREVIEW_ROW);
+            place(
+                ACTION_SEAM,
+                x + half + pad,
+                y,
+                group_area - half - pad,
+                PREVIEW_ROW,
+            );
+            place(
+                ACTION_SEAM_PREV,
+                right - 2 * PREVIEW_STEP - pad,
+                y,
+                PREVIEW_STEP,
+                PREVIEW_ROW,
+            );
+            place(
+                ACTION_SEAM_NEXT,
+                right - PREVIEW_STEP,
+                y,
+                PREVIEW_STEP,
+                PREVIEW_ROW,
+            );
+        }
+        2 => {
+            let mut y = cursor - PREVIEW_ROW;
+            let half = (width - pad) / 2;
+            place(ACTION_GROUP, x, y, half, PREVIEW_ROW);
+            place(
+                ACTION_SEAM,
+                x + half + pad,
+                y,
+                width - half - pad,
+                PREVIEW_ROW,
+            );
+            y -= PREVIEW_ROW + pad;
+            place(ACTION_SEAM_PREV, x, y, half, PREVIEW_ROW);
+            place(
+                ACTION_SEAM_NEXT,
+                x + half + pad,
+                y,
+                width - half - pad,
+                PREVIEW_ROW,
+            );
+        }
+        _ => {
+            let mut y = cursor - PREVIEW_ROW;
+            place(ACTION_GROUP, x, y, width, PREVIEW_ROW);
+            y -= PREVIEW_ROW + pad;
+            place(ACTION_SEAM, x, y, width, PREVIEW_ROW);
+            y -= PREVIEW_ROW + pad;
+            place(ACTION_SEAM_PREV, x, y, width, PREVIEW_ROW);
+            y -= PREVIEW_ROW + pad;
+            place(ACTION_SEAM_NEXT, x, y, width, PREVIEW_ROW);
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const SIZES: [(i32, i32); 10] = [
+        (600, 400),
+        (600, 480),
+        (600, 540),
+        (645, 449),
+        (645, 450),
+        (735, 460),
+        (755, 460),
+        (756, 460),
+        (756, 400),
+        (960, 580),
+    ];
+
     #[test]
     fn action_controls_fit_their_cards_at_supported_sizes() {
-        for (width, height) in [(600, 400), (735, 400), (756, 482), (960, 580)] {
-            let cards = action_cards(width, height);
-            let available = width - CONTENT_LEFT - CONTENT_MARGIN;
-            if width >= WIDE_CARDS {
-                let usable = available - 2 * GAP;
-                assert_eq!(cards.library.top, CONTENT_TOP);
-                assert_eq!(cards.editor.top, cards.library.top);
-                assert_eq!(cards.preview.top, cards.library.top);
-                assert_eq!(cards.editor.bottom, cards.library.bottom);
-                assert_eq!(cards.preview.bottom, cards.library.bottom);
-                assert!(cards.library.right - cards.library.left >= MIN_WIDE_LIBRARY);
-                assert_eq!(cards.editor.right - cards.editor.left, usable * 37 / 100);
-                assert_eq!(
-                    cards.preview.right - cards.preview.left,
-                    usable - (cards.library.right - cards.library.left) - usable * 37 / 100
-                );
-                assert!(cards.library.right < cards.editor.left);
-                assert!(cards.editor.right < cards.preview.left);
-            } else {
-                assert_eq!(cards.preview.left, cards.library.left);
-                assert!(cards.library.bottom < cards.preview.top);
-                assert_eq!(cards.editor.left, cards.library.right + GAP);
-                assert_eq!(cards.editor.bottom, cards.preview.bottom);
-                assert_eq!(cards.editor.top, cards.library.top);
-            }
+        for (width, height) in SIZES {
+            check(width, height);
+        }
+    }
 
-            let mut controls = Vec::new();
-            let mut outside = Vec::new();
-            let mut image_height = 0;
-            layout(width, height, true, |id, x, y, w, h| {
-                let h = if id == ACTION_TRIGGER {
-                    FIELD_HEIGHT
-                } else {
-                    h
-                };
-                assert!(
-                    x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= width && y + h <= height,
-                    "control {id} at {width}x{height}"
-                );
-                if NAV.contains(&id) {
-                    assert!(
-                        y + h <= footer_top(height) - 2,
-                        "navigation {id} at {width}x{height}"
-                    );
-                }
-                if id == ACTION_SELECT {
-                    assert!(
-                        h >= if width >= WIDE_CARDS { 100 } else { 40 },
-                        "list {id} at {width}x{height} is {h} high"
-                    );
-                    assert!(w >= 120, "list {id} at {width}x{height} is {w} wide");
-                }
-                if id == PREVIEW {
-                    image_height = h;
-                }
-                if [ACTION_NOTE, ACTION_FOOTER].contains(&id) {
-                    outside.push((id, x, y, w, h));
-                    return;
-                }
-                if ACTION_CONTROLS.contains(&id) || [PREVIEW, PREVIEW_LABEL].contains(&id) {
-                    assert!(
-                        [cards.library, cards.editor, cards.preview]
-                            .into_iter()
-                            .any(|card| {
-                                x >= card.left
-                                    && y >= card.top
-                                    && x + w <= card.right
-                                    && y + h <= card.bottom
-                            }),
-                        "control {id} at {width}x{height}"
-                    );
-                    for &(other, ox, oy, ow, oh) in &controls {
-                        assert!(
-                            x + w <= ox || ox + ow <= x || y + h <= oy || oy + oh <= y,
-                            "controls {id} and {other} at {width}x{height}"
-                        );
-                    }
-                    controls.push((id, x, y, w, h));
-                }
-            });
-            assert!(image_height >= 24, "preview image at {width}x{height}");
-            assert_eq!(outside.len(), 2);
-            for (id, _, y, _, h) in outside {
-                assert!(if id == ACTION_NOTE {
-                    y + h <= cards.library.top
-                } else {
-                    y >= cards.library.bottom && y + h <= height
-                });
-            }
-            assert_eq!(
-                controls.len(),
-                ACTION_CONTROLS.len(),
-                "placed controls at {width}x{height}"
+    #[test]
+    fn action_layout_breakpoints_stay_stable() {
+        assert!(ACTION_CONTROLS.contains(&ACTION_QUERY_LABEL));
+        assert_eq!(action_cards(600, 400).mode, Mode::Short);
+        assert_eq!(action_cards(600, 480).mode, Mode::Short);
+        assert_eq!(action_cards(600, 540).mode, Mode::Compact);
+        assert_eq!(action_cards(645, 449).mode, Mode::Short);
+        assert_eq!(action_cards(645, 450).mode, Mode::Compact);
+        assert_eq!(action_cards(755, 460).mode, Mode::Compact);
+        assert_eq!(action_cards(756, 460).mode, Mode::Wide);
+        assert_eq!(action_cards(756, 400).mode, Mode::Short);
+        assert_eq!(action_cards(960, 580).mode, Mode::Wide);
+        assert_eq!(action_row_height(600), 32);
+        assert_eq!(action_row_height(755), 32);
+        assert_eq!(action_row_height(756), 30);
+        for height in [400, 460, 580] {
+            let narrow = action_cards(755, height);
+            let wide = action_cards(756, height);
+            let narrow_inner =
+                narrow.editor.right - narrow.editor.left - 2 * card_inset(narrow.mode);
+            let wide_inner = wide.editor.right - wide.editor.left - 2 * card_inset(wide.mode);
+            assert!(
+                wide_inner >= narrow_inner - 1,
+                "editor content drops at 756 DIP for height {height}"
             );
         }
+    }
+
+    fn check(width: i32, height: i32) {
+        let cards = action_cards(width, height);
+        let inset = card_inset(cards.mode);
+        assert!(cards.library.right > cards.library.left);
+        assert!(cards.editor.right > cards.editor.left);
+        assert!(cards.preview.right > cards.preview.left);
+        match cards.mode {
+            Mode::Wide => {
+                for card in [cards.library, cards.editor, cards.preview] {
+                    assert_eq!(card.top, CONTENT_TOP);
+                    assert_eq!(card.bottom, cards_bottom(height));
+                }
+                assert!(cards.library.right < cards.editor.left);
+                assert!(cards.editor.right < cards.preview.left);
+            }
+            Mode::Compact => {
+                assert_eq!(cards.preview.left, cards.library.left);
+                assert_eq!(cards.preview.right, cards.library.right);
+                assert!(cards.library.bottom < cards.preview.top);
+                assert_eq!(cards.editor.left, cards.library.right + GAP);
+                assert_eq!(cards.editor.top, cards.library.top);
+                assert_eq!(cards.editor.bottom, cards.preview.bottom);
+            }
+            Mode::Short => {
+                assert_eq!(cards.library.left, CONTENT_LEFT);
+                assert_eq!(cards.editor.left, cards.library.right + GAP);
+                assert_eq!(cards.preview.left, cards.editor.right + GAP);
+                assert_eq!(cards.preview.right, width - CONTENT_MARGIN);
+                for card in [cards.library, cards.editor, cards.preview] {
+                    assert_eq!(card.top, CONTENT_TOP);
+                    assert_eq!(card.bottom, cards_bottom(height));
+                }
+            }
+        }
+
+        let mut controls = Vec::new();
+        let mut note = None;
+        let mut footer = None;
+        let mut image_height = 0;
+        let mut label = None;
+        let mut query = None;
+        let mut filter = None;
+        let mut list = None;
+        let mut progress = None;
+        let mut mirror = None;
+        let mut apply = None;
+        let mut preview_label_width = 0;
+        let mut backgrounds = Vec::new();
+        let mut editor_rows = Vec::new();
+        let mut calibration = Vec::new();
+        let mut calibration_labels = Vec::new();
+        let mut buttons = Vec::new();
+        layout(width, height, true, |id, x, y, w, h| {
+            let h = if matches!(id, ACTION_TRIGGER | ACTION_NEXT | ACTION_FILTER) {
+                FIELD_HEIGHT
+            } else {
+                h
+            };
+            assert!(
+                x >= 0 && y >= 0 && w > 0 && h > 0 && x + w <= width && y + h <= height,
+                "control {id} at {width}x{height}"
+            );
+            if NAV.contains(&id) {
+                assert!(
+                    y + h <= footer_top(height) - 2,
+                    "navigation {id} at {width}x{height}"
+                );
+            }
+            match id {
+                ACTION_QUERY_LABEL => label = Some((x, y, w)),
+                ACTION_QUERY => query = Some((x, y, w)),
+                ACTION_FILTER => filter = Some((x, y, w)),
+                ACTION_SELECT => list = Some((x, y, w, h)),
+                ACTION_PROGRESS => progress = Some((x, y, w, h)),
+                ACTION_NO_MIRROR => mirror = Some((x, y, w, h)),
+                ACTION_APPLY => {
+                    apply = Some((x, y, w, h));
+                    buttons.push((id, y, h));
+                }
+                PREVIEW_LABEL => preview_label_width = w,
+                ACTION_BG | ACTION_BG_WHITE | ACTION_BG_BLACK => backgrounds.push((id, x, y, w, h)),
+                ACTION_FOOT_X | ACTION_FOOT_Y | ACTION_SCALE => calibration.push((id, x, w)),
+                ACTION_FOOT_X_LABEL => {
+                    calibration_labels.push((id, x, w));
+                    editor_rows.push((id, y, h));
+                }
+                ACTION_FOOT_Y_LABEL | ACTION_SCALE_LABEL => calibration_labels.push((id, x, w)),
+                ACTION_LABEL_LABEL
+                | ACTION_TRIGGER_LABEL
+                | ACTION_NEXT_LABEL
+                | ACTION_CALIBRATION_TITLE => editor_rows.push((id, y, h)),
+                ACTION_REMOVE | ACTION_FAVORITE => buttons.push((id, y, h)),
+                _ => {}
+            }
+            if id == ACTION_SELECT {
+                assert!(
+                    h >= 2 * action_row_height(width),
+                    "list {id} at {width}x{height} is {h} high"
+                );
+                assert!(w >= 120, "list {id} at {width}x{height} is {w} wide");
+            }
+            if id == PREVIEW {
+                image_height = h;
+            }
+            if id == ACTION_NOTE {
+                note = Some((x, y, w, h));
+                return;
+            }
+            if id == ACTION_FOOTER {
+                footer = Some((x, y, w, h));
+                return;
+            }
+            if ACTION_CONTROLS.contains(&id) || [PREVIEW, PREVIEW_LABEL].contains(&id) {
+                assert!(
+                    [cards.library, cards.editor, cards.preview]
+                        .into_iter()
+                        .any(|card| {
+                            x >= card.left
+                                && y >= card.top
+                                && x + w <= card.right
+                                && y + h <= card.bottom
+                        }),
+                    "control {id} at {width}x{height}"
+                );
+                for &(other, ox, oy, ow, oh) in &controls {
+                    assert!(
+                        x + w <= ox || ox + ow <= x || y + h <= oy || oy + oh <= y,
+                        "controls {id} and {other} at {width}x{height}"
+                    );
+                }
+                controls.push((id, x, y, w, h));
+            }
+        });
+
+        let (lx, ly, lw) = label.unwrap();
+        let (qx, qy, qw) = query.unwrap();
+        let (fx, fy, fw) = filter.unwrap();
+        assert_eq!(lw, SEARCH_LABEL_WIDTH);
+        assert_eq!(ly, qy);
+        assert_eq!(lx + lw + SEARCH_GAP, qx);
+        assert!(qw >= SEARCH_MIN_EDIT, "search edit at {width}x{height}");
+        if fy == qy {
+            assert_eq!(
+                fx,
+                qx + qw + SEARCH_GAP,
+                "inline filter at {width}x{height}"
+            );
+            assert_eq!(fx + fw, cards.library.right - inset);
+        } else {
+            assert_eq!(fx, lx, "stacked filter at {width}x{height}");
+            assert_eq!(fw, qw + SEARCH_LABEL_WIDTH + SEARCH_GAP);
+            assert_eq!(fy, qy + FIELD_HEIGHT + SEARCH_GAP);
+        }
+        let list = list.unwrap();
+        assert_eq!(list.0, lx);
+        assert_eq!(
+            list.1,
+            fy + FIELD_HEIGHT + SEARCH_GAP,
+            "list top at {width}x{height}"
+        );
+
+        assert!(preview_label_width >= PREVIEW_LABEL_MIN);
+        assert_eq!(
+            backgrounds.iter().map(|bg| bg.0).collect::<Vec<_>>(),
+            vec![ACTION_BG, ACTION_BG_WHITE, ACTION_BG_BLACK]
+        );
+        for &(_, x, y, w, h) in &backgrounds {
+            assert!(w > 0 && h == PREVIEW_ROW);
+            assert!(x >= cards.preview.left && x + w <= cards.preview.right);
+            assert!(y >= cards.preview.top && y + h <= cards.preview.bottom);
+        }
+        assert!(progress.unwrap().2 >= PROGRESS_MIN);
+
+        let expected_rows = [
+            ACTION_LABEL_LABEL,
+            ACTION_TRIGGER_LABEL,
+            ACTION_NEXT_LABEL,
+            ACTION_CALIBRATION_TITLE,
+            ACTION_FOOT_X_LABEL,
+        ];
+        assert_eq!(
+            editor_rows.iter().map(|row| row.0).collect::<Vec<_>>(),
+            expected_rows.to_vec(),
+            "editor rows at {width}x{height}"
+        );
+        for pair in editor_rows.windows(2) {
+            assert!(
+                pair[1].1 >= pair[0].1 + pair[0].2 + GAP_MIN,
+                "editor gap after {} at {width}x{height}",
+                pair[0].0
+            );
+        }
+        let mirror = mirror.unwrap();
+        let apply = apply.unwrap();
+        assert!(
+            mirror.1 + mirror.3 + GAP_MIN <= apply.1,
+            "mirror row overlaps apply at {width}x{height}"
+        );
+        assert!(mirror.1 + mirror.3 <= cards.editor.bottom - inset);
+        assert!(buttons
+            .iter()
+            .all(|&(_, y, h)| y >= mirror.1 + mirror.3 + GAP_MIN
+                && y + h <= cards.editor.bottom - inset));
+
+        assert_eq!(calibration.len(), 3);
+        assert_eq!(calibration_labels.len(), 3);
+        for (index, (field, label)) in calibration.iter().zip(&calibration_labels).enumerate() {
+            assert_eq!(
+                (label.1, label.2),
+                (field.1, field.2),
+                "calibration label alignment at {width}x{height}"
+            );
+            if index > 0 {
+                assert_eq!(
+                    field.1,
+                    calibration[index - 1].1 + calibration[index - 1].2 + GAP
+                );
+            }
+        }
+        assert_eq!(
+            calibration[2].1 + calibration[2].2,
+            cards.editor.right - inset
+        );
+
+        assert!(
+            image_height >= PREVIEW_IMAGE_MIN,
+            "preview image at {width}x{height} is {image_height} high"
+        );
+        let note = note.unwrap();
+        assert!(note.1 + note.3 <= cards.library.top);
+        let footer = footer.unwrap();
+        let lowest = cards
+            .library
+            .bottom
+            .max(cards.editor.bottom)
+            .max(cards.preview.bottom);
+        assert!(footer.1 >= lowest);
+        assert!(footer.1 + footer.3 <= height);
+        assert_eq!(
+            controls.len(),
+            ACTION_CONTROLS.len(),
+            "placed controls at {width}x{height}"
+        );
     }
 }
