@@ -191,6 +191,7 @@ const ACTION_WEIGHT: i32 = 515;
 const ACTION_NO_MIRROR: i32 = 516;
 const ACTION_TRIGGER: i32 = 517;
 const ACTION_NEXT: i32 = 518;
+pub(super) const ACTION_ENABLED: i32 = 519;
 pub const ACTION_GROUP: i32 = 560;
 pub const ACTION_SEAM: i32 = 561;
 pub const ACTION_SEAM_PREV: i32 = 562;
@@ -548,6 +549,7 @@ struct ActionRow {
     imported: bool,
     segments: usize,
     trigger: Trigger,
+    disabled: bool,
 }
 
 /// Raw, not-yet-applied editor values for one action. Text fields keep the
@@ -571,10 +573,10 @@ pub struct Panel {
     action_rows: RefCell<Vec<ActionRow>>,
     thumbnails: Box<thumbnails::Thumbnails>,
     action_imported: Cell<(bool, bool)>,
+    action_editable: Cell<bool>,
     action_successors: RefCell<Vec<Option<String>>>,
     action_drafts: RefCell<Vec<(String, ActionDraft)>>,
     action_clips: RefCell<Vec<usize>>,
-    seam_ready: Cell<bool>,
     preview_playing: Cell<bool>,
     preview_seconds: Cell<u64>,
     preview_modes: Cell<(bool, bool)>,
@@ -662,9 +664,9 @@ impl Panel {
             action_rows: RefCell::default(),
             action_clips: RefCell::default(),
             action_imported: Cell::default(),
+            action_editable: Cell::default(),
             action_successors: RefCell::default(),
             action_drafts: RefCell::default(),
-            seam_ready: Cell::default(),
             preview_playing: Cell::default(),
             preview_seconds: Cell::default(),
             preview_modes: Cell::default(),
@@ -1008,6 +1010,13 @@ impl Panel {
             ACTION_NO_MIRROR,
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
         )?;
+        self.control(
+            instance,
+            "BUTTON",
+            "启用此动作",
+            ACTION_ENABLED,
+            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+        )?;
         for (id, label) in [
             (ACTION_PREVIEW, "试播"),
             (ACTION_APPLY, "应用修改"),
@@ -1181,6 +1190,9 @@ impl Panel {
         self.preview.borrow_mut().set_poster(action.map(thumbnail));
         self.action_imported
             .set((action.is_some_and(|action| action.imported), has_imported));
+        self.action_editable
+            .set(action.is_some_and(crate::motion::Action::editable));
+        self.set_action_enabled(action.is_some_and(crate::motion::Action::enabled));
         let id = action.map(|action| action.id.as_str());
         let current_id = self.text(ACTION_ID);
         let same_target = id.is_some_and(|id| current_id == id);
@@ -1270,7 +1282,8 @@ impl Panel {
                 let relabel = old.label != action.label
                     || old.imported != action.imported
                     || old.segments != segments
-                    || old.trigger != action.options.trigger;
+                    || old.trigger != action.options.trigger
+                    || old.disabled != action.options.disabled;
                 if !relabel {
                     continue;
                 }
@@ -1281,6 +1294,7 @@ impl Panel {
                 old.imported = action.imported;
                 old.segments = segments;
                 old.trigger = action.options.trigger;
+                old.disabled = action.options.disabled;
             }
             drop(cached);
             if changed {
@@ -1315,6 +1329,7 @@ impl Panel {
                 imported: action.imported,
                 segments,
                 trigger: action.options.trigger,
+                disabled: action.options.disabled,
             })
             .collect();
     }
@@ -1430,14 +1445,13 @@ impl Panel {
             .map(|(_, draft)| draft.successor.clone())
     }
 
-    pub(super) fn set_seam_nav_enabled(&self, ready: bool) {
-        self.seam_ready.set(ready);
+    pub(super) fn refresh_seam_nav(&self) {
         self.apply_seam_navigation();
     }
 
     fn apply_seam_navigation(&self) {
-        let enabled =
-            self.seam_ready.get() && !self.action_busy.get() && self.action_index().is_some();
+        let ready = self.preview.borrow().seam_ready();
+        let enabled = ready && !self.action_busy.get() && self.action_index().is_some();
         for id in [ACTION_SEAM_PREV, ACTION_SEAM_NEXT] {
             unsafe { EnableWindow(self.item(id), i32::from(enabled)) };
         }
@@ -1472,9 +1486,25 @@ impl Panel {
             no_mirror: unsafe { SendMessageW(self.item(ACTION_NO_MIRROR), BM_GETCHECK, 0, 0) != 0 },
             trigger: ACTION_TRIGGERS[trigger].0,
             next: self.action_successor(),
+            disabled: !self.action_enabled(),
         };
         options.validate()?;
         Ok(options)
+    }
+
+    pub(super) fn action_enabled(&self) -> bool {
+        unsafe { SendMessageW(self.item(ACTION_ENABLED), BM_GETCHECK, 0, 0) != 0 }
+    }
+
+    pub(super) fn set_action_enabled(&self, enabled: bool) {
+        unsafe {
+            SendMessageW(
+                self.item(ACTION_ENABLED),
+                BM_SETCHECK,
+                usize::from(enabled),
+                0,
+            )
+        };
     }
 
     pub fn action_preview_style(&self) -> (u8, bool) {
@@ -1519,7 +1549,8 @@ impl Panel {
         self.action_busy.set(busy);
         let list = self.item(ACTION_SELECT);
         let has_actions = unsafe { SendMessageW(list, LB_GETCOUNT, 0, 0) > 0 };
-        let editable = !busy && self.action_index().is_some();
+        let selected = !busy && self.action_index().is_some();
+        let editable = selected && self.action_editable.get();
         let (selected_imported, has_imported) = self.action_imported.get();
         unsafe {
             for id in [ACTION_IMPORT, ACTION_PAGE_IMPORT, ACTION_PACK_IN] {
@@ -1529,18 +1560,26 @@ impl Panel {
             for id in [ACTION_QUERY, ACTION_FILTER] {
                 EnableWindow(self.item(id), i32::from(!busy));
             }
-            EnableWindow(self.item(ACTION_FAVORITE), i32::from(editable));
+            EnableWindow(self.item(ACTION_FAVORITE), i32::from(selected));
             EnableWindow(self.item(ACTION_PACK_OUT), i32::from(!busy && has_imported));
             EnableWindow(
                 self.item(ACTION_REMOVE),
                 i32::from(editable && selected_imported),
             );
-            for id in ACTION_FIELDS
+            for id in ACTION_FIELDS {
+                let enabled = if [ACTION_PREVIEW, ACTION_GROUP, ACTION_SEAM].contains(&id) {
+                    selected
+                } else {
+                    editable
+                };
+                EnableWindow(self.item(id), i32::from(enabled));
+            }
+            for id in ACTION_BACKGROUNDS
+                .map(|(id, _)| id)
                 .into_iter()
-                .chain(ACTION_BACKGROUNDS.map(|(id, _)| id))
-                .chain([ACTION_REFERENCE])
+                .chain([ACTION_REFERENCE, ACTION_ENABLED])
             {
-                EnableWindow(self.item(id), i32::from(editable));
+                EnableWindow(self.item(id), i32::from(selected));
             }
         }
         self.apply_seam_navigation();
@@ -1592,9 +1631,9 @@ impl Panel {
         if previous == Some(shape) {
             return Ok(false);
         }
-        let old_fonts = if previous
-            .is_none_or(|(old, _, _, _, was_actions)| old != dpi || was_actions != actions)
-        {
+        let mut old_fonts: Option<[Font; 6]> = None;
+        let mut old_heading: Option<Font> = None;
+        if previous.is_none_or(|(old, _, _, _, _)| old != dpi) {
             let fonts = [
                 new_font(dpi, 13, 400)?,
                 new_font(dpi, if actions { 26 } else { 24 }, 650)?,
@@ -1604,10 +1643,14 @@ impl Panel {
                 new_font(dpi, 13, 600)?,
             ];
             unsafe { EnumChildWindows(self.hwnd, Some(set_control_font), fonts[0].0 as isize) };
-            Some(self.fonts.replace(fonts))
-        } else {
-            None
-        };
+            old_fonts = Some(self.fonts.replace(fonts));
+        } else if previous.is_some_and(|(_, _, _, _, was_actions)| was_actions != actions) {
+            // Page switching only changes the heading size; keep the other
+            // font handles so the sidebar renders identically on both pages.
+            let heading = new_font(dpi, if actions { 26 } else { 24 }, 650)?;
+            let mut fonts = self.fonts.borrow_mut();
+            old_heading = Some(mem::replace(&mut fonts[1], heading));
+        }
         let fonts = self.fonts.borrow();
         pages::layout(width, height, actions, |id, x, y, width, height| unsafe {
             let item = self.item(id);
@@ -1697,6 +1740,7 @@ impl Panel {
                 );
             }
         });
+        drop(old_heading);
         drop(old_fonts);
         if actions {
             self.size_action_list(dpi, width);
@@ -2020,7 +2064,7 @@ impl Panel {
     }
 
     /// `follow_mouse` owns `bottom_pinned` and `click_through` in the model, so
-    /// all three controls move together.
+    /// those switches and the refresh interval follow it together.
     fn set_follow_checks(&self, settings: &Settings) {
         unsafe {
             for (id, on) in [
@@ -2030,6 +2074,7 @@ impl Panel {
                 SendMessageW(self.item(id), BM_SETCHECK, usize::from(on), 0);
                 EnableWindow(self.item(id), i32::from(!settings.follow_mouse));
             }
+            EnableWindow(self.item(FOLLOW_INTERVAL), i32::from(settings.follow_mouse));
         }
     }
 
@@ -2318,7 +2363,11 @@ fn action_detail(imported: bool, segments: usize) -> String {
 }
 
 fn action_label(action: &crate::motion::Action, segments: usize) -> String {
-    let trigger = crate::action_library::Filter::Trigger(action.options.trigger).label();
+    let trigger = if action.options.disabled {
+        "已停用"
+    } else {
+        crate::action_library::Filter::Trigger(action.options.trigger).label()
+    };
     format!(
         "{}\n{} · {}",
         action.label,
@@ -2461,6 +2510,7 @@ fn slider_enabled(settings: &Settings, allow_size: bool, id: i32) -> bool {
         PRESS_SQUASH_COUNT | PRESS_WOBBLE_COUNT | PRESS_SQUASH_SPEED | PRESS_WOBBLE_SPEED
         | PRESS_COMBO_SPEED => settings.press_mode().is_some(),
         SNAP_DISTANCE => settings.edge_snap_enabled,
+        FOLLOW_INTERVAL => settings.follow_mouse,
         SPEECH_INTERVAL => settings.speech_enabled,
         FOCUS_REMINDER_MINUTES => settings.focus_ending_reminder_enabled,
         SPEECH_WIDTH | SPEECH_HEIGHT => !settings.speech_size_locked,
@@ -2508,13 +2558,10 @@ fn checkbox_value(settings: &Settings, id: i32) -> bool {
 fn layout_dpi(hwnd: HWND) -> u32 {
     let mut area = RECT::default();
     unsafe { GetClientRect(hwnd, &mut area) };
-    let (width, height) = if action_page(hwnd) {
-        (600, 400)
-    } else {
-        (756, 482)
-    };
-    let fit = (area.right * 96 / width)
-        .min(area.bottom * 96 / height)
+    // One effective scale for every page: switching pages must not resize the
+    // whole window's controls. The shared minimum is the non-action layout.
+    let fit = (area.right * 96 / pages::MIN_LAYOUT_WIDTH)
+        .min(area.bottom * 96 / pages::MIN_LAYOUT_HEIGHT)
         .max(1) as u32;
     fit.min(unsafe { GetDpiForWindow(hwnd) }.max(1))
 }
@@ -2587,9 +2634,10 @@ fn named_font(dpi: u32, size: i32, weight: i32, name: &str) -> io::Result<Font> 
 mod tests {
     use super::{
         bubble_style_field, preview_layout_field, restored_top, slider_enabled, slider_value,
-        IDLE_DELAY, MIRROR, PRESS_COUNT_MAX, PRESS_MODE, PRESS_SQUASH_COUNT, PRESS_SQUASH_SPEED,
-        PRESS_WOBBLE_COUNT, RECYCLE_ENABLED, SCALE, SCALE_MAX, SCALE_MIN, SLIDERS, SNAP_DISTANCE,
-        SPEECH_FOLLOW, SPEECH_INTERVAL, SPEECH_TEXT_COLOR, SPEECH_WIDTH, SQUASH, WANDER_MIN,
+        FOLLOW_INTERVAL, IDLE_DELAY, MIRROR, PRESS_COUNT_MAX, PRESS_MODE, PRESS_SQUASH_COUNT,
+        PRESS_SQUASH_SPEED, PRESS_WOBBLE_COUNT, RECYCLE_ENABLED, SCALE, SCALE_MAX, SCALE_MIN,
+        SLIDERS, SNAP_DISTANCE, SPEECH_FOLLOW, SPEECH_INTERVAL, SPEECH_TEXT_COLOR, SPEECH_WIDTH,
+        SQUASH, WANDER_MIN,
     };
     use crate::config::Settings;
 
@@ -2619,6 +2667,9 @@ mod tests {
         assert!(slider_enabled(&settings, true, PRESS_SQUASH_SPEED));
         settings.press_squash_enabled = false;
         assert!(!slider_enabled(&settings, true, PRESS_SQUASH_SPEED));
+        assert!(!slider_enabled(&settings, true, FOLLOW_INTERVAL));
+        settings.follow_mouse = true;
+        assert!(slider_enabled(&settings, true, FOLLOW_INTERVAL));
     }
 
     #[test]

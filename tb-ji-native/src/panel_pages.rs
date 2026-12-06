@@ -308,6 +308,7 @@ const ACTION_CONTROLS: &[i32] = &[
     ACTION_WEIGHT,
     ACTION_NEXT_LABEL,
     ACTION_NEXT,
+    ACTION_ENABLED,
     ACTION_CALIBRATION_TITLE,
     ACTION_FOOT_X_LABEL,
     ACTION_FOOT_X,
@@ -479,9 +480,22 @@ const GAP_MIN: i32 = 2;
 const GAP_MAX: i32 = 16;
 const LABEL_HEIGHT: i32 = 15;
 const COMBO_HEIGHT: i32 = FIELD_HEIGHT + 8 * COMBO_ROW_HEIGHT + 4;
-const WIDE_CARDS: i32 = 756;
+const ACTION_NEXT_HEIGHT: i32 = FIELD_HEIGHT + 11 * COMBO_ROW_HEIGHT + 4;
+pub(super) const MIN_LAYOUT_WIDTH: i32 = 756;
+pub(super) const MIN_LAYOUT_HEIGHT: i32 = 482;
+const WIDE_CARDS: i32 = MIN_LAYOUT_WIDTH;
 const WIDE_INSET: i32 = 8;
 const COMPACT_INSET: i32 = 8;
+const PAGE_CARD_TOP: i32 = 91;
+const PAGE_CARD_BOTTOM_MARGIN: i32 = 14;
+const PAGE_SETTINGS_LEFT: i32 = 166;
+const PAGE_SETTINGS_RIGHT: i32 = 490;
+const PAGE_PREVIEW_LEFT: i32 = 500;
+const PAGE_PREVIEW_INSET: i32 = 11;
+const PAGE_PREVIEW_GAP: i32 = 5;
+const PAGE_MATERIALS_HEIGHT: i32 = 54;
+const PAGE_MEDIA_HEIGHT: i32 = 36;
+const PAGE_MEDIA_BOTTOM: i32 = 38;
 const FOOTER_HEIGHT: i32 = 18;
 const FOOTER_GAP: i32 = 8;
 const BOTTOM_MARGIN: i32 = 6;
@@ -516,6 +530,9 @@ const MIRROR_HEIGHT: i32 = 20;
 const BUTTON_HEIGHT: i32 = 24;
 const STACK_BUTTON_HEIGHT: i32 = 22;
 const EDITOR_BUTTON_STACK: i32 = 220;
+const EDITOR_STACK_TOGGLE: i32 = 170;
+const COMPACT_BUTTON_HEIGHT: i32 = 20;
+const COMPACT_BUTTON_GAP: i32 = 3;
 
 pub(super) fn action_row_height(width: i32) -> i32 {
     if width < WIDE_CARDS {
@@ -723,6 +740,32 @@ fn short_cards(left: i32, top: i32, right: i32, bottom: i32) -> ActionCards {
     }
 }
 
+/// Bounds shared by the non-action pages and the cards painted behind them.
+/// The preview card reaches the same right margin as the action page, so
+/// widening the window grows the preview instead of leaving a blank strip.
+pub(super) struct PageCards {
+    pub(super) settings: RECT,
+    pub(super) preview: RECT,
+}
+
+pub(super) fn page_cards(width: i32, height: i32) -> PageCards {
+    let bottom = (height - PAGE_CARD_BOTTOM_MARGIN).max(PAGE_CARD_TOP + 1);
+    PageCards {
+        settings: rect(
+            PAGE_SETTINGS_LEFT,
+            PAGE_CARD_TOP,
+            PAGE_SETTINGS_RIGHT.min(width - CONTENT_MARGIN),
+            bottom,
+        ),
+        preview: rect(
+            PAGE_PREVIEW_LEFT,
+            PAGE_CARD_TOP,
+            width - CONTENT_MARGIN,
+            bottom,
+        ),
+    }
+}
+
 pub(super) fn layout(
     width: i32,
     height: i32,
@@ -734,11 +777,9 @@ pub(super) fn layout(
     let mut y = 62;
     let group_height = 17;
     let group_space = NAV_GROUPS.len() as i32 * group_height;
-    let nav_bottom = if actions {
-        cards_bottom(height)
-    } else {
-        height - 8
-    };
+    // The sidebar keeps one geometry on every page; only the content area
+    // changes when the action page is shown.
+    let nav_bottom = cards_bottom(height);
     let nav_step = ((nav_bottom - y - group_space) / NAV.len() as i32).clamp(14, 31);
     for ((group, _), buttons) in NAV_GROUPS.into_iter().zip(NAV.chunks_exact(4)) {
         place(group, 21, y, 110, group_height);
@@ -803,10 +844,33 @@ pub(super) fn layout(
             FOOTER_HEIGHT,
         );
     } else {
-        place(PREVIEW_LABEL, 518, 104, 201, 26);
-        place(PREVIEW, 511, 137, 213, 246);
-        place(MATERIALS, 511, 388, 213, 54);
-        place(MEDIA_STATUS, 185, 430, 286, 36);
+        let cards = page_cards(width, height);
+        let preview = cards.preview;
+        let preview_x = preview.left + PAGE_PREVIEW_INSET;
+        let preview_width = preview.right - preview_x - PAGE_PREVIEW_INSET;
+        let materials_top = preview.bottom - PAGE_PREVIEW_GAP - PAGE_MATERIALS_HEIGHT;
+        place(PREVIEW_LABEL, preview_x + 7, 104, preview_width - 7, 26);
+        place(
+            PREVIEW,
+            preview_x,
+            137,
+            preview_width,
+            materials_top - 137 - PAGE_PREVIEW_GAP,
+        );
+        place(
+            MATERIALS,
+            preview_x,
+            materials_top,
+            preview_width,
+            PAGE_MATERIALS_HEIGHT,
+        );
+        place(
+            MEDIA_STATUS,
+            185,
+            cards.settings.bottom - PAGE_MEDIA_BOTTOM,
+            286,
+            PAGE_MEDIA_HEIGHT,
+        );
         for placement in WELCOME_PAGE.1 {
             placement.parts(&mut place);
         }
@@ -922,27 +986,39 @@ fn layout_editor(card: RECT, inset: i32, place: &mut impl FnMut(i32, i32, i32, i
         width: i32,
     ) {
         place(label, x, y, width, LABEL_HEIGHT);
-        let height = if matches!(id, ACTION_TRIGGER | ACTION_NEXT) {
-            COMBO_HEIGHT
-        } else {
-            FIELD_HEIGHT
+        let height = match id {
+            ACTION_NEXT => ACTION_NEXT_HEIGHT,
+            ACTION_TRIGGER => COMBO_HEIGHT,
+            _ => FIELD_HEIGHT,
         };
         place(id, x, y + LABEL_HEIGHT, width, height);
     }
 
     let stacked_buttons = width < EDITOR_BUTTON_STACK;
+    let stacked_toggle = width < EDITOR_STACK_TOGGLE;
+    let stack_height = if stacked_toggle {
+        COMPACT_BUTTON_HEIGHT
+    } else {
+        STACK_BUTTON_HEIGHT
+    };
+    let stack_gap = if stacked_toggle {
+        COMPACT_BUTTON_GAP
+    } else {
+        4
+    };
     let buttons_height = if stacked_buttons {
-        2 * STACK_BUTTON_HEIGHT + 4
+        2 * stack_height + stack_gap
     } else {
         BUTTON_HEIGHT
     };
     let buttons_top = bottom - buttons_height;
     let title_height = 16;
     let row_height = LABEL_HEIGHT + FIELD_HEIGHT;
-    let flow_first = top + 30;
-    let flow_fixed = 4 * row_height + title_height;
+    let flow_first = top + if stacked_toggle { 24 } else { 30 };
+    let toggle_rows = if stacked_toggle { 2 } else { 1 };
+    let flow_fixed = 4 * row_height + toggle_rows * title_height;
     let space = buttons_top - 6 - MIRROR_HEIGHT - flow_first - flow_fixed;
-    let gap = (space / 5).clamp(GAP_MIN, GAP_MAX);
+    let gap = (space / (4 + toggle_rows)).clamp(GAP_MIN, GAP_MAX);
 
     let mut y = flow_first;
     field(place, ACTION_LABEL_LABEL, ACTION_LABEL, x, y, width);
@@ -967,7 +1043,27 @@ fn layout_editor(card: RECT, inset: i32, place: &mut impl FnMut(i32, i32, i32, i
     y += row_height + gap;
     field(place, ACTION_NEXT_LABEL, ACTION_NEXT, x, y, width);
     y += row_height + gap;
-    place(ACTION_CALIBRATION_TITLE, x, y, 59, title_height);
+    if stacked_toggle {
+        place(ACTION_CALIBRATION_TITLE, x, y, width, title_height);
+        y += title_height + gap;
+        place(ACTION_ENABLED, x, y, width, title_height);
+    } else {
+        let enable_width = 84;
+        place(
+            ACTION_CALIBRATION_TITLE,
+            x,
+            y,
+            (width - enable_width - 2).min(59),
+            title_height,
+        );
+        place(
+            ACTION_ENABLED,
+            right - enable_width,
+            y,
+            enable_width,
+            title_height,
+        );
+    }
     y += title_height + gap;
     let third = (width - 2 * GAP) / 3;
     for (index, (label, id)) in [
@@ -986,21 +1082,21 @@ fn layout_editor(card: RECT, inset: i32, place: &mut impl FnMut(i32, i32, i32, i
     let mirror_y = y + row_height + gap;
     place(ACTION_NO_MIRROR, x, mirror_y, width, MIRROR_HEIGHT);
     if stacked_buttons {
-        let half = (width - 4) / 2;
-        place(ACTION_REMOVE, x, buttons_top, half, STACK_BUTTON_HEIGHT);
+        let half = (width - stack_gap) / 2;
+        place(ACTION_REMOVE, x, buttons_top, half, stack_height);
         place(
             ACTION_FAVORITE,
-            x + half + 4,
+            x + half + stack_gap,
             buttons_top,
-            width - half - 4,
-            STACK_BUTTON_HEIGHT,
+            width - half - stack_gap,
+            stack_height,
         );
         place(
             ACTION_APPLY,
             x,
-            buttons_top + STACK_BUTTON_HEIGHT + 4,
+            buttons_top + stack_height + stack_gap,
             width,
-            STACK_BUTTON_HEIGHT,
+            stack_height,
         );
     } else {
         place(ACTION_REMOVE, x, buttons_top, 58, BUTTON_HEIGHT);
@@ -1235,6 +1331,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn non_action_preview_uses_the_shared_right_margin() {
+        for (width, height) in [
+            (MIN_LAYOUT_WIDTH, MIN_LAYOUT_HEIGHT),
+            (960, 580),
+            (1440, 900),
+        ] {
+            let cards = page_cards(width, height);
+            assert_eq!(cards.preview.right, width - CONTENT_MARGIN);
+            let mut preview = None;
+            let mut materials = None;
+            let mut media_status = None;
+            let mut label = None;
+            layout(width, height, false, |id, x, y, w, h| match id {
+                PREVIEW => preview = Some((x, y, w, h)),
+                MATERIALS => materials = Some((x, y, w, h)),
+                MEDIA_STATUS => media_status = Some((x, y, w, h)),
+                PREVIEW_LABEL => label = Some((x, y, w, h)),
+                _ => {}
+            });
+            let (x, _, w, h) = preview.unwrap();
+            assert_eq!(x, cards.preview.left + PAGE_PREVIEW_INSET);
+            assert_eq!(x + w, cards.preview.right - PAGE_PREVIEW_INSET);
+            assert!(w > 0 && h > 0);
+            let (label_x, _, label_width, _) = label.unwrap();
+            assert!(label_x >= x && label_x + label_width <= x + w);
+            let (materials_x, materials_y, materials_width, materials_height) = materials.unwrap();
+            assert_eq!((materials_x, materials_width), (x, w));
+            assert_eq!(
+                materials_y + materials_height + PAGE_PREVIEW_GAP,
+                cards.preview.bottom
+            );
+            let (_, media_y, _, media_height) = media_status.unwrap();
+            assert_eq!(media_y, cards.settings.bottom - PAGE_MEDIA_BOTTOM);
+            assert_eq!(media_height, PAGE_MEDIA_HEIGHT);
+        }
+    }
+
+    #[test]
+    fn navigation_keeps_one_geometry_on_every_page() {
+        for (width, height) in [(600, 400), (756, 482), (960, 580)] {
+            let mut actions = Vec::new();
+            let mut pages = Vec::new();
+            layout(width, height, true, |id, x, y, w, h| {
+                if NAV.contains(&id) {
+                    actions.push((id, x, y, w, h));
+                }
+            });
+            layout(width, height, false, |id, x, y, w, h| {
+                if NAV.contains(&id) {
+                    pages.push((id, x, y, w, h));
+                }
+            });
+            assert_eq!(actions, pages);
+            assert_eq!(actions.len(), NAV.len());
+        }
+    }
+
     fn check(width: i32, height: i32) {
         let cards = action_cards(width, height);
         let inset = card_inset(cards.mode);
@@ -1286,6 +1440,8 @@ mod tests {
         let mut editor_rows = Vec::new();
         let mut calibration = Vec::new();
         let mut calibration_labels = Vec::new();
+        let mut calibration_title = None;
+        let mut enabled = None;
         let mut buttons = Vec::new();
         layout(width, height, true, |id, x, y, w, h| {
             let h = if matches!(id, ACTION_TRIGGER | ACTION_NEXT | ACTION_FILTER) {
@@ -1322,10 +1478,14 @@ mod tests {
                     editor_rows.push((id, y, h));
                 }
                 ACTION_FOOT_Y_LABEL | ACTION_SCALE_LABEL => calibration_labels.push((id, x, w)),
-                ACTION_LABEL_LABEL
-                | ACTION_TRIGGER_LABEL
-                | ACTION_NEXT_LABEL
-                | ACTION_CALIBRATION_TITLE => editor_rows.push((id, y, h)),
+                ACTION_CALIBRATION_TITLE => {
+                    calibration_title = Some((x, y, w, h));
+                    editor_rows.push((id, y, h));
+                }
+                ACTION_ENABLED => enabled = Some((x, y, w, h)),
+                ACTION_LABEL_LABEL | ACTION_TRIGGER_LABEL | ACTION_NEXT_LABEL => {
+                    editor_rows.push((id, y, h));
+                }
                 ACTION_REMOVE | ACTION_FAVORITE => buttons.push((id, y, h)),
                 _ => {}
             }
@@ -1458,6 +1618,28 @@ mod tests {
             calibration[2].1 + calibration[2].2,
             cards.editor.right - inset
         );
+
+        let (title_x, title_y, title_width, title_height) = calibration_title.unwrap();
+        let (enabled_x, enabled_y, enabled_width, enabled_height) = enabled.unwrap();
+        assert_eq!(title_height, 16);
+        assert_eq!(enabled_height, 16);
+        let inner_width = cards.editor.right - cards.editor.left - 2 * inset;
+        if inner_width < EDITOR_STACK_TOGGLE {
+            assert_eq!(
+                enabled_width, inner_width,
+                "enable switch shares the narrow row at {width}x{height}"
+            );
+            assert!(
+                title_y + title_height <= enabled_y,
+                "calibration title overlaps enable switch at {width}x{height}"
+            );
+        } else {
+            assert!(
+                title_x + title_width <= enabled_x,
+                "calibration title overlaps enable switch at {width}x{height}"
+            );
+            assert_eq!(enabled_width, 84);
+        }
 
         assert!(
             image_height >= PREVIEW_IMAGE_MIN,

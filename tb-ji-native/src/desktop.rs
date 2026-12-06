@@ -84,7 +84,11 @@ impl Pet {
             .as_ref()
             .map(|bubble| bubble.timer)
             .filter(|&end| at_edge && now < end);
-        let can_peek = at_edge && speech_end.is_none();
+        // A leg in progress stays fully visible: hiding it would re-anchor the
+        // projection to the edge on every frame, so the walk would play in place
+        // instead of reaching its target. A hidden pet starting a leg is woken by
+        // the reset below.
+        let can_peek = at_edge && self.wander.motion_start().is_none() && speech_end.is_none();
         let can_react =
             settings.proximity_reaction_enabled && settings.proximity_reaction_amplitude > 0.;
         if !can_peek && !can_react {

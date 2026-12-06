@@ -82,7 +82,10 @@ pub(super) struct State {
 /// breaks the tie, so importing clips in another order or reloading the catalog
 /// at startup selects the same chain. Without a complete chain the historical
 /// behaviour remains: pair up the triggers only when each one is unambiguous.
-pub(super) fn configured_sleep_clips(catalog: &Catalog) -> Option<[usize; 3]> {
+pub(super) fn configured_sleep_clips(
+    catalog: &Catalog,
+    accept: impl Fn([usize; 3]) -> bool,
+) -> Option<[usize; 3]> {
     fn rank(catalog: &Catalog, index: usize) -> (bool, &str) {
         let action = &catalog.actions[index];
         (action.imported, action.id.as_str())
@@ -93,7 +96,11 @@ pub(super) fn configured_sleep_clips(catalog: &Catalog) -> Option<[usize; 3]> {
             .actions
             .iter()
             .enumerate()
-            .filter(move |(_, action)| !action.removed && action.options.trigger == trigger)
+            .filter(move |(_, action)| {
+                !action.removed
+                    && !(action.imported && action.hidden)
+                    && action.options.trigger == trigger
+            })
     };
     let linked = |from: usize, trigger| {
         let id = catalog.actions[from].options.next.as_deref()?;
@@ -109,8 +116,11 @@ pub(super) fn configured_sleep_clips(catalog: &Catalog) -> Option<[usize; 3]> {
         let Some(end) = linked(looping, Trigger::SleepEnd) else {
             continue;
         };
-        if best.is_none_or(|[current, _, _]| rank(catalog, start) < rank(catalog, current)) {
-            best = Some([start, looping, end]);
+        let group = [start, looping, end];
+        if accept(group)
+            && best.is_none_or(|[current, _, _]| rank(catalog, start) < rank(catalog, current))
+        {
+            best = Some(group);
         }
     }
     if best.is_some() {
@@ -121,11 +131,18 @@ pub(super) fn configured_sleep_clips(catalog: &Catalog) -> Option<[usize; 3]> {
         let (index, _) = clips.next()?;
         clips.next().is_none().then_some(index)
     };
-    Some([
+    let group = [
         unique(Trigger::SleepStart)?,
         unique(Trigger::SleepLoop)?,
         unique(Trigger::SleepEnd)?,
-    ])
+    ];
+    accept(group).then_some(group)
+}
+
+fn playable_sleep_clips(catalog: &Catalog) -> Option<[usize; 3]> {
+    let enabled = |clips: [usize; 3]| clips.iter().all(|&clip| catalog.actions[clip].enabled());
+    configured_sleep_clips(catalog, enabled)
+        .or_else(|| catalog.bindings.sleep.filter(|&clips| enabled(clips)))
 }
 
 impl Pet {
@@ -135,8 +152,11 @@ impl Pet {
 
     pub(super) fn request_action(&mut self, clip: usize) -> Result<u64> {
         let action = &self.catalog.actions[clip];
-        if !self.can_play_action() || action.removed {
+        if !self.can_play_action() {
             return Err("请先显示默认角色再播放动作".into());
+        }
+        if !action.enabled() {
+            return Err("该动作已停用。".into());
         }
         self.clear_action_request();
         let action = &self.catalog.actions[clip];
@@ -221,7 +241,7 @@ impl Pet {
             let response = match command {
                 Command::List => {
                     let actions: Vec<_> = self.catalog.actions.iter().enumerate()
-                        .filter(|(clip, action)| *clip != self.catalog.idle && !action.hidden && !action.removed)
+                        .filter(|(clip, action)| *clip != self.catalog.idle && action.listed())
                         .map(|(_, action)| json!({"id":action.id,"label":action.label,"imported":action.imported}))
                         .collect();
                     json!({"ok":true,"available":self.can_play_action(),"actions":actions})
@@ -249,7 +269,7 @@ impl Pet {
             .iter()
             .enumerate()
             .position(|(clip, action)| {
-                clip != self.catalog.idle && !action.hidden && !action.removed && action.id == id
+                clip != self.catalog.idle && action.listed() && action.id == id
             })
         else {
             return json!({"ok":false,"error":"unknown_action"});
@@ -269,6 +289,9 @@ impl Pet {
         let Some(clip) = self.catalog.bindings.work_done else {
             return json!({"ok":false,"error":"event_unbound"});
         };
+        if !self.catalog.actions[clip].enabled() {
+            return json!({"ok":false,"error":"action_disabled"});
+        }
         if !self.can_play_action() {
             return json!({"ok":false,"error":"default_character_unavailable"});
         }
@@ -311,7 +334,7 @@ impl Pet {
                 .actions
                 .iter()
                 .enumerate()
-                .filter(|(_, action)| !action.removed && action.options.trigger == trigger)
+                .filter(|(_, action)| action.enabled() && action.options.trigger == trigger)
         };
         let skip = previous.filter(|&index| candidates().any(|(clip, _)| clip != index));
         let pool = || candidates().filter(|(clip, _)| Some(*clip) != skip);
@@ -366,6 +389,7 @@ impl Pet {
         } else {
             self.wander.motion_start().and(bindings.wander)
         };
+        let desired = desired.filter(|&clip| self.catalog.actions[clip].enabled());
         if self.actions.held == desired {
             return Ok(());
         }
@@ -399,9 +423,7 @@ impl Pet {
             self.actions.idle_at = None;
             if !self.actions.sleep_attempted && self.idle_for_auto() {
                 self.actions.sleep_attempted = true;
-                if let Some(clips) =
-                    configured_sleep_clips(&self.catalog).or(self.catalog.bindings.sleep)
-                {
+                if let Some(clips) = playable_sleep_clips(&self.catalog) {
                     self.actions.sleep = Some(clips);
                     self.select(clips[0])?;
                 }
@@ -430,6 +452,22 @@ impl Pet {
             self.actions.idle_at = None;
         }
         Ok(())
+    }
+
+    pub(super) fn reconsider_sleep_action(&mut self, clip: usize) {
+        if self.actions.sleep.is_none()
+            && (self
+                .catalog
+                .bindings
+                .sleep
+                .is_some_and(|group| group.contains(&clip))
+                || matches!(
+                    self.catalog.actions[clip].options.trigger,
+                    Trigger::SleepStart | Trigger::SleepLoop | Trigger::SleepEnd
+                ))
+        {
+            self.actions.sleep_attempted = false;
+        }
     }
 
     pub(super) fn interrupt_sleep_action(&mut self) {
@@ -477,7 +515,12 @@ impl Pet {
                 self.catalog.idle
             };
         }
-        self.catalog.after(clip)
+        let next = self.catalog.after(clip);
+        if self.catalog.actions[next].enabled() {
+            next
+        } else {
+            self.catalog.idle
+        }
     }
 
     pub(super) fn predecode_next_action(&mut self, clip: usize) -> Result<()> {
@@ -521,6 +564,34 @@ impl Pet {
             return Ok(());
         }
         self.select(next)
+    }
+
+    pub(super) fn stop_disabled_action(&mut self, clip: usize) -> Result<()> {
+        let sleep = self.actions.sleep.filter(|group| group.contains(&clip));
+        let switch = self.catalog.action_switch_index(clip);
+        if sleep.is_some() {
+            self.interrupt_sleep_action();
+        }
+        let affected = |index| {
+            self.catalog.action_switch_index(index) == switch
+                || sleep.is_some_and(|group| group.contains(&index))
+        };
+        let next = self.pending.map_or_else(
+            || self.active.as_ref().and_then(|active| active.clip),
+            |(_, pending)| pending,
+        );
+        let stop_queued = self.queued.is_some_and(affected);
+        let stop_current = next.is_some_and(affected);
+        self.clear_successor();
+        if stop_queued {
+            self.queued = None;
+            self.clear_action_request();
+        }
+        if self.queued.is_none() && stop_current {
+            self.clear_action_request();
+            self.select(self.catalog.idle)?;
+        }
+        Ok(())
     }
 
     pub(super) fn clip_in_use(&self, clip: usize) -> bool {
@@ -649,7 +720,7 @@ mod tests {
     }
 
     fn picked(catalog: &Catalog) -> Option<Vec<&str>> {
-        configured_sleep_clips(catalog).map(|clips| {
+        configured_sleep_clips(catalog, |_| true).map(|clips| {
             clips
                 .iter()
                 .map(|&index| catalog.actions[index].id.as_str())
@@ -683,6 +754,34 @@ mod tests {
         let mut restarted = load(&temp, &[]);
         restarted.load_imported(&imports).unwrap();
         assert_eq!(picked(&restarted), chosen);
+    }
+
+    #[test]
+    fn disabled_chain_is_skipped_before_ranking_and_builtin_fallback() {
+        let temp = Temp::new("sleep-disabled");
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/motion/actions.json");
+        let mut catalog = Catalog::load(&manifest).unwrap();
+        for prefix in ["a", "b"] {
+            write_sleep_group(&temp.0, prefix);
+        }
+        catalog.load_imported(&temp.0).unwrap();
+        let a_start = catalog.index_by_id("imported:a_start").unwrap();
+        let a_end = catalog.index_by_id("imported:a_end").unwrap();
+        let b_start = catalog.index_by_id("imported:b_start").unwrap();
+        let b_end = catalog.index_by_id("imported:b_end").unwrap();
+        let builtin = catalog.bindings.sleep.unwrap();
+        catalog.actions[a_end].options.disabled = true;
+        assert_eq!(playable_sleep_clips(&catalog).unwrap()[0], b_start);
+        assert_eq!(
+            configured_sleep_clips(&catalog, |group| group[0] == a_start).unwrap()[2],
+            a_end
+        );
+        catalog.actions[b_end].options.disabled = true;
+        assert_eq!(playable_sleep_clips(&catalog), Some(builtin));
+        catalog.actions[builtin[0]].options.disabled = true;
+        assert_eq!(playable_sleep_clips(&catalog), None);
+        catalog.actions[a_end].options.disabled = false;
+        assert_eq!(playable_sleep_clips(&catalog).unwrap()[0], a_start);
     }
 
     #[test]

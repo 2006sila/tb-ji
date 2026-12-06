@@ -58,9 +58,40 @@
       "foot": [320, 616],
       "playback": "once",
       "hidden": true
+    },
+    {
+      "id": "sleep_in",
+      "label": "入睡",
+      "path": "sleep_in.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "hidden": true,
+      "no_mirror": true
+    },
+    {
+      "id": "sleep_loop",
+      "label": "睡眠循环",
+      "path": "sleep_loop.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "loop",
+      "hidden": true,
+      "no_mirror": true
+    },
+    {
+      "id": "sleep_out",
+      "label": "醒来",
+      "path": "sleep_out.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "hidden": true,
+      "no_mirror": true
     }
   ],
   "bindings": {
+    "sleep": { "start": "sleep_in", "loop": "sleep_loop", "end": "sleep_out" },
     "work_done": "work_done_wave"
   }
 }

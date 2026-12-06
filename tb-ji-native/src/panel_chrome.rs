@@ -4,10 +4,10 @@ use windows_sys::Win32::Graphics::{
         DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
     },
     Gdi::{
-        BeginPaint, DrawFocusRect, DrawTextW, EndPaint, FillRect, GetDC, GetStockObject,
-        MapWindowPoints, ReleaseDC, RoundRect, SelectObject, SetBkColor, SetBkMode,
-        SetDCBrushColor, SetDCPenColor, SetTextColor, DC_BRUSH, DC_PEN, DT_CENTER, DT_END_ELLIPSIS,
-        DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, PAINTSTRUCT, TRANSPARENT,
+        BeginPaint, DrawTextW, EndPaint, FillRect, GetDC, GetStockObject, MapWindowPoints,
+        ReleaseDC, RoundRect, SelectObject, SetBkColor, SetBkMode, SetDCBrushColor, SetDCPenColor,
+        SetTextColor, DC_BRUSH, DC_PEN, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+        DT_SINGLELINE, DT_VCENTER, HDC, PAINTSTRUCT, TRANSPARENT,
     },
     GdiPlus::{
         self as gdip, FillModeAlternate, GdiplusStartupInput, GpPath, PixelOffsetModeHalf,
@@ -40,7 +40,7 @@ pub(super) struct Palette {
     sidebar: u32,
     pub(super) card: u32,
     input: u32,
-    line: u32,
+    pub(super) line: u32,
     ink: u32,
     muted: u32,
     disabled: u32,
@@ -277,11 +277,23 @@ fn hovering(control: HWND) -> bool {
     unsafe { GetCursorPos(&mut cursor) != 0 && WindowFromPoint(cursor) == control }
 }
 
-/// Paints the pop-up border; the caller clips `dc` to the frame ring, so the
-/// band follows the window region exactly, including a square scroll bar
-/// column, instead of assuming a rounded outline.
-pub(super) fn paint_popup_frame(parent: HWND, dc: HDC, bounds: RECT) {
-    fill(dc, &bounds, palette(parent).line);
+pub(super) fn paint_popup_scrollbar(parent: HWND, dc: HDC, track: RECT, top: i32, bottom: i32) {
+    let p = palette(parent);
+    fill(dc, &track, p.card);
+    let dpi = layout_dpi(parent);
+    let width = physical(4, dpi);
+    let left = (track.left + track.right - width) / 2;
+    let inset = physical(6, dpi).min((bottom - top) / 4);
+    let thumb = RECT {
+        left,
+        right: left + width,
+        top: top + inset,
+        bottom: bottom - inset,
+    };
+    if thumb.top < thumb.bottom {
+        let color = mix(p.card, p.accent, 3);
+        rounded(dc, thumb, width, color, color);
+    }
 }
 
 pub(super) fn client_dips(hwnd: HWND, dpi: u32) -> (i32, i32) {
@@ -327,21 +339,9 @@ pub(super) fn backdrop(hwnd: HWND, dc: HDC) {
         let cards = pages::action_cards(width, height);
         [cards.library, cards.editor, cards.preview]
     } else {
-        [
-            RECT {
-                left: 166,
-                top: 91,
-                right: 490,
-                bottom: 468,
-            },
-            RECT {
-                left: 500,
-                top: 91,
-                right: 735,
-                bottom: 447,
-            },
-            RECT::default(),
-        ]
+        let (width, height) = client_dips(hwnd, dpi);
+        let cards = pages::page_cards(width, height);
+        [cards.settings, cards.preview, RECT::default()]
     };
     for card in cards.into_iter().filter(|rect| rect.right > rect.left) {
         rounded(dc, scale(card), px(28), p.card, p.line);
@@ -767,15 +767,26 @@ pub(super) fn combo(hwnd: HWND, draw: &DRAWITEMSTRUCT) {
     let px = |value| physical(value, dpi);
     let control = draw.hwndItem;
     let dc = draw.hDC;
+    if draw.itemState & ODS_COMBOBOXEDIT != 0 {
+        return;
+    }
     fill(dc, &draw.rcItem, p.card);
     if draw.itemID == u32::MAX {
         return;
     }
-    let selected = unsafe { SendMessageW(control, CB_GETCURSEL, 0, 0) } == draw.itemID as isize;
-    let highlighted = draw.itemState & (ODS_SELECTED | ODS_COMBOBOXEDIT) == ODS_SELECTED;
+    // The native popup moves its current row while it is open. The checkmark
+    // belongs to the value captured before opening, independent of navigation.
+    let opening_choice = unsafe { GetWindowLongPtrW(hwnd, DROPDOWN_SELECTION) }.abs() - 2;
+    let selected = opening_choice == draw.itemID as isize;
+    let highlighted = draw.itemState & ODS_SELECTED != 0;
+    let scroll_inset = if draw.CtlID == ACTION_NEXT as u32 {
+        super::combo_popup::unused_scrollbar_width(control)
+    } else {
+        0
+    };
     let row = RECT {
         left: draw.rcItem.left + px(3),
-        right: draw.rcItem.right - px(3),
+        right: draw.rcItem.right - px(3) - scroll_inset,
         top: draw.rcItem.top + px(1),
         bottom: draw.rcItem.bottom - px(1),
     };
@@ -877,17 +888,15 @@ pub(super) fn action_item(
     let r = draw.rcItem;
     let card = RECT {
         left: r.left + px(2),
-        top: r.top + px(2),
+        top: r.top + px(1),
         right: r.right - px(3),
-        bottom: r.bottom - px(2),
+        bottom: r.bottom - px(1),
     };
     let selected = draw.itemState & ODS_SELECTED != 0;
-    let (background, edge) = if selected {
-        (p.tint, p.accent)
-    } else {
-        (p.card, p.card)
-    };
-    if selected {
+    let focused = draw.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS;
+    if selected || focused {
+        let background = if selected { p.tint } else { p.card };
+        let edge = if focused { p.accent } else { p.line };
         rounded(dc, card, px(16), background, edge);
     }
     let control = draw.hwndItem;
@@ -919,21 +928,25 @@ pub(super) fn action_item(
     let label_rect = RECT {
         left: tile.right + px(5),
         right: card.right - px(if selected { 15 } else { 5 }),
-        ..card
+        top: card.top + 1,
+        bottom: card.bottom - 1,
     };
     let split = label[..count as usize]
         .iter()
         .position(|code| *code == b'\n' as u16)
         .unwrap_or(count as usize);
-    let title_bottom = r.top + px(16);
+    let title_bottom = (label_rect.top + label_rect.bottom) / 2;
     let row_font = unsafe { GetDlgItem(hwnd, pages::ACTION_TIME) };
     draw_label(
         dc,
         row_font,
         &label[..split],
         RECT {
-            top: r.top + px(1),
-            bottom: title_bottom,
+            bottom: if split < count as usize {
+                title_bottom
+            } else {
+                label_rect.bottom
+            },
             ..label_rect
         },
         p.ink,
@@ -946,8 +959,6 @@ pub(super) fn action_item(
             &label[split + 1..count as usize],
             RECT {
                 top: title_bottom,
-                bottom: r.bottom - px(1),
-                right: card.right - px(4),
                 ..label_rect
             },
             p.muted,
@@ -967,15 +978,6 @@ pub(super) fn action_item(
             p.muted,
             DT_CENTER,
         );
-    }
-    if draw.itemState & ODS_FOCUS != 0 {
-        let focus = RECT {
-            left: card.left + px(3),
-            top: card.top + px(3),
-            right: card.right - px(3),
-            bottom: card.bottom - px(3),
-        };
-        unsafe { DrawFocusRect(dc, &focus) };
     }
 }
 

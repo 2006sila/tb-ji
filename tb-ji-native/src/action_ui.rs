@@ -72,6 +72,7 @@ pub(super) fn is_field(field: i32) -> bool {
                 | panel::ACTION_QUERY
                 | panel::ACTION_FILTER
                 | panel::ACTION_FAVORITE
+                | panel::ACTION_ENABLED
         )
 }
 
@@ -84,12 +85,17 @@ impl Pet {
             .filter_map(|(index, action)| (action.imported && !action.removed).then_some(index))
     }
 
-    fn editable_clips(&self) -> impl Iterator<Item = usize> + '_ {
+    fn library_clips(&self) -> impl Iterator<Item = usize> + '_ {
         self.catalog
             .actions
             .iter()
             .enumerate()
-            .filter_map(|(index, action)| action.editable().then_some(index))
+            .filter_map(|(index, action)| {
+                (index != self.catalog.idle
+                    && !action.removed
+                    && !(action.imported && action.hidden))
+                    .then_some(index)
+            })
     }
 
     fn selected_action(&self) -> Option<usize> {
@@ -115,7 +121,7 @@ impl Pet {
             return;
         }
         let previous = self.action_editor_target();
-        let candidates: Vec<_> = self.editable_clips().collect();
+        let candidates: Vec<_> = self.library_clips().collect();
         let visible = action_library::visible(
             &self.catalog.actions,
             &candidates,
@@ -184,7 +190,7 @@ impl Pet {
 
     pub(super) fn record_library_play(&mut self, clip: usize) {
         let action = &self.catalog.actions[clip];
-        if action.editable() && self.store.settings.action_library.mark_recent(&action.id) {
+        if clip != self.catalog.idle && self.store.settings.action_library.mark_recent(&action.id) {
             self.changed();
             if self.panel.as_ref().is_some_and(|panel| {
                 panel.showing_actions() && panel.action_filter() == Filter::Recent
@@ -224,10 +230,17 @@ impl Pet {
                 .draft_action_successor(&action.id)
                 .unwrap_or_else(|| action.options.next.clone())
         };
-        panel.set_action_successors(&self.successor_choices(clip), selected.as_deref());
+        panel.set_action_successors(
+            &self.successor_choices(clip, selected.as_deref()),
+            selected.as_deref(),
+        );
     }
 
-    fn successor_choices(&self, clip: usize) -> Vec<(Option<String>, String)> {
+    fn successor_choices(
+        &self,
+        clip: usize,
+        selected: Option<&str>,
+    ) -> Vec<(Option<String>, String)> {
         let mut choices: Vec<(Option<String>, String)> = vec![(None, "（不接续）".to_string())];
         let bindings = &self.catalog.bindings;
         if bindings.sleep.is_some_and(|sleep| sleep.contains(&clip))
@@ -238,7 +251,12 @@ impl Pet {
             return choices;
         }
         for (index, action) in self.catalog.actions.iter().enumerate() {
-            if index == clip || action.removed || self.chain_reaches(index, clip) {
+            if index == clip
+                || action.removed
+                || (action.imported && action.hidden && selected != Some(action.id.as_str()))
+                || bindings.sleep.is_some_and(|sleep| sleep.contains(&index))
+                || self.chain_reaches(index, clip)
+            {
                 continue;
             }
             choices.push((
@@ -295,7 +313,7 @@ impl Pet {
 
     fn refresh_seam_nav(&self) {
         if let Some(panel) = self.panel.as_ref().filter(|panel| panel.showing_actions()) {
-            panel.set_seam_nav_enabled(panel.preview.borrow().seam_ready());
+            panel.refresh_seam_nav();
         }
     }
 
@@ -421,6 +439,30 @@ impl Pet {
                 }
             }
             _ if self.action_ui.pack_busy() || self.media.action_importing => {}
+            panel::ACTION_ENABLED => {
+                if let Some(clip) = self.action_editor_target() {
+                    let enabled = panel.action_enabled();
+                    match self.catalog.set_enabled(clip, enabled, &mut self.store) {
+                        Ok(()) => {
+                            if !enabled {
+                                self.stop_disabled_action(clip)?;
+                            }
+                            self.reconsider_sleep_action(clip);
+                            self.refresh_actions(None);
+                            let status = if enabled {
+                                "已启用动作。"
+                            } else {
+                                "已停用动作。"
+                            };
+                            self.set_media_status(status.into());
+                        }
+                        Err(error) => {
+                            panel.set_action_enabled(self.catalog.actions[clip].enabled());
+                            self.set_media_status(format!("无法保存动作启用状态：{error}"));
+                        }
+                    }
+                }
+            }
             panel::ACTION_GROUP => self.start_group_preview(),
             panel::ACTION_SEAM => self.toggle_seam_preview(),
             panel::ACTION_SEAM_PREV => self.step_seam(-1),
@@ -495,13 +537,8 @@ impl Pet {
     }
 
     fn next_clip(&self, id: Option<&str>) -> usize {
-        id.and_then(|id| {
-            self.catalog
-                .actions
-                .iter()
-                .position(|action| !action.removed && action.id == id)
-        })
-        .unwrap_or(self.catalog.idle)
+        id.and_then(|id| self.catalog.index_by_id(id))
+            .unwrap_or(self.catalog.idle)
     }
 
     fn preview_chain(&self, start: usize, draft_next: Option<&str>) -> Vec<usize> {
@@ -534,13 +571,11 @@ impl Pet {
     }
 
     fn sleep_preview_group(&self, start: usize) -> Option<[usize; 3]> {
-        configured_sleep_clips(&self.catalog)
-            .filter(|group| group[0] == start)
-            .or(self
-                .catalog
-                .bindings
-                .sleep
-                .filter(|group| group[0] == start))
+        configured_sleep_clips(&self.catalog, |group| group[0] == start).or(self
+            .catalog
+            .bindings
+            .sleep
+            .filter(|group| group[0] == start))
     }
 
     fn group_preview_data(
@@ -716,7 +751,7 @@ impl Pet {
                 let next = self
                     .imported_clips()
                     .next()
-                    .or_else(|| self.editable_clips().next());
+                    .or_else(|| self.library_clips().next());
                 self.refresh_actions(next);
                 self.discard_action_draft(clip);
                 "已移除动作。".into()
@@ -794,6 +829,12 @@ impl Pet {
                 let first = self.catalog.actions.len();
                 for path in paths {
                     self.catalog.add_imported(path);
+                }
+                if let Err(error) = self
+                    .catalog
+                    .reconcile_bundled_sleep(&self.store.settings.builtin_actions)
+                {
+                    eprintln!("无法核对重复的睡眠素材：{error}");
                 }
                 self.refresh_actions((count > 0).then_some(first));
                 format!("已导入 {count} 个动作。")

@@ -1682,7 +1682,7 @@ impl Pet {
                         .catalog
                         .actions
                         .get(clip)
-                        .is_some_and(|action| !action.hidden && !action.removed)
+                        .is_some_and(motion::Action::listed)
                 {
                     self.wake_idle(Instant::now());
                     self.interrupt_sleep_action();
@@ -1707,9 +1707,7 @@ impl Pet {
             .actions
             .iter()
             .enumerate()
-            .filter(|(index, action)| {
-                *index != self.catalog.idle && !action.hidden && !action.removed
-            })
+            .filter(|(index, action)| *index != self.catalog.idle && action.listed())
             .map(|(index, action)| {
                 (
                     window::ACTION_BASE + index as u32,
@@ -1739,7 +1737,10 @@ impl Pet {
             focus.push((window::SLEEP, label.into(), true));
         }
         let now = Instant::now();
-        let focus_deadline = settings.focus_session.wait(false).map(|wait| now + wait);
+        // The popup's timer must also end it at the one-time pre-end reminder: the
+        // nested menu loop does not run `focus_tick`, so a popup left open until the
+        // round ends would deliver only the expiry and skip that reminder.
+        let focus_deadline = self.focus_wait(false).map(|wait| now + wait);
         let recycle_deadline = self.recycle.next().filter(|_| self.recycle.pending());
         let menu_deadline = focus_deadline.into_iter().chain(recycle_deadline).min();
         let id = window::menu(
@@ -1860,7 +1861,7 @@ impl Pet {
                     .catalog
                     .actions
                     .iter()
-                    .position(|action| action.id == "wave")
+                    .position(|action| action.id == "wave" && action.enabled())
                 {
                     self.wake_idle(Instant::now());
                     if self.can_play_action() {
@@ -2114,6 +2115,14 @@ fn run(options: Options, started: Instant, startup_stage: &mut Option<Code>) -> 
     let notification_settings = path.clone();
     *startup_stage = Some(Code::SettingsOpen);
     let mut store = Store::open(path, options.import_settings)?;
+    if let Err(error) = media::cleanup_profile_staging(&mut store) {
+        diagnostics::note(Code::MediaCleanup);
+        return Err(format!("清理未完成的配置恢复失败：{error}").into());
+    }
+    if let Err(error) = media::cleanup_imports(&store) {
+        diagnostics::note(Code::MediaCleanup);
+        eprintln!("清理过期素材失败：{error}");
+    }
     let mut action_error = catalog
         .load_builtin_options(&store.settings.builtin_actions)
         .err()
@@ -2123,19 +2132,14 @@ fn run(options: Options, started: Instant, startup_stage: &mut Option<Code>) -> 
             eprintln!("{status}");
             status
         });
-    if let Err(error) = catalog.load_imported(&store.action_dir()) {
+    if let Err(error) = catalog.load_imported(&store.action_dir()).and_then(|()| {
+        catalog.reconcile_bundled_sleep(&store.settings.builtin_actions)?;
+        Ok(())
+    }) {
         diagnostics::note(Code::ImportedActions);
         let status = format!("读取已导入动作失败：{error}");
         eprintln!("{status}");
         action_error.get_or_insert(status);
-    }
-    if let Err(error) = media::cleanup_profile_staging(&store) {
-        diagnostics::note(Code::MediaCleanup);
-        eprintln!("清理未完成的配置恢复失败：{error}");
-    }
-    if let Err(error) = media::cleanup_imports(&store) {
-        diagnostics::note(Code::MediaCleanup);
-        eprintln!("清理过期素材失败：{error}");
     }
     let mut system_status = store.recovered_from.as_ref().map(|path| {
         diagnostics::note(Code::SettingsRestored);

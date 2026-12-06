@@ -227,11 +227,14 @@ impl Pet {
     pub(super) fn wander_tick(&mut self, now: Instant) -> Result<()> {
         let clip = self.displayed.as_ref().map(|(clip, _)| *clip);
         let wander_clip = self.catalog.bindings.wander;
+        // Peek hiding is deliberately not a reason to cancel: cancelling resets
+        // `next`, which starves the schedule while the pet stays half-hidden, and
+        // it would truncate a leg that is already walking. The due time keeps
+        // counting down and the next leg starts at it, waking the projection.
         if !self.store.settings.wander_enabled
             || !self.visible
             || self.store.settings.click_through
             || self.store.settings.follow_mouse
-            || self.desktop.peek.is_hidden()
             || self.drag.is_some()
             || self.rest.resting()
             || self.focus_pending()

@@ -13,7 +13,7 @@ use crate::{
     config::{self, AvatarMode, Settings, Store},
     file_picker::Operation,
     font::{Font, DEFAULT_FAMILY, IMPORTED_FAMILY},
-    panel,
+    panel, profile_backup,
     scene::Bubble,
     video::{ClipThumbnail, ImageRequest, PreparedAvatar, Request},
     Pet, Result,
@@ -485,18 +485,24 @@ pub(super) fn cleanup_imports(store: &Store) -> Result<()> {
 /// nothing else removes it. Call at startup only, when no restore can still own
 /// its directory; routine saves run while a restore may be staging.
 ///
+/// The staging directory's journal is replayed first: a settings commit marker
+/// that names the directory keeps the published files, while an uncommitted
+/// directory has only the files its journal recorded as new removed. Files that
+/// already existed are preserved. A marker whose staging directory is already
+/// gone is dropped after the scan, because no transaction still needs it.
+///
 /// Only plain real directories with exactly that name shape are removed.
 /// Reparse points and other `.profile-backup*` names are left untouched.
-pub(super) fn cleanup_profile_staging(store: &Store) -> Result<()> {
+pub(super) fn cleanup_profile_staging(store: &mut Store) -> Result<()> {
     let directory = store.asset_dir();
     match fs::symlink_metadata(&directory) {
         Ok(metadata) if plain_directory(&metadata) => {}
         Ok(_) => {
-            return Err(format!(
+            eprintln!(
                 "素材目录 {} 是重解析点或非普通目录，跳过清理",
                 directory.display()
-            )
-            .into())
+            );
+            return Ok(());
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
@@ -518,8 +524,19 @@ pub(super) fn cleanup_profile_staging(store: &Store) -> Result<()> {
         if !plain_directory(&metadata) {
             continue;
         }
+        profile_backup::recover_staging(&path, store.path())?;
         fs::remove_dir_all(&path)
             .map_err(|error| format!("删除恢复暂存目录 {} 失败：{error}", path.display()))?;
+    }
+    // A completed restore may already have removed its staging directory, so a
+    // marker left in settings has no remaining transaction to protect.
+    if store
+        .settings
+        .other
+        .remove(config::PROFILE_RESTORE_MARKER)
+        .is_some()
+    {
+        store.dirty = true;
     }
     Ok(())
 }
@@ -841,6 +858,24 @@ mod tests {
         path
     }
 
+    fn restore_staging(assets: &Path, stamp: u64) -> PathBuf {
+        let path = assets.join(format!(".profile-backup-4242-{stamp}-1"));
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn staged_token(directory: &Path) -> String {
+        directory.file_name().unwrap().to_str().unwrap().into()
+    }
+
+    /// Journals then moves a staged file, exactly like `PreparedRestore::apply`.
+    fn journal_publish(staging: &Path, staged: &Path, target: &Path) {
+        fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        fs::write(staged, b"restored").unwrap();
+        profile_backup::record_publication(staging, staged, target).unwrap();
+        fs::rename(staged, target).unwrap();
+    }
+
     #[test]
     fn corrupt_archived_snapshots_keep_their_imports_without_blocking_cleanup() {
         let temp = Temp::new("archived");
@@ -982,7 +1017,7 @@ mod tests {
     #[test]
     fn startup_cleanup_removes_crashed_restore_staging_directories_only() {
         let temp = Temp::new("restore-staging");
-        let (store, assets) = store(&temp);
+        let (mut store, assets) = store(&temp);
         let crashed = assets.join(".profile-backup-4242-1700000000000000000-9");
         fs::create_dir_all(crashed.join("actions")).unwrap();
         fs::write(crashed.join("settings.json"), b"{}").unwrap();
@@ -1000,7 +1035,7 @@ mod tests {
         let decoy_file = assets.join(".profile-backup-9-9-9");
         fs::write(&decoy_file, b"not a staging directory").unwrap();
 
-        cleanup_profile_staging(&store).unwrap();
+        cleanup_profile_staging(&mut store).unwrap();
 
         assert!(
             !crashed.exists(),
@@ -1015,7 +1050,7 @@ mod tests {
     #[test]
     fn startup_cleanup_preserves_a_staging_named_junction() {
         let temp = Temp::new("restore-reparse");
-        let (store, assets) = store(&temp);
+        let (mut store, assets) = store(&temp);
         let target = temp.0.join("real-target");
         fs::create_dir(&target).unwrap();
         fs::write(target.join("marker"), b"keep").unwrap();
@@ -1028,12 +1063,170 @@ mod tests {
             .unwrap();
         assert!(status.success(), "无法创建目录联接");
 
-        cleanup_profile_staging(&store).unwrap();
+        cleanup_profile_staging(&mut store).unwrap();
 
         assert!(
             fs::symlink_metadata(&link).is_ok(),
             "staging-named junction was swept"
         );
         assert!(target.join("marker").exists(), "junction target was swept");
+    }
+
+    #[test]
+    fn interrupted_restore_before_the_settings_commit_rolls_back_its_new_files() {
+        let temp = Temp::new("restore-before-commit");
+        let (mut store, assets) = store(&temp);
+        let staging = restore_staging(&assets, 1_700_000_000_000_000_000);
+        fs::create_dir_all(store.action_dir()).unwrap();
+        let avatar = assets.join("asset-1700000000000000001-0-0.png");
+        journal_publish(&staging, &staging.join("asset-0.bin"), &avatar);
+        let action = store.action_dir().join("Dance-2.webm");
+        journal_publish(
+            &staging,
+            &staging.join("actions").join("Dance-2.webm"),
+            &action,
+        );
+        let untouched = import(&assets, "asset-11.img");
+
+        cleanup_profile_staging(&mut store).unwrap();
+
+        assert!(!avatar.exists(), "uncommitted restore asset survived");
+        assert!(!action.exists(), "uncommitted restore action survived");
+        assert!(untouched.exists(), "pre-existing import was rolled back");
+        assert!(!staging.exists(), "staging directory survived");
+        assert_eq!(config::profile_restore_marker(store.path()).unwrap(), None);
+    }
+
+    #[test]
+    fn committed_restore_keeps_its_files_and_marker_until_cleanup_completes() {
+        let temp = Temp::new("restore-after-commit");
+        let (store, assets) = store(&temp);
+        let staging = restore_staging(&assets, 1_700_000_000_000_000_001);
+        let token = staged_token(&staging);
+        fs::create_dir_all(store.action_dir()).unwrap();
+        let avatar = assets.join("asset-1700000000000000002-1-0.png");
+        journal_publish(&staging, &staging.join("asset-0.bin"), &avatar);
+        let action = store.action_dir().join("Rest-2.webm");
+        journal_publish(
+            &staging,
+            &staging.join("actions").join("Rest-2.webm"),
+            &action,
+        );
+
+        // The settings keep the previous contents; only the commit marker names
+        // the staging directory whose publication finished.
+        let mut committed = serde_json::to_value(&store.settings).unwrap();
+        committed["avatarPath"] = json!(avatar.to_string_lossy().into_owned());
+        committed[config::PROFILE_RESTORE_MARKER] = json!(token.clone());
+        fs::write(store.path(), serde_json::to_vec(&committed).unwrap()).unwrap();
+        drop(store);
+
+        let mut restarted = Store::open(temp.0.join("settings.json"), None).unwrap();
+        // While the staging directory still exists a normal save must not drop
+        // the only evidence that the restore already committed.
+        assert_eq!(
+            restarted.settings.other.get(config::PROFILE_RESTORE_MARKER),
+            Some(&json!(token.clone()))
+        );
+        restarted.dirty = true;
+        restarted.save().unwrap();
+        assert_eq!(
+            config::profile_restore_marker(restarted.path()).unwrap(),
+            Some(token.clone())
+        );
+
+        cleanup_profile_staging(&mut restarted).unwrap();
+        cleanup_imports(&restarted).unwrap();
+        flush_save(&mut restarted);
+
+        assert!(avatar.exists(), "committed restore asset was rolled back");
+        assert!(action.exists(), "committed restore action was rolled back");
+        assert!(!staging.exists(), "committed staging directory survived");
+        assert_eq!(
+            config::profile_restore_marker(restarted.path()).unwrap(),
+            None,
+            "the marker must be dropped once its staging directory is gone"
+        );
+    }
+
+    /// `Store::save` is a no-op while clean; the cleanup's marker removal is
+    /// flushed through an ordinary save.
+    fn flush_save(store: &mut Store) {
+        store.dirty = true;
+        store.save().unwrap();
+    }
+
+    #[test]
+    fn restore_rollback_preserves_files_that_existed_before_publication() {
+        let temp = Temp::new("restore-preexisting");
+        let (mut store, assets) = store(&temp);
+        let staging = restore_staging(&assets, 1_700_000_000_000_000_002);
+        fs::create_dir_all(store.action_dir()).unwrap();
+        let avatar = import(&assets, "asset-1700000000000000003-2-0.png");
+        let staged_avatar = staging.join("asset-0.bin");
+        fs::write(&staged_avatar, b"staged").unwrap();
+        profile_backup::record_publication(&staging, &staged_avatar, &avatar).unwrap();
+        let action = store.action_dir().join("Dance.webm");
+        fs::write(&action, b"user action").unwrap();
+        let staged_action = staging.join("actions").join("Dance.webm");
+        fs::create_dir_all(staged_action.parent().unwrap()).unwrap();
+        fs::write(&staged_action, b"staged").unwrap();
+        profile_backup::record_publication(&staging, &staged_action, &action).unwrap();
+
+        cleanup_profile_staging(&mut store).unwrap();
+
+        assert!(avatar.exists(), "pre-existing asset was rolled back");
+        assert!(action.exists(), "pre-existing action was rolled back");
+        assert!(!staging.exists(), "staging directory survived");
+    }
+
+    #[test]
+    fn restore_rollback_rejects_journal_targets_outside_the_profile_directories() {
+        let temp = Temp::new("restore-escape");
+        let (mut store, assets) = store(&temp);
+        let staging = restore_staging(&assets, 1_700_000_000_000_000_003);
+        let staged = staging.join("asset-0.bin");
+        fs::write(&staged, b"staged").unwrap();
+        let victim = temp.0.join("outside.bin");
+        fs::write(&victim, b"unrelated").unwrap();
+        profile_backup::record_publication(&staging, &staged, &victim).unwrap();
+
+        let error = cleanup_profile_staging(&mut store).unwrap_err().to_string();
+
+        assert!(error.contains("恢复日志"), "{error}");
+        assert!(victim.exists(), "journal escaped its profile directories");
+        assert!(
+            staging.exists(),
+            "uncertain transaction must stay for retry"
+        );
+    }
+
+    #[test]
+    fn restore_rollback_refuses_a_reparse_action_directory() {
+        let temp = Temp::new("restore-action-reparse");
+        let (mut store, assets) = store(&temp);
+        let target = temp.0.join("real-actions");
+        fs::create_dir(&target).unwrap();
+        let action_dir = store.action_dir();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&action_dir)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "无法创建动作目录联接");
+
+        let staging = restore_staging(&assets, 1_700_000_000_000_000_004);
+        let avatar = assets.join("asset-1700000000000000005-3-0.png");
+        journal_publish(&staging, &staging.join("asset-0.bin"), &avatar);
+
+        let error = cleanup_profile_staging(&mut store).unwrap_err().to_string();
+
+        assert!(error.contains("重解析点"), "{error}");
+        assert!(avatar.exists(), "published asset was rolled back");
+        assert!(
+            staging.exists(),
+            "uncertain transaction must stay for retry"
+        );
     }
 }

@@ -10,6 +10,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{self, BufReader, BufWriter, Read, Write},
+    os::windows::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
@@ -36,6 +37,8 @@ const MAX_NAME_BYTES: usize = 255 * 3;
 const MAX_EXT_BYTES: usize = 16;
 const MAX_OPTIONS_BYTES: usize = 64 * 1024;
 const PREVIEW_CANVAS: u32 = 192;
+const JOURNAL_NAME: &str = "restore.journal";
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AssetKind {
@@ -135,13 +138,13 @@ impl PreparedRestore {
             .map_err(|error| format!("{}：{error}", asset_dir.display()))?;
         fs::create_dir_all(action_dir)
             .map_err(|error| format!("{}：{error}", action_dir.display()))?;
-        let staging = Staging::new(asset_dir)?;
-        let archive = read_archive(&self.archive, Some(&staging.0))?;
+        let mut staging = Staging::new(asset_dir)?;
+        let archive = read_archive(&self.archive, Some(&staging.directory))?;
         if archive.checksum != self.checksum {
             return Err("备份文件在确认后已发生变化，请重新选择".into());
         }
 
-        let settings_file = staging.0.join("settings.json");
+        let settings_file = staging.directory.join("settings.json");
         let mut settings = Settings::read(&settings_file)
             .map_err(|error| format!("{}：{error}", settings_file.display()))?;
 
@@ -183,7 +186,7 @@ impl PreparedRestore {
             rewrite_ids(&mut settings.action_library.recent, &renames);
         }
 
-        let actions_stage = staging.0.join("actions");
+        let actions_stage = staging.directory.join("actions");
         fs::create_dir(&actions_stage)
             .map_err(|error| format!("{}：{error}", actions_stage.display()))?;
         for item in &mut plan {
@@ -220,15 +223,14 @@ impl PreparedRestore {
             .validate_imports(paths)
             .map_err(|error| format!("导入动作设置无效：{error}"))?;
 
-        let mut published = Vec::new();
         let mut asset_paths = Vec::new();
         let result = (|| -> Internal<()> {
             for (slot, asset) in archive.assets.iter().enumerate() {
                 let staged = asset.staged.as_ref().ok_or("内部错误：素材没有暂存文件")?;
                 let target = asset_target(asset_dir, &asset.ext, slot)?;
+                record_publication(&staging.directory, staged, &target)?;
                 publish_new(staged, &target)
                     .map_err(|error| format!("{}：{error}", target.display()))?;
-                published.push(target.clone());
                 asset_paths.push((asset.kind, target));
             }
             for item in &plan {
@@ -238,18 +240,18 @@ impl PreparedRestore {
                 let sidecar = clip_options_path(staged);
                 let target_sidecar = clip_options_path(&item.target);
                 if item.options.is_some() {
+                    record_publication(&staging.directory, &sidecar, &target_sidecar)?;
                     publish_new(&sidecar, &target_sidecar)
                         .map_err(|error| format!("{}：{error}", target_sidecar.display()))?;
-                    published.push(target_sidecar);
                 }
+                record_publication(&staging.directory, staged, &item.target)?;
                 publish_new(staged, &item.target)
                     .map_err(|error| format!("{}：{error}", item.target.display()))?;
-                published.push(item.target.clone());
             }
             Ok(())
         })();
         if let Err(error) = result {
-            rollback(&published);
+            discard_failed_restore(&mut staging, settings_path);
             return Err(error);
         }
 
@@ -266,8 +268,15 @@ impl PreparedRestore {
         // 专注会话是运行时状态，不随备份跨机/跨重启恢复；计时配置本身保留。
         settings.focus_session = crate::focus::Session::default();
 
+        // The staging directory name is the transaction identity. Writing it into
+        // the settings makes the commit point observable even when the restored
+        // settings are otherwise identical to the previous file.
+        settings.other.insert(
+            config::PROFILE_RESTORE_MARKER.into(),
+            serde_json::Value::String(staging.token()?),
+        );
         if let Err(error) = config::replace_settings_file(settings_path, &settings) {
-            rollback(&published);
+            discard_failed_restore(&mut staging, settings_path);
             return Err(format!("{}：{error}", settings_path.display()).into());
         }
         Ok(self.summary)
@@ -306,8 +315,12 @@ fn export_inner(
     action_dir: &Path,
 ) -> Internal<Summary> {
     let created = unix_now()?;
-    let settings_bytes =
-        serde_json::to_vec_pretty(settings).map_err(|error| format!("设置无法序列化：{error}"))?;
+    let settings_bytes = {
+        // The commit marker is local transaction state, not part of the profile.
+        let mut exported = settings.clone();
+        exported.other.remove(config::PROFILE_RESTORE_MARKER);
+        serde_json::to_vec_pretty(&exported).map_err(|error| format!("设置无法序列化：{error}"))?
+    };
     if settings_bytes.len() as u64 > MAX_SETTINGS_BYTES {
         return Err("设置数据过大，无法生成备份".into());
     }
@@ -950,7 +963,7 @@ fn action_matches(
     }
 }
 
-fn same_regular_file(source: &Path, target: &Path) -> io::Result<bool> {
+pub(super) fn same_regular_file(source: &Path, target: &Path) -> io::Result<bool> {
     let target_metadata = match fs::symlink_metadata(target) {
         Ok(metadata) if metadata.is_file() => metadata,
         Ok(_) => return Ok(false),
@@ -1198,12 +1211,6 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     )
 }
 
-fn rollback(paths: &[PathBuf]) {
-    for path in paths.iter().rev() {
-        remove_quietly(path);
-    }
-}
-
 fn remove_quietly(path: &Path) {
     if let Err(error) = fs::remove_file(path) {
         if error.kind() != io::ErrorKind::NotFound {
@@ -1212,7 +1219,250 @@ fn remove_quietly(path: &Path) {
     }
 }
 
-struct Staging(PathBuf);
+/// One file an interrupted restore moved into the library. The staged source is
+/// written down with the target before the move: while the source still exists
+/// the move never happened, so anything already at the target belongs to someone
+/// else and is preserved.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Publication {
+    staged: PathBuf,
+    target: PathBuf,
+}
+
+fn journal_path(directory: &Path) -> PathBuf {
+    directory.join(JOURNAL_NAME)
+}
+
+/// Journals a publication before `publish_new` renames the staged file. The
+/// record is durable first: the startup rollback removes exactly the targets
+/// whose staged source the restore already moved away.
+pub(super) fn record_publication(directory: &Path, staged: &Path, target: &Path) -> Internal<()> {
+    let entry = Publication {
+        staged: staged.to_path_buf(),
+        target: target.to_path_buf(),
+    };
+    let mut line = serde_json::to_vec(&entry)?;
+    line.push(b'\n');
+    let journal = journal_path(directory);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .append(true)
+        .open(&journal)
+        .map_err(|error| format!("{}：{error}", journal.display()))?;
+    file.write_all(&line)
+        .and_then(|()| file.sync_all())
+        .map_err(|error| format!("{}：{error}", journal.display()))?;
+    Ok(())
+}
+
+/// Rolls back a transaction that failed after publication started, reusing the
+/// startup recovery rules. If any published file cannot be removed, the journal
+/// and staging directory stay for the next startup to retry.
+fn discard_failed_restore(staging: &mut Staging, settings_path: &Path) {
+    if let Err(error) = recover_staging(&staging.directory, settings_path) {
+        eprintln!(
+            "{}：无法回滚已发布文件：{error}",
+            staging.directory.display()
+        );
+        staging.keep();
+    }
+}
+
+/// Resolves one crashed restore staging directory. A settings commit marker
+/// naming this directory proves the publish loop finished, so its files stay.
+/// Otherwise the journaled publications are removed; files that already existed,
+/// files whose staged source is still present, and everything outside the
+/// journal are untouched. The journal is deleted only after that decision
+/// succeeds, so a later partial directory cleanup cannot be mistaken for a
+/// publication.
+pub(super) fn recover_staging(directory: &Path, settings_path: &Path) -> Outcome<bool> {
+    recover_staging_inner(directory, settings_path).map_err(|error| error.to_string())
+}
+
+fn recover_staging_inner(directory: &Path, settings_path: &Path) -> Internal<bool> {
+    let journal = journal_path(directory);
+    let bytes = match fs::read(&journal) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(format!("{}：{error}", journal.display()).into()),
+    };
+    let Some(token) = directory.file_name().and_then(|name| name.to_str()) else {
+        return Err(format!("{}：恢复暂存目录名无效", directory.display()).into());
+    };
+    if config::profile_restore_marker(settings_path)?.as_deref() == Some(token) {
+        discard_journal(&journal)?;
+        return Ok(true);
+    }
+
+    let staging = fs::symlink_metadata(directory)
+        .map_err(|error| format!("{}：{error}", directory.display()))?;
+    if !plain_directory(&staging) {
+        return Err(format!("{}：恢复暂存目录不是普通目录", directory.display()).into());
+    }
+    let asset_dir = directory
+        .parent()
+        .ok_or_else(|| format!("{}：恢复暂存目录缺少素材目录", directory.display()))?;
+    let action_dir = config::sibling(settings_path, ".actions");
+    let mut roots = Vec::new();
+    for (root, assets) in [(asset_dir, true), (action_dir.as_path(), false)] {
+        match fs::symlink_metadata(root) {
+            Ok(metadata) if plain_directory(&metadata) => roots.push((root, assets)),
+            Ok(_) => {
+                return Err(format!(
+                    "{}：素材目录或动作目录是重解析点或非普通目录，跳过回滚",
+                    root.display()
+                )
+                .into())
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}：{error}", root.display()).into()),
+        }
+    }
+
+    let actions_stage = directory.join("actions");
+    let entries = read_publications(&journal, &bytes)?;
+    let mut owned = Vec::new();
+    for entry in entries {
+        let staged_parent = entry.staged.parent();
+        if staged_parent != Some(directory) && staged_parent != Some(actions_stage.as_path()) {
+            return Err(format!(
+                "恢复日志 {} 指向暂存目录外的源：{}",
+                journal.display(),
+                entry.staged.display()
+            )
+            .into());
+        }
+        let belongs = roots.iter().any(|(root, assets)| {
+            entry.target.parent() == Some(*root)
+                && if *assets {
+                    restored_asset_name(&entry.target)
+                } else {
+                    imported_action_name(&entry.target)
+                }
+        });
+        if !belongs {
+            return Err(format!(
+                "恢复日志 {} 指向素材目录或动作目录之外的普通文件：{}",
+                journal.display(),
+                entry.target.display()
+            )
+            .into());
+        }
+        match fs::symlink_metadata(&entry.staged) {
+            // The staged file is still there, so the move never happened and
+            // anything already at the target was created by someone else.
+            Ok(_) => continue,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("{}：{error}", entry.staged.display()).into()),
+        }
+        owned.push(entry.target);
+    }
+    for target in owned {
+        remove_publication(&target)?;
+    }
+    discard_journal(&journal)?;
+    Ok(false)
+}
+
+/// Drops the journal before the staging directory is removed. If this fails the
+/// caller keeps the whole directory, so no staged source can disappear while the
+/// journal still claims it may have been published.
+fn discard_journal(journal: &Path) -> Internal<()> {
+    match fs::remove_file(journal) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("{}：{error}", journal.display()).into()),
+    }
+}
+
+fn read_publications(journal: &Path, bytes: &[u8]) -> Internal<Vec<Publication>> {
+    let lines = bytes.split(|&byte| byte == b'\n').collect::<Vec<&[u8]>>();
+    let mut entries = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_slice(line) {
+            Ok(entry) => entries.push(entry),
+            Err(error) if lines[index + 1..].iter().all(|line| line.is_empty()) => {
+                // A torn final write never reached `publish_new`.
+                eprintln!("恢复日志 {} 末尾记录不完整：{error}", journal.display());
+                break;
+            }
+            Err(error) => {
+                return Err(format!("恢复日志 {} 无法解析：{error}", journal.display()).into())
+            }
+        }
+    }
+    Ok(entries)
+}
+
+/// Mirrors `asset_target`: `asset-<nanos>-<counter>-<slot>.<ext>` with the slot
+/// below the three asset slots and the archive extension rule.
+fn restored_asset_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let Some((stem, extension)) = name.rsplit_once('.') else {
+        return false;
+    };
+    let Some(tail) = stem.strip_prefix("asset-") else {
+        return false;
+    };
+    let mut parts = tail.split('-');
+    let (Some(time), Some(counter), Some(slot), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    numeric(time)
+        && numeric(counter)
+        && matches!(slot, "0" | "1" | "2")
+        && !extension.is_empty()
+        && extension.len() <= MAX_EXT_BYTES
+        && extension.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// The action library publishes `<name>.webm` clips and `<name>.webm.json`
+/// sidecars only, so the rollback never addresses other directory entries.
+fn imported_action_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let video = name.strip_suffix(".json").unwrap_or(name);
+    video.len() > ".webm".len() && video.to_ascii_lowercase().ends_with(".webm")
+}
+
+fn numeric(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn plain_directory(metadata: &fs::Metadata) -> bool {
+    metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+}
+
+fn remove_publication(path: &Path) -> Internal<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.is_file()
+                && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 =>
+        {
+            fs::remove_file(path).map_err(|error| format!("{}：{error}", path.display()))?;
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("{}：{error}", path.display()).into()),
+    }
+    Ok(())
+}
+
+struct Staging {
+    directory: PathBuf,
+    /// Set when an ordinary failure could not remove every published file. The
+    /// journal then stays in place for the next startup to finish the rollback.
+    retain: bool,
+}
 
 impl Staging {
     fn new(parent: &Path) -> Internal<Self> {
@@ -1227,14 +1477,36 @@ impl Staging {
             std::process::id()
         ));
         fs::create_dir(&directory).map_err(|error| format!("{}：{error}", directory.display()))?;
-        Ok(Self(directory))
+        Ok(Self {
+            directory,
+            retain: false,
+        })
+    }
+
+    /// The staging directory name doubles as the transaction id that a
+    /// committed settings file records.
+    fn token(&self) -> Internal<String> {
+        self.directory
+            .file_name()
+            .and_then(|name| name.to_str())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{}：恢复暂存目录名无效", self.directory.display()).into())
+    }
+
+    /// Keeps the staging directory and its journal after a failed rollback, so
+    /// the next startup can retry instead of leaking published files.
+    fn keep(&mut self) {
+        self.retain = true;
     }
 }
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_dir_all(&self.0) {
-            eprintln!("{}：无法清理临时目录：{error}", self.0.display());
+        if self.retain {
+            return;
+        }
+        if let Err(error) = fs::remove_dir_all(&self.directory) {
+            eprintln!("{}：无法清理临时目录：{error}", self.directory.display());
         }
     }
 }
@@ -1627,6 +1899,72 @@ mod tests {
         assert_eq!(fs::read_dir(store.action_dir()).unwrap().count(), before);
         assert!(!store.action_dir().join("Dance-2.webm").exists());
         assert!(!store.action_dir().join("Rest-2.webm").exists());
+    }
+
+    #[test]
+    fn a_finished_restore_records_its_staging_token_and_leaves_no_staging() {
+        let temp = Temp::new("commit-marker");
+        let (store, settings_path) = profile(&temp, "source");
+        let backup = temp.0.join("backup.tbjprofile");
+        export(
+            &backup,
+            &store.settings,
+            &store.asset_dir(),
+            &store.action_dir(),
+        )
+        .unwrap();
+
+        inspect(&backup)
+            .unwrap()
+            .apply(
+                &settings_path,
+                &store.asset_dir(),
+                &store.action_dir(),
+                &manifest(),
+            )
+            .unwrap();
+
+        let token = config::profile_restore_marker(&settings_path)
+            .unwrap()
+            .expect("settings must record the committed staging directory");
+        assert!(token.starts_with(".profile-backup-"), "{token}");
+        assert!(
+            !store.asset_dir().join(&token).exists(),
+            "staging directory survived a completed restore"
+        );
+        // The marker survives Settings::read, so an ordinary save cannot drop
+        // the only evidence the restore committed.
+        assert_eq!(
+            Settings::read(&settings_path)
+                .unwrap()
+                .other
+                .get(config::PROFILE_RESTORE_MARKER),
+            Some(&serde_json::Value::String(token))
+        );
+    }
+
+    #[test]
+    fn export_omits_the_internal_restore_marker() {
+        let temp = Temp::new("export-marker");
+        let (mut store, _) = profile(&temp, "source");
+        store.settings.other.insert(
+            config::PROFILE_RESTORE_MARKER.into(),
+            serde_json::Value::String(".profile-backup-1-2-3".into()),
+        );
+        let backup = temp.0.join("backup.tbjprofile");
+        export(
+            &backup,
+            &store.settings,
+            &store.asset_dir(),
+            &store.action_dir(),
+        )
+        .unwrap();
+
+        let archive = read_archive(&backup, None).unwrap();
+        assert!(!archive
+            .settings
+            .other
+            .contains_key(config::PROFILE_RESTORE_MARKER));
     }
 
     #[test]
