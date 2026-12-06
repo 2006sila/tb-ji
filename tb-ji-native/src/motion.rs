@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::POINT;
 
 use crate::config::{replace, sibling, Store};
+use crate::profile_backup::same_regular_file;
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +35,8 @@ pub struct ActionOptions {
     pub trigger: Trigger,
     pub weight: u16,
     pub next: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub disabled: bool,
 }
 
 impl Default for ActionOptions {
@@ -46,6 +49,7 @@ impl Default for ActionOptions {
             trigger: Trigger::Manual,
             weight: 1,
             next: None,
+            disabled: false,
         }
     }
 }
@@ -130,6 +134,8 @@ struct Entry {
     next: Option<String>,
     #[serde(default)]
     hidden: bool,
+    #[serde(default)]
+    no_mirror: bool,
 }
 
 #[derive(Clone, Deserialize)]
@@ -341,6 +347,14 @@ impl Action {
         !self.hidden && !self.removed && self.playback == Playback::Once
     }
 
+    pub(super) fn enabled(&self) -> bool {
+        !self.removed && !self.options.disabled
+    }
+
+    pub(super) fn listed(&self) -> bool {
+        !self.hidden && self.enabled()
+    }
+
     pub fn anchor(&self, size: u32) -> POINT {
         self.options.anchor(&self.source, size)
     }
@@ -352,6 +366,7 @@ pub struct Catalog {
     pub idle: usize,
     pub fallback: Source,
     pub(super) bindings: Bindings,
+    sleep_aliases: HashMap<usize, usize>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -490,6 +505,7 @@ impl Catalog {
                 playback: entry.playback,
                 options: ActionOptions {
                     next: entry.next.clone(),
+                    no_mirror: entry.no_mirror,
                     ..ActionOptions::default()
                 },
                 imported: false,
@@ -502,6 +518,7 @@ impl Catalog {
             idle,
             fallback: manifest.fallback.resolve(directory, "png")?,
             bindings,
+            sleep_aliases: HashMap::new(),
         };
         for (index, action) in catalog.actions.iter().enumerate() {
             catalog.validate_chain(index, action.options.next.as_deref(), false)?;
@@ -574,6 +591,107 @@ impl Catalog {
             }
         }
         Ok(())
+    }
+
+    /// Collapse the unchanged sleep pack shipped before these clips were built in.
+    /// Keep the imported files and IDs so backups and existing links still resolve.
+    pub(super) fn reconcile_bundled_sleep(
+        &mut self,
+        overrides: &BTreeMap<String, ActionOptions>,
+    ) -> std::io::Result<()> {
+        let Some(builtin) = self.bindings.sleep else {
+            return Ok(());
+        };
+        let [start, looping, end] = builtin;
+        let mut preferred: Option<[usize; 3]> = None;
+        for (copy, action) in self.actions.iter().enumerate() {
+            if !Self::legacy_sleep_name(action, &self.actions[start].id) {
+                continue;
+            }
+            let linked =
+                |index: usize| self.index_by_id(self.actions[index].options.next.as_deref()?);
+            let Some(middle) = linked(copy) else {
+                continue;
+            };
+            let Some(last) = linked(middle) else {
+                continue;
+            };
+            let copies = [copy, middle, last];
+            if self.actions[last].options.next.is_some()
+                || !self.matches_bundled_sleep(start, copy, Trigger::SleepStart)?
+                || !self.matches_bundled_sleep(looping, middle, Trigger::SleepLoop)?
+                || !self.matches_bundled_sleep(end, last, Trigger::SleepEnd)?
+            {
+                continue;
+            }
+            self.sleep_aliases.extend(copies.into_iter().zip(builtin));
+            let rank = |index: usize| {
+                let id = &self.actions[index].id;
+                (id.len(), id)
+            };
+            if preferred.is_none_or(|[earlier, _, _]| rank(copy) < rank(earlier)) {
+                preferred = Some(copies);
+            }
+        }
+        if let Some(copies) = preferred {
+            for (index, copy) in builtin.into_iter().zip(copies) {
+                if !overrides.contains_key(&self.actions[index].id) {
+                    self.actions[index].options.disabled = self.actions[copy].options.disabled;
+                }
+            }
+        }
+        for (&copy, &index) in &self.sleep_aliases {
+            self.actions[copy].hidden = true;
+            self.actions[copy].options.disabled = self.actions[index].options.disabled;
+        }
+        Ok(())
+    }
+
+    fn legacy_sleep_name(action: &Action, builtin_id: &str) -> bool {
+        if !action.imported || action.removed {
+            return false;
+        }
+        let Some(suffix) = action
+            .id
+            .strip_prefix("imported:")
+            .and_then(|id| id.strip_prefix(builtin_id))
+        else {
+            return false;
+        };
+        suffix.is_empty()
+            || suffix.strip_prefix('-').is_some_and(|numbers| {
+                numbers.split('-').all(|number| {
+                    !number.starts_with('0') && number.parse::<u32>().is_ok_and(|n| n >= 2)
+                })
+            })
+    }
+
+    fn matches_bundled_sleep(
+        &self,
+        index: usize,
+        copy: usize,
+        trigger: Trigger,
+    ) -> std::io::Result<bool> {
+        let action = &self.actions[index];
+        let imported = &self.actions[copy];
+        let opts = &imported.options;
+        let foot = action.anchor(IMPORTED_ANCHOR_SPACE);
+        let imported_foot = imported.anchor(IMPORTED_ANCHOR_SPACE);
+        if !Self::legacy_sleep_name(imported, &action.id)
+            || imported.label != action.label
+            || opts.trigger != trigger
+            || opts.scale != action.options.scale
+            || opts.no_mirror != action.options.no_mirror
+            || opts.weight != action.options.weight
+            || (imported_foot.x, imported_foot.y) != (foot.x, foot.y)
+        {
+            return Ok(false);
+        }
+        same_regular_file(&action.source.path, &imported.source.path)
+    }
+
+    pub(super) fn action_switch_index(&self, index: usize) -> usize {
+        self.sleep_aliases.get(&index).copied().unwrap_or(index)
     }
 
     fn append_imported(&mut self, path: PathBuf) -> usize {
@@ -665,6 +783,37 @@ impl Catalog {
                 self.actions[index].label.clone_from(label);
             }
         }
+        for (index, action) in self.actions.iter_mut().enumerate() {
+            if index != self.idle && !action.imported && !action.editable() {
+                if let Some(options) = settings.get(&action.id) {
+                    action.options.disabled = options.disabled;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_enabled(
+        &mut self,
+        index: usize,
+        enabled: bool,
+        store: &mut Store,
+    ) -> crate::Result<()> {
+        let index = self.action_switch_index(index);
+        let action = &mut self.actions[index];
+        let mut options = action.options.clone();
+        options.disabled = !enabled;
+        if action.imported {
+            save_options(&clip_options_path(&action.source.path), &options)?;
+        } else {
+            store.save_builtin_action(&action.id, options.clone())?;
+        }
+        action.options = options;
+        for (&copy, &target) in &self.sleep_aliases {
+            if index == target {
+                self.actions[copy].options.disabled = !enabled;
+            }
+        }
         Ok(())
     }
 
@@ -750,7 +899,7 @@ impl Catalog {
             .ok_or_else(|| "只能修改现有的导入动作".into())
     }
 
-    fn index_by_id(&self, id: &str) -> Option<usize> {
+    pub(super) fn index_by_id(&self, id: &str) -> Option<usize> {
         self.actions
             .iter()
             .position(|action| !action.removed && action.id == id)
@@ -1153,6 +1302,119 @@ mod tests {
         assert_eq!(restarted.actions[eat].id, "eat");
         assert_eq!(restarted.actions[eat_out].id, "eat_out");
         assert_eq!(restarted.after(eat_out), restarted.idle);
+    }
+
+    #[test]
+    fn enabled_settings_survive_restart_for_menu_actions_and_bound_clips() {
+        let temp = Temp::new("action-enabled");
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/motion/actions.json");
+        let profile = temp.0.join("settings.json");
+        let mut store = Store::open(profile.clone(), None).unwrap();
+        let mut catalog = Catalog::load(&manifest).unwrap();
+        let imported = write_clip(&temp, "custom.webm");
+        catalog.add_imported(imported.clone());
+        let wave = catalog.index_by_id("wave").unwrap();
+        let custom = catalog.index_by_id("imported:custom").unwrap();
+        let looping = catalog.bindings.sleep.unwrap()[1];
+        assert!(catalog.actions[wave].listed() && catalog.actions[custom].listed());
+        assert!(catalog.actions[looping].enabled());
+        for clip in [wave, custom, looping] {
+            catalog.set_enabled(clip, false, &mut store).unwrap();
+        }
+
+        let mut restarted = Catalog::load(&manifest).unwrap();
+        let mut store = Store::open(profile, None).unwrap();
+        restarted
+            .load_builtin_options(&store.settings.builtin_actions)
+            .unwrap();
+        restarted.add_imported(imported);
+        for clip in [wave, custom, looping] {
+            assert!(!restarted.actions[clip].enabled());
+            restarted.set_enabled(clip, true, &mut store).unwrap();
+        }
+        assert!(restarted.actions[wave].listed() && restarted.actions[custom].listed());
+        assert!(restarted.actions[looping].enabled());
+        assert!(!restarted.actions[looping].listed());
+        assert!(restarted.actions[looping].options.no_mirror);
+    }
+
+    #[test]
+    fn legacy_sleep_duplicates_use_one_switch_and_keep_custom_media() {
+        let temp = Temp::new("sleep-duplicates");
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/motion/actions.json");
+        for (file, bundled, label, trigger, next) in [
+            (
+                "sleep_in",
+                "sleep_in",
+                "入睡",
+                Trigger::SleepStart,
+                Some("imported:sleep_loop"),
+            ),
+            (
+                "sleep_loop",
+                "sleep_loop",
+                "睡眠循环",
+                Trigger::SleepLoop,
+                Some("imported:sleep_out-2"),
+            ),
+            ("sleep_out-2", "sleep_out", "醒来", Trigger::SleepEnd, None),
+        ] {
+            let path = temp.0.join(format!("{file}.webm"));
+            fs::copy(manifest.with_file_name(format!("{bundled}.webm")), &path).unwrap();
+            save_options(
+                &clip_options_path(&path),
+                &ActionOptions {
+                    label: Some(label.into()),
+                    trigger,
+                    next: next.map(str::to_owned),
+                    no_mirror: true,
+                    ..ActionOptions::default()
+                },
+            )
+            .unwrap();
+        }
+        let settings = BTreeMap::from([(
+            "sleep_out".into(),
+            ActionOptions {
+                disabled: true,
+                ..ActionOptions::default()
+            },
+        )]);
+        let load = || {
+            let mut catalog = Catalog::load(&manifest).unwrap();
+            catalog.load_builtin_options(&settings).unwrap();
+            catalog.load_imported(&temp.0).unwrap();
+            catalog.reconcile_bundled_sleep(&settings).unwrap();
+            catalog
+        };
+        let catalog = load();
+        let wake = catalog.bindings.sleep.unwrap()[2];
+        let old_start = catalog.index_by_id("imported:sleep_in").unwrap();
+        let old_loop = catalog.index_by_id("imported:sleep_loop").unwrap();
+        let old_wake = catalog.index_by_id("imported:sleep_out-2").unwrap();
+        assert_eq!(catalog.after(old_start), old_loop);
+        assert_eq!(catalog.after(old_loop), old_wake);
+        assert_eq!(catalog.after(old_wake), catalog.idle);
+        assert!(!catalog.actions[wake].enabled());
+        assert!(!catalog.actions[old_wake].enabled());
+        assert!(!catalog.actions[old_wake].listed());
+        assert_eq!(catalog.action_switch_index(old_wake), wake);
+        assert!(crate::action_runtime::configured_sleep_clips(&catalog, |_| true).is_none());
+        let mut catalog = catalog;
+        let mut store = Store::open(temp.0.join("settings.json"), None).unwrap();
+        catalog.set_enabled(wake, true, &mut store).unwrap();
+        assert!(catalog.actions[old_wake].enabled());
+        assert!(!catalog.actions[old_wake].listed());
+        let path = temp.0.join("sleep_out-2.webm");
+        let mut different = fs::read(&path).unwrap();
+        different[0] ^= 1;
+        fs::write(&path, different).unwrap();
+        let custom = load();
+        assert!(custom.actions[old_wake].listed());
+        assert_eq!(
+            crate::action_runtime::configured_sleep_clips(&custom, |_| true).unwrap()[2],
+            old_wake
+        );
     }
 
     #[test]

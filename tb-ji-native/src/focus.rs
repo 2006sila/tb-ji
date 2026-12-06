@@ -137,9 +137,9 @@ impl Session {
         }
     }
 
-    pub fn wait(&self, update_display: bool) -> Option<Duration> {
+    fn wait_at(&self, now: u64, update_display: bool) -> Option<Duration> {
         self.end_at.map(|end| {
-            let remaining = end.saturating_sub(now_ms());
+            let remaining = end.saturating_sub(now);
             if update_display && remaining > 0 {
                 Duration::from_millis((remaining - 1) % 1_000 + 1)
             } else {
@@ -186,6 +186,21 @@ impl Session {
         let end = self.end_at?;
         let at = self.reminder_at(enabled, lead_seconds)?;
         (now < end).then(|| Duration::from_millis(at.saturating_sub(now)))
+    }
+
+    /// The earlier of the round end and its one-time pre-end reminder. The event
+    /// loop and the popup menu share this so neither can schedule only the end.
+    fn next_wait(
+        &self,
+        now: u64,
+        update_display: bool,
+        enabled: bool,
+        lead_seconds: u64,
+    ) -> Option<Duration> {
+        self.wait_at(now, update_display)
+            .into_iter()
+            .chain(self.reminder_wait(now, enabled, lead_seconds))
+            .min()
     }
 
     fn expired(&self, now: u64) -> Option<Self> {
@@ -555,16 +570,12 @@ impl Pet {
     /// the settings page shows the countdown.
     pub(super) fn focus_wait(&self, update_display: bool) -> Option<Duration> {
         let settings = &self.store.settings;
-        let session = settings.focus_session;
-        session
-            .wait(update_display)
-            .into_iter()
-            .chain(session.reminder_wait(
-                now_ms(),
-                settings.focus_ending_reminder_enabled,
-                reminder_lead(settings),
-            ))
-            .min()
+        settings.focus_session.next_wait(
+            now_ms(),
+            update_display,
+            settings.focus_ending_reminder_enabled,
+            reminder_lead(settings),
+        )
     }
 
     pub(super) fn focus_command(&mut self, id: u32) -> Result<()> {
@@ -787,6 +798,24 @@ mod tests {
         let paused = started.apply(PAUSE, NOW + 60_000, true, 25, 5).unwrap();
         assert_eq!(paused.reminder_wait(NOW + 60_000, true, 180), None);
         assert_eq!(paused.reminder_due(NOW + 60_000, true, 180), None);
+    }
+
+    #[test]
+    fn next_wake_includes_the_pre_end_reminder() {
+        let started = Session::default().apply(START, NOW, true, 25, 5).unwrap();
+        assert_eq!(
+            started.next_wait(NOW, false, true, 180),
+            Some(Duration::from_millis(1_320_000))
+        );
+        assert_eq!(
+            started.next_wait(NOW, false, false, 180),
+            Some(Duration::from_millis(1_500_000))
+        );
+        let reminded = started.reminder_due(NOW + 1_320_000, true, 180).unwrap();
+        assert_eq!(
+            reminded.next_wait(NOW + 1_320_000, false, true, 180),
+            Some(Duration::from_millis(180_000))
+        );
     }
 
     #[test]

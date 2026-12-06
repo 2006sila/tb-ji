@@ -17,6 +17,13 @@ use crate::Result;
 
 pub const MAX_ASSET_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Internal key written into the settings only at the profile-restore commit
+/// point. `Settings::read` keeps it so ordinary saves cannot drop the only
+/// evidence a staging transaction committed before startup cleanup ran; profile
+/// export strips it. The startup cleanup clears it once that staging directory
+/// is gone.
+pub(super) const PROFILE_RESTORE_MARKER: &str = "nativeProfileRestore";
+
 /// Highest manually selectable Q-bounce or wobble repeat count. Random counts
 /// keep the archived renderer's `Math.floor(Math.random() * 10) + 1` bound.
 pub const PRESS_COUNT_MAX: i32 = 20;
@@ -555,6 +562,22 @@ pub(super) fn missing(error: &Box<dyn std::error::Error>) -> bool {
         .is_some_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
+/// Reads the restore commit marker from a persisted settings file. The key is
+/// internal transaction state; `Settings::read` keeps it so ordinary saves do
+/// not lose it before startup cleanup resolves the staging directory.
+pub(super) fn profile_restore_marker(path: &Path) -> Result<Option<String>> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let value: Value = serde_json::from_slice(&bytes)?;
+    Ok(value
+        .get(PROFILE_RESTORE_MARKER)
+        .and_then(Value::as_str)
+        .map(str::to_owned))
+}
+
 pub(super) fn sibling(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path.file_name().unwrap().to_os_string();
     name.push(suffix);
@@ -901,6 +924,32 @@ mod tests {
             let settings = Settings::read(&path).unwrap();
             assert_eq!(settings.landed_edge, None, "{config}");
         }
+    }
+
+    #[test]
+    fn keeps_the_internal_restore_marker_until_startup_cleanup_drops_it() {
+        let temp = Temp::new("restore-marker");
+        let path = temp.settings();
+        let mut written = json!({"scale": 0.9});
+        written[PROFILE_RESTORE_MARKER] = json!(".profile-backup-1-2-3");
+        write(&path, &written);
+
+        assert_eq!(
+            profile_restore_marker(&path).unwrap().as_deref(),
+            Some(".profile-backup-1-2-3")
+        );
+        // Ordinary saves must preserve the marker while a staging directory may
+        // still need it to prove the restore committed.
+        let settings = Settings::read(&path).unwrap();
+        assert_eq!(
+            settings.other.get(PROFILE_RESTORE_MARKER),
+            Some(&json!(".profile-backup-1-2-3"))
+        );
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(
+            saved[PROFILE_RESTORE_MARKER],
+            json!(".profile-backup-1-2-3")
+        );
     }
 
     #[test]
