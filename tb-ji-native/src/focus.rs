@@ -16,7 +16,7 @@ use windows_sys::Win32::{
 
 use crate::{
     pet_controls, scene,
-    window::{self, Bitmap},
+    window::{self, Bitmap, NotificationIcon},
     Pet, Result,
 };
 
@@ -529,12 +529,20 @@ impl Pet {
         if let Some(next) = session.expired(timestamp) {
             self.update_focus(next);
             if self.store.settings.focus_notify_windows {
-                let (title, body) = if next.state == Phase::Decision {
-                    ("TB 姬专注提醒", "专注时间结束，休息一下吧。")
+                let (icon, title, body) = if next.state == Phase::Decision {
+                    (
+                        NotificationIcon::FocusEnd,
+                        "TB 姬专注提醒",
+                        "专注时间结束，休息一下吧。",
+                    )
                 } else {
-                    ("TB 姬休息结束", "休息结束，可以开始下一轮专注了。")
+                    (
+                        NotificationIcon::BreakEnd,
+                        "TB 姬休息结束",
+                        "休息结束，可以开始下一轮专注了。",
+                    )
                 };
-                match self.tray.notify(title, body) {
+                match self.tray.notify(icon, title, body) {
                     Ok(()) => eprintln!("已向 Windows 提交通知：{title}"),
                     Err(error) => eprintln!("专注通知发送失败：{error}"),
                 }

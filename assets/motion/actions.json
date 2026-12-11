@@ -51,13 +51,36 @@
       "hidden": true
     },
     {
-      "id": "work_done_wave",
-      "label": "工作完成",
-      "path": "wave.webm",
+      "id": "nod",
+      "label": "点头回应",
+      "path": "nod.webm",
       "canvas": [640, 640],
       "foot": [320, 616],
-      "playback": "once",
-      "hidden": true
+      "playback": "once"
+    },
+    {
+      "id": "blink_smile",
+      "label": "眨眼微笑",
+      "path": "blink_smile.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once"
+    },
+    {
+      "id": "daydream",
+      "label": "低头走神",
+      "path": "daydream.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once"
+    },
+    {
+      "id": "work_done_wave",
+      "label": "工作完成庆祝",
+      "path": "work_done.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once"
     },
     {
       "id": "sleep_in",
@@ -67,7 +90,10 @@
       "foot": [320, 616],
       "playback": "once",
       "hidden": true,
-      "no_mirror": true
+      "previous_video": [
+        { "size": 3108854, "sha256": "5eb70dc155b84b316c0146218901e2cd93ad2882256222b3bc39d1c0d2f88a04" },
+        { "size": 3158779, "sha256": "88f26072cd92a6275a35750e454aa6f20bcca1b99f5181196e1107c2f3951a2e" }
+      ]
     },
     {
       "id": "sleep_loop",
@@ -77,7 +103,9 @@
       "foot": [320, 616],
       "playback": "loop",
       "hidden": true,
-      "no_mirror": true
+      "previous_video": [
+        { "size": 1325398, "sha256": "e7c20c28963a3d881c56058bb3c26c4a36c3f13b3caa61e446c812d468aeed75" }
+      ]
     },
     {
       "id": "sleep_out",
@@ -87,7 +115,11 @@
       "foot": [320, 616],
       "playback": "once",
       "hidden": true,
-      "no_mirror": true
+      "previous_video": [
+        { "size": 3444583, "sha256": "c7d1992e3162b6544994b2b053f6b6bc290a6ba35568999df56a9bf0f5f1d76a" },
+        { "size": 3508261, "sha256": "02c9b6795e7d5feb8847229522fc7e75ea9e00d403fc17f59a95891f89e7ba65" },
+        { "size": 4067961, "sha256": "9544d534856b7905fcc377a88724db58d83b169eb51b5f3b807464f5463da784" }
+      ]
     }
   ],
   "bindings": {
