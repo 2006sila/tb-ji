@@ -8,7 +8,7 @@ use std::{
 
 mod notifications;
 
-pub(crate) use notifications::remove_production_notification_shortcut;
+pub(crate) use notifications::{remove_production_notification_shortcut, NotificationIcon};
 
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
@@ -55,6 +55,7 @@ pub const PIN: u32 = 19;
 pub const QUIET: u32 = 30;
 pub const RECOVER: u32 = 32;
 pub const SLEEP: u32 = 28;
+pub const NOTIFICATION_TEST: u32 = 33;
 
 const TRAY_ICON_ID: u32 = 1;
 const APP_ICON_ID: u16 = 1;
@@ -443,12 +444,17 @@ impl Tray {
         self.install()
     }
 
-    pub fn notify(&mut self, title: &str, message: &str) -> crate::Result<()> {
+    pub fn notify(
+        &mut self,
+        icon: NotificationIcon,
+        title: &str,
+        message: &str,
+    ) -> crate::Result<()> {
         let notifier = match self.notifier.take() {
             Some(notifier) => notifier,
             None => notifications::Notifier::new(&self.identity)?,
         };
-        let result = notifier.notify(title, message);
+        let result = notifier.notify(icon, title, message);
         self.notifier = Some(notifier);
         result
     }
@@ -501,20 +507,55 @@ pub fn set_click_through(hwnd: HWND, enabled: bool) -> io::Result<()> {
     Ok(())
 }
 
+struct PopupMenu(HMENU);
+
+impl PopupMenu {
+    fn new() -> io::Result<Self> {
+        let menu = unsafe { CreatePopupMenu() };
+        if menu.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(menu))
+    }
+}
+
+impl Drop for PopupMenu {
+    fn drop(&mut self) {
+        unsafe { DestroyMenu(self.0) };
+    }
+}
+
+fn append_menu(menu: HMENU, flags: u32, id: usize, label: &str) -> io::Result<()> {
+    if unsafe { AppendMenuW(menu, flags, id, wide(label).as_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn append_submenu(parent: HMENU, label: &str) -> io::Result<HMENU> {
+    let child = PopupMenu::new()?;
+    append_menu(parent, MF_POPUP, child.0 as usize, label)?;
+    let menu = child.0;
+    // DestroyMenu on the parent now destroys the child as well.
+    mem::forget(child);
+    Ok(menu)
+}
+
 pub fn menu<'a>(
     hwnd: HWND,
     anchor: Option<POINT>,
     visible: bool,
     quiet: bool,
     toggles: [bool; 9],
-    actions: impl Iterator<Item = (u32, &'a str, bool)>,
+    actions: (
+        impl Iterator<Item = (u32, &'a str, bool)>,
+        impl Iterator<Item = (u32, &'a str, bool)>,
+    ),
     focus: &[(u32, String, bool)],
     deadline: Option<Instant>,
 ) -> io::Result<u32> {
-    let popup = unsafe { CreatePopupMenu() };
-    if popup.is_null() {
-        return Err(io::Error::last_os_error());
-    }
+    let root = PopupMenu::new()?;
+    let popup = root.0;
     let mut cursor = anchor.unwrap_or_default();
     let mut choice = 0;
     if anchor.is_some() || unsafe { GetCursorPos(&mut cursor) } != 0 {
@@ -523,36 +564,49 @@ pub fn menu<'a>(
         } else {
             "显示桌宠"
         };
-        for (id, label, enabled) in actions {
-            let label = if label.contains('&') {
-                std::borrow::Cow::Owned(label.replace('&', "&&"))
-            } else {
-                std::borrow::Cow::Borrowed(label)
+        let (mut common, mut other) = (actions.0.peekable(), actions.1.peekable());
+        let has_common = common.peek().is_some();
+        let has_other = other.peek().is_some();
+        if has_common || has_other {
+            let all = append_submenu(popup, "全部动作")?;
+            let append_action = |(id, label, enabled): (u32, &str, bool)| {
+                let label = if label.contains('&') {
+                    std::borrow::Cow::Owned(label.replace('&', "&&"))
+                } else {
+                    std::borrow::Cow::Borrowed(label)
+                };
+                let flags = MF_STRING | if enabled { 0 } else { MF_GRAYED };
+                append_menu(all, flags, id as usize, &label)
             };
-            let flags = MF_STRING | if enabled { 0 } else { MF_GRAYED };
-            unsafe {
-                AppendMenuW(popup, flags, id as usize, wide(&label).as_ptr());
+            if has_common {
+                append_menu(all, MF_STRING | MF_GRAYED, 0, "常用动作")?;
+                common.try_for_each(append_action)?;
+                if has_other {
+                    append_menu(all, MF_SEPARATOR, 0, "")?;
+                    append_menu(all, MF_STRING | MF_GRAYED, 0, "其他动作")?;
+                }
             }
+            other.try_for_each(append_action)?;
         }
         for (id, label, enabled) in focus {
-            let flags = if *enabled {
-                MF_STRING
-            } else {
-                MF_STRING | MF_GRAYED
-            };
-            unsafe {
-                AppendMenuW(popup, flags, *id as usize, wide(label).as_ptr());
-            }
+            let flags = MF_STRING | if *enabled { 0 } else { MF_GRAYED };
+            append_menu(popup, flags, *id as usize, label)?;
         }
         let check = |checked| if checked { MF_CHECKED } else { MF_UNCHECKED };
         let [through, mirror, speech, snap, wander, follow, peek, proximity, pin] = toggles;
+        if has_common || has_other || !focus.is_empty() {
+            append_menu(popup, MF_SEPARATOR, 0, "")?;
+        }
+        append_menu(popup, MF_STRING, TOGGLE as usize, toggle)?;
+        let through_flags = check(through) | if follow { MF_GRAYED } else { 0 };
+        append_menu(
+            popup,
+            MF_STRING | through_flags,
+            CLICK_THROUGH as usize,
+            "整窗鼠标穿透",
+        )?;
+        let options = append_submenu(popup, "桌宠选项")?;
         for (id, label, flags) in [
-            (TOGGLE, toggle, 0),
-            (
-                CLICK_THROUGH,
-                "整窗鼠标穿透",
-                check(through) | if follow { MF_GRAYED } else { 0 },
-            ),
             (MIRROR, "镜像角色", check(mirror)),
             (SPEECH, "随机自言自语", check(speech)),
             (SNAP, "贴近边缘时吸附", check(snap)),
@@ -563,19 +617,17 @@ pub fn menu<'a>(
             (PROXIMITY, "鼠标靠近反应", check(proximity)),
             (QUIET, "静默模式", check(quiet)),
             (RECOVER, "找回角色", 0),
-            (SETTINGS, "打开设置", 0),
-            (EXIT, "退出", 0),
+            (NOTIFICATION_TEST, "测试 Windows 通知", 0),
         ] {
-            unsafe {
-                AppendMenuW(popup, MF_STRING | flags, id as usize, wide(label).as_ptr());
-            }
+            append_menu(options, MF_STRING | flags, id as usize, label)?;
         }
+        append_menu(popup, MF_SEPARATOR, 0, "")?;
+        append_menu(popup, MF_STRING, SETTINGS as usize, "打开设置")?;
+        append_menu(popup, MF_STRING, EXIT as usize, "退出")?;
         if let Some(deadline) = deadline {
             let wait = deadline.saturating_duration_since(Instant::now());
             if unsafe { SetTimer(hwnd, MENU_TIMER, timer_interval(wait), None) } == 0 {
-                let error = io::Error::last_os_error();
-                unsafe { DestroyMenu(popup) };
-                return Err(error);
+                return Err(io::Error::last_os_error());
             }
             // TrackPopupMenu runs its own message loop. End it at the earliest
             // focus or recycle deadline so the main loop can act on whichever
@@ -599,9 +651,6 @@ pub fn menu<'a>(
             MENU_DEADLINE.set(None);
             unsafe { KillTimer(hwnd, MENU_TIMER) };
         }
-    }
-    unsafe {
-        DestroyMenu(popup);
     }
     Ok(choice)
 }

@@ -1,14 +1,17 @@
 use std::{
     collections::{BTreeMap, HashMap},
     fs,
-    io::{ErrorKind, Write},
+    io::{self, ErrorKind, Read, Write},
     path::{Component, Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::{
+    Foundation::{RtlNtStatusToDosError, POINT},
+    Security::Cryptography::{BCryptHash, BCRYPT_SHA256_ALG_HANDLE},
+};
 
 use crate::config::{replace, sibling, Store};
 use crate::profile_backup::same_regular_file;
@@ -136,6 +139,8 @@ struct Entry {
     hidden: bool,
     #[serde(default)]
     no_mirror: bool,
+    #[serde(default)]
+    previous_video: Vec<PreviousVideo>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -150,6 +155,60 @@ pub struct Source {
 const IMPORTED_CANVAS: [u32; 2] = [0, 0];
 const IMPORTED_ANCHOR_SPACE: u32 = 1024;
 const IMPORTED_LABEL: &str = "导入动作";
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviousVideo {
+    size: u32,
+    sha256: String,
+}
+
+fn matches_previous_sleep_video(versions: &[PreviousVideo], path: &Path) -> io::Result<bool> {
+    if versions.is_empty() {
+        return Ok(false);
+    }
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let size = metadata.len();
+    if !metadata.is_file() || !versions.iter().any(|entry| u64::from(entry.size) == size) {
+        return Ok(false);
+    }
+    let mut bytes = Vec::with_capacity(size as usize + 1);
+    fs::File::open(path)?
+        .take(size + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 != size {
+        return Ok(false);
+    }
+    let mut digest = [0; 32];
+    let status = unsafe {
+        BCryptHash(
+            BCRYPT_SHA256_ALG_HANDLE,
+            std::ptr::null(),
+            0,
+            bytes.as_ptr(),
+            bytes.len() as u32,
+            digest.as_mut_ptr(),
+            digest.len() as u32,
+        )
+    };
+    if status < 0 {
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(status) } as i32,
+        ));
+    }
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    Ok(versions.iter().any(|entry| {
+        u64::from(entry.size) == size
+            && digest
+                .iter()
+                .flat_map(|byte| [HEX[(byte >> 4) as usize], HEX[(byte & 15) as usize]])
+                .eq(entry.sha256.bytes())
+    }))
+}
 
 pub fn clip_options_path(path: &Path) -> PathBuf {
     sibling(path, ".json")
@@ -367,6 +426,7 @@ pub struct Catalog {
     pub fallback: Source,
     pub(super) bindings: Bindings,
     sleep_aliases: HashMap<usize, usize>,
+    previous_sleep_videos: HashMap<usize, Vec<PreviousVideo>>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -462,7 +522,7 @@ impl Catalog {
         result.map_err(|error| format!("{}: {error}", path.display()))
     }
 
-    fn resolve(manifest: Manifest, directory: &Path) -> Result<Self, String> {
+    fn resolve(mut manifest: Manifest, directory: &Path) -> Result<Self, String> {
         let mut indexes = HashMap::with_capacity(manifest.actions.len());
         for (index, entry) in manifest.actions.iter().enumerate() {
             if entry.id.is_empty()
@@ -487,6 +547,15 @@ impl Catalog {
             .map(|bindings| bindings.resolve(&manifest.actions, &indexes, idle))
             .transpose()?
             .unwrap_or_default();
+        let previous_sleep_videos = bindings
+            .sleep
+            .into_iter()
+            .flatten()
+            .filter_map(|index| {
+                let versions = std::mem::take(&mut manifest.actions[index].previous_video);
+                (!versions.is_empty()).then_some((index, versions))
+            })
+            .collect();
         let mut actions = Vec::with_capacity(manifest.actions.len());
         for entry in &manifest.actions {
             if entry.next.is_some() && entry.playback != Playback::Once {
@@ -519,6 +588,7 @@ impl Catalog {
             fallback: manifest.fallback.resolve(directory, "png")?,
             bindings,
             sleep_aliases: HashMap::new(),
+            previous_sleep_videos,
         };
         for (index, action) in catalog.actions.iter().enumerate() {
             catalog.validate_chain(index, action.options.next.as_deref(), false)?;
@@ -593,7 +663,7 @@ impl Catalog {
         Ok(())
     }
 
-    /// Collapse the unchanged sleep pack shipped before these clips were built in.
+    /// Collapse original copies and earlier color grades of the bundled sleep pack.
     /// Keep the imported files and IDs so backups and existing links still resolve.
     pub(super) fn reconcile_bundled_sleep(
         &mut self,
@@ -681,13 +751,26 @@ impl Catalog {
             || imported.label != action.label
             || opts.trigger != trigger
             || opts.scale != action.options.scale
-            || opts.no_mirror != action.options.no_mirror
             || opts.weight != action.options.weight
             || (imported_foot.x, imported_foot.y) != (foot.x, foot.y)
         {
             return Ok(false);
         }
-        same_regular_file(&action.source.path, &imported.source.path)
+        if opts.no_mirror == action.options.no_mirror {
+            if same_regular_file(&action.source.path, &imported.source.path)? {
+                return Ok(true);
+            }
+        } else if !opts.no_mirror {
+            return Ok(false);
+        }
+        // Previous bundles opted out of mirroring. Accept that saved option
+        // only for known media, so a custom clip can keep its own orientation.
+        matches_previous_sleep_video(
+            self.previous_sleep_videos
+                .get(&index)
+                .map_or(&[], Vec::as_slice),
+            &imported.source.path,
+        )
     }
 
     pub(super) fn action_switch_index(&self, index: usize) -> usize {
@@ -1324,6 +1407,12 @@ mod tests {
 
         let mut restarted = Catalog::load(&manifest).unwrap();
         let mut store = Store::open(profile, None).unwrap();
+        let legacy = store
+            .settings
+            .builtin_actions
+            .get_mut("sleep_loop")
+            .unwrap();
+        legacy.no_mirror = true;
         restarted
             .load_builtin_options(&store.settings.builtin_actions)
             .unwrap();
@@ -1335,7 +1424,7 @@ mod tests {
         assert!(restarted.actions[wave].listed() && restarted.actions[custom].listed());
         assert!(restarted.actions[looping].enabled());
         assert!(!restarted.actions[looping].listed());
-        assert!(restarted.actions[looping].options.no_mirror);
+        assert!(!restarted.actions[looping].options.no_mirror);
     }
 
     #[test]
@@ -1399,6 +1488,7 @@ mod tests {
         assert!(!catalog.actions[old_wake].enabled());
         assert!(!catalog.actions[old_wake].listed());
         assert_eq!(catalog.action_switch_index(old_wake), wake);
+        assert!(!catalog.actions[wake].options.no_mirror);
         assert!(crate::action_runtime::configured_sleep_clips(&catalog, |_| true).is_none());
         let mut catalog = catalog;
         let mut store = Store::open(temp.0.join("settings.json"), None).unwrap();
@@ -1411,6 +1501,7 @@ mod tests {
         fs::write(&path, different).unwrap();
         let custom = load();
         assert!(custom.actions[old_wake].listed());
+        assert!(custom.actions[old_wake].options.no_mirror);
         assert_eq!(
             crate::action_runtime::configured_sleep_clips(&custom, |_| true).unwrap()[2],
             old_wake

@@ -1666,6 +1666,27 @@ impl Pet {
                 panel::PROXIMITY,
                 isize::from(!self.store.settings.proximity_reaction_enabled),
             )?,
+            window::NOTIFICATION_TEST => {
+                let title = "TB 姬通知测试";
+                let message = "如果你看到这条通知，Windows 通知显示正常。";
+                // A failed toast must not end the event loop; report it through the
+                // same bubble and console feedback the other notifications use.
+                let feedback =
+                    match self
+                        .tray
+                        .notify(window::NotificationIcon::Test, title, message)
+                    {
+                        Ok(()) => {
+                            eprintln!("已向 Windows 提交通知：{title}");
+                            "已提交测试通知，请查看 Windows 通知中心。"
+                        }
+                        Err(error) => {
+                            eprintln!("测试通知发送失败：{error}");
+                            "Windows 通知发送失败，请检查系统通知设置。"
+                        }
+                    };
+                self.say(feedback, Instant::now(), speech::Priority::Notice)?;
+            }
             window::SETTINGS => self.show_settings()?,
             window::SLEEP => self.toggle_sleep(Instant::now()),
             focus::START..=focus::STOP => self.focus_command(id)?,
@@ -1702,19 +1723,30 @@ impl Pet {
         self.cancel_wander();
         self.focus_tick(Instant::now())?;
         let actions_enabled = self.can_play_action();
-        let choices = self
+        let listed = self
             .catalog
             .actions
             .iter()
             .enumerate()
             .filter(|(index, action)| *index != self.catalog.idle && action.listed())
-            .map(|(index, action)| {
-                (
-                    window::ACTION_BASE + index as u32,
-                    action.label.as_str(),
-                    actions_enabled,
-                )
-            });
+            .map(|(index, action)| (index, action.id.as_str(), action.label.as_str()));
+        let favorites = &self.store.settings.action_library.favorites;
+        let defaults: &[&str] = if favorites.is_empty() {
+            &["wave", "eat_in", "blink_smile"]
+        } else {
+            &[]
+        };
+        let common: Vec<_> = favorites
+            .iter()
+            .map(String::as_str)
+            .chain(defaults.iter().copied())
+            .filter_map(|id| listed.clone().find(|&(_, listed_id, _)| id == listed_id))
+            .take(4)
+            .collect();
+        let choice =
+            |(index, _, label)| (window::ACTION_BASE + index as u32, label, actions_enabled);
+        let other =
+            listed.filter(|(index, _, _)| !common.iter().any(|(chosen, _, _)| index == chosen));
         let toggles = [
             self.store.settings.click_through,
             self.store.settings.mirrored,
@@ -1749,7 +1781,7 @@ impl Pet {
             self.visible,
             self.modes.quiet(),
             toggles,
-            choices,
+            (common.iter().copied().map(choice), other.map(choice)),
             &focus,
             menu_deadline,
         )?;

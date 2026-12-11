@@ -23,7 +23,12 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{recycle_ui::Card, speech::Priority, window::Bitmap, Pet, Result};
+use crate::{
+    recycle_ui::Card,
+    speech::Priority,
+    window::{Bitmap, NotificationIcon},
+    Pet, Result,
+};
 
 pub(super) const MAX_ITEMS: usize = 30;
 const TITLE: &str = "TB 姬文件回收";
@@ -532,7 +537,14 @@ impl Pet {
     /// the spoken summary. Called only after the worker reports.
     fn report_recycle(&mut self, outcome: Outcome, now: Instant) -> Result<()> {
         let message = summary(outcome.succeeded, outcome.failed, outcome.overflow);
-        match self.tray.notify(TITLE, &message) {
+        // Overflow items were never processed, so they are as reportable as
+        // failed ones; success is the only state that earns the plain icon.
+        let icon = if outcome.failed != 0 || outcome.overflow != 0 {
+            NotificationIcon::RecycleWarning
+        } else {
+            NotificationIcon::RecycleDone
+        };
+        match self.tray.notify(icon, TITLE, &message) {
             Ok(()) => eprintln!("已向 Windows 提交回收结果：{message}"),
             Err(error) => eprintln!("{message} 通知提交失败：{error}"),
         }

@@ -1,11 +1,12 @@
 use std::{
     ffi::{OsStr, OsString},
+    fs, io,
     path::{Path, PathBuf},
 };
 
 use windows::{
     core::{Interface, HSTRING},
-    Data::Xml::Dom::XmlDocument,
+    Data::Xml::Dom::{XmlDocument, XmlElement},
     Win32::{
         Storage::EnhancedStorage::PKEY_AppUserModel_ID,
         System::{
@@ -33,6 +34,35 @@ const PRODUCTION_FALLBACK_SHORTCUT: &str = "TB 姬桌宠 (2).lnk";
 const TRIAL_SHORTCUT: &str = "TB 姬桌宠 试用.lnk";
 const TRIAL_FALLBACK_SHORTCUT: &str = "TB 姬桌宠 试用 (2).lnk";
 const TRIAL_DISPLAY_NAME: &str = "TB 姬桌宠 试用";
+
+#[derive(Clone, Copy)]
+pub(crate) enum NotificationIcon {
+    FocusEnd,
+    BreakEnd,
+    RecycleDone,
+    RecycleWarning,
+    Test,
+}
+
+impl NotificationIcon {
+    fn asset(self) -> (&'static str, &'static [u8]) {
+        macro_rules! asset {
+            ($file:literal) => {
+                (
+                    $file,
+                    include_bytes!(concat!("../../assets/notifications/", $file)),
+                )
+            };
+        }
+        match self {
+            Self::FocusEnd => asset!("notify-focus-end.png"),
+            Self::BreakEnd => asset!("notify-break-end.png"),
+            Self::RecycleDone => asset!("notify-recycle-done.png"),
+            Self::RecycleWarning => asset!("notify-recycle-warning.png"),
+            Self::Test => asset!("notify-test.png"),
+        }
+    }
+}
 
 /// A portable build has no package identity. Windows files the toast in history
 /// without a banner unless the AUMID has display metadata and a Start-menu
@@ -76,6 +106,7 @@ impl Identity {
 
 pub(super) struct Notifier {
     toast: ToastNotifier,
+    icons: PathBuf,
 }
 
 impl Notifier {
@@ -84,17 +115,22 @@ impl Notifier {
         let toast =
             ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(identity.app_id))
                 .map_err(|error| format!("创建 Windows 通知器：{error}"))?;
-        Ok(Self { toast })
+        let appdata = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA 未设置")?;
+        let icons = PathBuf::from(appdata)
+            .join(identity.app_id)
+            .join("notification-icons");
+        Ok(Self { toast, icons })
     }
 
-    pub(super) fn notify(&self, title: &str, message: &str) -> crate::Result<()> {
-        let content = XmlDocument::new()?;
-        content.LoadXml(&HSTRING::from(
-            r#"<toast><visual><binding template="ToastGeneric"><text/><text/></binding></visual></toast>"#,
-        ))?;
-        let text = content.GetElementsByTagName(&HSTRING::from("text"))?;
-        text.Item(0)?.SetInnerText(&HSTRING::from(title))?;
-        text.Item(1)?.SetInnerText(&HSTRING::from(message))?;
+    pub(super) fn notify(
+        &self,
+        icon: NotificationIcon,
+        title: &str,
+        message: &str,
+    ) -> crate::Result<()> {
+        let path = cache_icon(&self.icons, icon)
+            .map_err(|error| format!("准备 Windows 通知图标：{error}"))?;
+        let content = toast_content(&file_uri(&path)?, title, message)?;
         let toast = ToastNotification::CreateToastNotification(&content)
             .map_err(|error| format!("创建 Windows 通知：{error}"))?;
         self.toast
@@ -102,6 +138,54 @@ impl Notifier {
             .map_err(|error| format!("提交 Windows 通知：{error}"))?;
         Ok(())
     }
+}
+
+fn cache_icon(directory: &Path, icon: NotificationIcon) -> crate::Result<PathBuf> {
+    let (name, bytes) = icon.asset();
+    let target = directory.join(name);
+    match fs::read(&target) {
+        Ok(previous) if previous == bytes => return Ok(target),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    fs::create_dir_all(directory)?;
+    let staged = crate::config::sibling(&target, &format!(".{}.tmp", std::process::id()));
+    fs::write(&staged, bytes)?;
+    crate::config::replace(&target, &staged, None)?;
+    Ok(target)
+}
+
+fn file_uri(path: &Path) -> crate::Result<HSTRING> {
+    use windows_sys::Win32::UI::Shell::UrlCreateFromPathW;
+
+    let input = HSTRING::from(path.as_os_str());
+    // INTERNET_MAX_URL_LENGTH, including room for the terminating NUL.
+    let mut output = [0u16; 2084];
+    let mut len = output.len() as u32;
+    let hr = unsafe { UrlCreateFromPathW(input.as_ptr(), output.as_mut_ptr(), &mut len, 0) };
+    windows::core::HRESULT(hr)
+        .ok()
+        .map_err(|error| format!("转换通知图标路径 {}：{error}", path.display()))?;
+    Ok(HSTRING::from_wide(&output[..len as usize]))
+}
+
+fn toast_content(uri: &HSTRING, title: &str, message: &str) -> crate::Result<XmlDocument> {
+    let content = XmlDocument::new()?;
+    content.LoadXml(&HSTRING::from(concat!(
+        r#"<toast><visual><binding template="ToastGeneric">"#,
+        r#"<image placement="appLogoOverride"/><text/><text/>"#,
+        "</binding></visual></toast>"
+    )))?;
+    let image: XmlElement = content
+        .GetElementsByTagName(&HSTRING::from("image"))?
+        .Item(0)?
+        .cast()?;
+    image.SetAttribute(&HSTRING::from("src"), uri)?;
+    let text = content.GetElementsByTagName(&HSTRING::from("text"))?;
+    text.Item(0)?.SetInnerText(&HSTRING::from(title))?;
+    text.Item(1)?.SetInnerText(&HSTRING::from(message))?;
+    Ok(content)
 }
 
 fn install_identity(identity: &Identity) -> crate::Result<()> {
@@ -280,6 +364,40 @@ mod tests {
 
     const SETTINGS: &str =
         r"C:\Users\Test User\AppData\Roaming\com.tbji.desktop-pet.native\settings.json";
+
+    #[test]
+    fn toast_reads_the_selected_icon_from_a_local_file_uri() {
+        let _com = ComInit::new().unwrap();
+        let directory = temp_directory("通知 icons #&");
+        let icons = [
+            NotificationIcon::FocusEnd,
+            NotificationIcon::BreakEnd,
+            NotificationIcon::RecycleDone,
+            NotificationIcon::RecycleWarning,
+            NotificationIcon::Test,
+        ];
+        let mut seen = std::collections::HashSet::new();
+        for icon in icons {
+            let path = cache_icon(&directory, icon).unwrap();
+            assert!(seen.insert(path.clone()));
+            assert_eq!(fs::read(&path).unwrap(), icon.asset().1);
+            let uri = file_uri(&path).unwrap();
+            let content = toast_content(&uri, "专注 & 休息", "回收 < 30 项").unwrap();
+            let image: XmlElement = content
+                .GetElementsByTagName(&HSTRING::from("image"))
+                .unwrap()
+                .Item(0)
+                .unwrap()
+                .cast()
+                .unwrap();
+            assert_eq!(image.GetAttribute(&HSTRING::from("src")).unwrap(), uri);
+            let uri = uri.to_string_lossy();
+            assert!(uri.starts_with("file:///"), "{uri}");
+            assert!(uri.contains("%20icons%20%23"), "{uri}");
+            assert!(uri.ends_with(icon.asset().0), "{uri}");
+        }
+        fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn production_and_trial_keep_separate_notification_identities() {
