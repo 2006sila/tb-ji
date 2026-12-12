@@ -23,21 +23,10 @@ avcodec-62.dll
 avformat-62.dll
 avutil-60.dll
 swscale-9.dll
-assets\motion\actions.json
-assets\motion\idle.webm
-assets\motion\idle.png
-assets\motion\wave.webm
-assets\motion\eat_in.webm
-assets\motion\eat.webm
-assets\motion\eat_out.webm
-assets\motion\stretch.webm
-assets\motion\look_around.webm
-assets\motion\curtsy.webm
-assets\motion\sleep_in.webm
-assets\motion\sleep_loop.webm
-assets\motion\sleep_out.webm
+assets\motion\              动作清单、内置视频和静态待机图
 使用说明.md
 LICENSE
+licenses\rust\              Rust 依赖许可
 SHA256SUMS.txt
 ffmpeg\                     FFmpeg/libvpx/zlib 许可、源码和构建记录
 ```

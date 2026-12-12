@@ -2,6 +2,9 @@
 tb-ji-native/target/
 /dist/
 
+# Python packaging scripts
+__pycache__/
+
 # Local runtime data and imported assets
 settings.json
 settings.json.bak
