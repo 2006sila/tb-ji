@@ -83,6 +83,30 @@
       "playback": "once"
     },
     {
+      "id": "stretch",
+      "label": "超大伸懒腰",
+      "path": "stretch.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once"
+    },
+    {
+      "id": "look_around",
+      "label": "东张西望",
+      "path": "look_around.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once"
+    },
+    {
+      "id": "curtsy",
+      "label": "屈膝礼仪",
+      "path": "curtsy.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once"
+    },
+    {
       "id": "sleep_in",
       "label": "入睡",
       "path": "sleep_in.webm",

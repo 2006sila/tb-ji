@@ -824,6 +824,9 @@ impl Pet {
         };
         self.action_ui.pack = None;
         let status = match result {
+            Ok(PackOutcome::Imported(paths)) if paths.is_empty() => {
+                "动作已存在，无需重复导入。".into()
+            }
             Ok(PackOutcome::Imported(paths)) => {
                 let count = paths.len();
                 let first = self.catalog.actions.len();
@@ -836,7 +839,7 @@ impl Pet {
                 {
                     eprintln!("无法核对重复的睡眠素材：{error}");
                 }
-                self.refresh_actions((count > 0).then_some(first));
+                self.refresh_actions(Some(first));
                 format!("已导入 {count} 个动作。")
             }
             Ok(PackOutcome::Exported(1)) => "已导出动作包。".into(),

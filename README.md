@@ -6,8 +6,8 @@ Windows 10/11 x64 的本地桌面宠物。0.5 起使用 Rust 和 Win32 原生窗
 
 ## 下载与首次运行
 
-- 发布页：<https://github.com/2006sila/tb-ji/releases/tag/0.5.5>
-- Windows x64 便携包：<https://github.com/2006sila/tb-ji/releases/download/0.5.5/TB-Ji-Pet-Windows-x64-0.5.5.zip>
+- 发布页：<https://github.com/2006sila/tb-ji/releases/tag/0.5.6>
+- Windows x64 便携包：<https://github.com/2006sila/tb-ji/releases/download/0.5.6/TB-Ji-Pet-Windows-x64-0.5.6.zip>
 
 完整解压 ZIP，双击 `TB-Ji-Pet.exe`。不要把 EXE 单独移出目录：程序从 EXE 旁的 `assets\motion` 读取动作清单，并从同目录加载 FFmpeg DLL。
 
@@ -30,6 +30,9 @@ assets\motion\wave.webm
 assets\motion\eat_in.webm
 assets\motion\eat.webm
 assets\motion\eat_out.webm
+assets\motion\stretch.webm
+assets\motion\look_around.webm
+assets\motion\curtsy.webm
 assets\motion\sleep_in.webm
 assets\motion\sleep_loop.webm
 assets\motion\sleep_out.webm
@@ -139,7 +142,7 @@ DLL 与 `assets` 必须和 EXE 保持相对位置。`idle.webm` 缺失时用同�
 - 开启「空闲与睡眠」后，可在右键菜单选「睡觉」或「叫醒」，也可按空闲时长触发。
 - 「导出动作包」备份当前配置的导入视频和设置。每卷最多 256 段或 512 MiB，整批最多 64 卷。第一卷使用选定文件名，后续加 `-002`、`-003` 等后缀。导入新版动作包时，把同批次的卷放在同一目录并打开任一卷。程序会核对全批的卷号和校验值，通过后才写入动作。旧版动作包仍可逐卷导入。
 - 导出中途退出后，再次选择同一个导出路径会按本次导出的恢复记录清理暂存文件和未完成的分卷，再重新导出。已完成的分卷仍受同名保护。
-- 导入中途退出后，下次启动会清理暂存文件，并把找不到视频的 `.webm.json` 设置归档到动作目录的 `.orphan-action-settings`。重新导入新版动作包时，已写入且内容一致的动作会保留，缺少的动作会补齐。同名视频或设置有差异时会提示冲突。
+- 导入中途退出后，下次启动会清理暂存文件，并把找不到视频的 `.webm.json` 设置归档到动作目录的 `.orphan-action-settings`。重新导入新版动作包时，已写入且内容一致的动作会保留，缺少的动作会补齐。整包的动作都已存在时会提示无需重复导入。同名视频或设置有差异时会提示冲突。
 
 制作视频时，建议沿用内置待机的 640 × 640 构图，首尾回到对应衔接姿势，默认站姿脚底放在画面中线、离底约 24 像素。其他画幅按比例缩放、水平居中并贴底。
 
@@ -149,7 +152,7 @@ DLL 与 `assets` 必须和 EXE 保持相对位置。`idle.webm` 缺失时用同�
 - `once`：播完回到待机。
 - `next` 是 `once` 动作可选的后继 ID。填写后播完接指定动作。
 
-内置点播包含挥手、吃饭、点头回应、眨眼微笑、低头走神和工作完成庆祝。吃饭依次播放端碗、进食和放碗，菜单只显示入口。程序会在当前片段尾帧期间尝试解码已知后继片的首帧。手动点播可以抢占预解码，切换时保留上一张有效画面。
+内置点播包含挥手、吃饭、点头回应、眨眼微笑、低头走神、工作完成庆祝、超大伸懒腰、东张西望和屈膝礼仪。吃饭依次播放端碗、进食和放碗，菜单只显示入口。程序会在当前片段尾帧期间尝试解码已知后继片的首帧。手动点播可以抢占预解码，切换时保留上一张有效画面。
 
 便携包自带入睡、睡眠循环和醒来三段，朝向随待机角色的镜像设置一起切换。在「空闲与睡眠」启用空闲状态后，可从右键菜单选择「睡觉」和「叫醒」，也可由空闲计时触发。与内置套组有差异的完整导入套组仍优先播放。
 

@@ -533,9 +533,6 @@ fn keep_unpublished(
             }
         }
     }
-    if remaining == 0 {
-        return Err("本批动作已存在。".into());
-    }
     entries.truncate(remaining);
     Ok(())
 }
@@ -1185,10 +1182,8 @@ mod tests {
         );
         assert!(!clip_options_path(&imported[1]).exists());
 
-        // Opening any volume of the same batch assembles all of them, and the
-        // batch is refused once its clips are already in the library.
-        let error = import(&second, &library).unwrap_err();
-        assert!(error.to_string().contains("已存在"), "{error}");
+        // Opening another volume of an imported batch adds no new clips.
+        assert!(import(&second, &library).unwrap().is_empty());
         assert_eq!(fs::read_dir(&library).unwrap().count(), 3);
     }
 
