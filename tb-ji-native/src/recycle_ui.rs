@@ -85,6 +85,15 @@ impl Card {
         self.image = None;
     }
 
+    /// Drops a result card once the focus decision it stood in for has ended, so
+    /// the ordinary speech bubble is no longer covered. An open question keeps
+    /// its deadline and held batch.
+    pub(super) fn dismiss_result(&mut self) {
+        if matches!(self.stage, Some(Stage::Result { .. })) {
+            self.hide();
+        }
+    }
+
     pub(super) fn hide(&mut self) {
         self.stage = None;
         self.until = None;
@@ -649,5 +658,32 @@ mod tests {
         assert!(card.expired(now + Duration::from_secs(RESULT_SECONDS + 1)));
         assert!(!card.showing());
         assert_eq!(card.next(), None);
+    }
+
+    #[test]
+    fn ending_the_focus_decision_drops_only_the_result_card() {
+        let now = Instant::now();
+        let mut result = Card::default();
+        result.result(2, 0, 0, now);
+        assert!(result.showing());
+        result.dismiss_result();
+        assert!(!result.showing());
+        assert!(!result.pending());
+        assert_eq!(result.next(), None);
+
+        // The question keeps its held batch and its own auto-cancel deadline.
+        let mut ask = Card::default();
+        ask.ask(2, 0, now);
+        let deadline = ask.next();
+        ask.dismiss_result();
+        assert!(ask.showing());
+        assert!(ask.pending());
+        assert_eq!(ask.next(), deadline);
+        assert!(!ask.expired(now + Duration::from_secs(ASK_SECONDS - 1)));
+
+        // Nothing to do when no card is showing.
+        let mut idle = Card::default();
+        idle.dismiss_result();
+        assert!(!idle.showing());
     }
 }

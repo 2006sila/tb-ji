@@ -63,6 +63,8 @@ impl Pet {
         let Some((clip, frame)) = self.displayed.as_ref().filter(|_| {
             self.visible
                 && !self.floating_speech.dragging()
+                && self.drag.is_none()
+                && self.physics.next.is_none()
                 && !settings.follow_mouse
                 && !settings.click_through
                 && !self.rest.sleeping()
@@ -74,8 +76,7 @@ impl Pet {
             return;
         };
         let body = self.body(*clip, None);
-        let at_edge = self.drag.is_none()
-            && self.press.is_none()
+        let at_edge = self.press.is_none()
             && settings.auto_peek_enabled
             && (self.desktop.peek.is_hidden() || peek::at_edge(body, self.work_area));
         // A pinned bubble only holds the pet open while its current line is fresh.

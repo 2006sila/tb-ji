@@ -184,6 +184,15 @@ impl PreparedRestore {
             }
             rewrite_ids(&mut settings.action_library.favorites, &renames);
             rewrite_ids(&mut settings.action_library.recent, &renames);
+            for actions in [
+                &mut settings.event_actions,
+                &mut settings.ambient_actions,
+                &mut settings.click_actions,
+            ] {
+                for id in actions.values_mut() {
+                    rewrite_id(id, &renames);
+                }
+            }
         }
 
         let actions_stage = staging.directory.join("actions");
@@ -470,6 +479,34 @@ fn collect_actions(directory: &Path) -> Internal<Vec<ExportAction>> {
     Ok(actions)
 }
 
+/// Exact byte count of the archive `write_export` produces: magic, header,
+/// settings JSON, each asset slot with its metadata, the action count, every
+/// action header and payload, and the trailing CRC-32.
+fn archive_size(settings_bytes: &[u8], assets: &[ExportAsset], actions: &[ExportAction]) -> u64 {
+    let mut size = MAGIC.len() as u64 + 8 + 4 + 4 + 4 + settings_bytes.len() as u64;
+    for kind in AssetKind::ALL {
+        match assets.iter().find(|asset| asset.kind == kind) {
+            None => size += 1,
+            Some(asset) => {
+                size += 1 + 2 + 1 + 8;
+                size += asset.name.len() as u64 + asset.ext.len() as u64 + asset.size;
+            }
+        }
+    }
+    for action in actions {
+        size += 2 + 8 + 4;
+        size += action.name.len() as u64 + action.size + action.options_bytes.len() as u64;
+    }
+    size
+}
+
+fn ensure_archive_fits(size: u64) -> Internal<()> {
+    if size > MAX_PROFILE_BYTES {
+        return Err(format!("备份文件需要 {size} 字节，超过 {MAX_PROFILE_BYTES} 字节上限").into());
+    }
+    Ok(())
+}
+
 fn write_export(
     target: &Path,
     created: u64,
@@ -477,6 +514,7 @@ fn write_export(
     assets: &[ExportAsset],
     actions: &[ExportAction],
 ) -> Internal<()> {
+    ensure_archive_fits(archive_size(settings_bytes, assets, actions))?;
     let file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1672,6 +1710,12 @@ mod tests {
         store.settings.action_library.favorites = vec!["wave".into(), "imported:Dance".into()];
         store.settings.action_library.recent =
             vec!["imported:Rest".into(), "imported:Dance".into()];
+        store.settings.event_actions = BTreeMap::from([
+            ("greet".into(), "imported:Dance".into()),
+            ("wave".into(), "wave".into()),
+        ]);
+        store.settings.ambient_actions = BTreeMap::from([("idle".into(), "imported:Rest".into())]);
+        store.settings.click_actions = BTreeMap::from([("你好".into(), "imported:Dance".into())]);
         store.settings.builtin_actions.insert(
             "wave".into(),
             ActionOptions {
@@ -1864,6 +1908,21 @@ mod tests {
             restored.builtin_actions["wave"].next.as_deref(),
             Some("imported:Dance-2")
         );
+        assert_eq!(
+            restored.event_actions,
+            BTreeMap::from([
+                ("greet".into(), "imported:Dance-2".into()),
+                ("wave".into(), "wave".into()),
+            ])
+        );
+        assert_eq!(
+            restored.ambient_actions,
+            BTreeMap::from([("idle".into(), "imported:Rest-3".into())])
+        );
+        assert_eq!(
+            restored.click_actions,
+            BTreeMap::from([("你好".into(), "imported:Dance-2".into())])
+        );
         let options: ActionOptions = serde_json::from_slice(
             &fs::read(clip_options_path(&target.action_dir().join("Dance-2.webm"))).unwrap(),
         )
@@ -1941,6 +2000,81 @@ mod tests {
                 .get(config::PROFILE_RESTORE_MARKER),
             Some(&serde_json::Value::String(token))
         );
+    }
+
+    /// Rebuilds the parts `export_inner` feeds to `write_export`, without the
+    /// local restore marker.
+    fn export_parts(store: &Store) -> (Vec<u8>, Vec<ExportAsset>, Vec<ExportAction>) {
+        let mut settings = store.settings.clone();
+        settings.other.remove(config::PROFILE_RESTORE_MARKER);
+        let settings_bytes = serde_json::to_vec_pretty(&settings).unwrap();
+        let assets = AssetKind::ALL
+            .into_iter()
+            .filter_map(|kind| {
+                let configured = match kind {
+                    AssetKind::Avatar => &store.settings.avatar_path,
+                    AssetKind::Background => &store.settings.speech_background_image,
+                    AssetKind::Font => &store.settings.speech_font_path,
+                };
+                export_asset(kind, configured).unwrap()
+            })
+            .collect();
+        let actions = collect_actions(&store.action_dir()).unwrap();
+        (settings_bytes, assets, actions)
+    }
+
+    fn synthetic_action(name: &str, size: u64, options_len: usize) -> ExportAction {
+        ExportAction {
+            name: name.into(),
+            path: PathBuf::new(),
+            size,
+            options: None,
+            options_bytes: vec![0; options_len],
+        }
+    }
+
+    #[test]
+    fn exported_archive_length_matches_its_header_arithmetic() {
+        let temp = Temp::new("archive-size");
+        let (store, _) = profile(&temp, "source");
+        let backup = temp.0.join("backup.tbjprofile");
+        export(
+            &backup,
+            &store.settings,
+            &store.asset_dir(),
+            &store.action_dir(),
+        )
+        .unwrap();
+
+        let (settings_bytes, assets, actions) = export_parts(&store);
+        let expected = archive_size(&settings_bytes, &assets, &actions);
+        assert!(expected < MAX_PROFILE_BYTES);
+        assert_eq!(fs::metadata(&backup).unwrap().len(), expected);
+    }
+
+    #[test]
+    fn archive_size_limit_is_inclusive_and_oversized_exports_write_nothing() {
+        let base = archive_size(b"{}", &[], &[]);
+        let name = "A.webm";
+        let overhead = 2 + 8 + 4 + name.len() as u64;
+        let exact = synthetic_action(name, MAX_PROFILE_BYTES - base - overhead, 0);
+        assert_eq!(
+            archive_size(b"{}", &[], std::slice::from_ref(&exact)),
+            MAX_PROFILE_BYTES
+        );
+        assert!(ensure_archive_fits(MAX_PROFILE_BYTES).is_ok());
+        assert!(ensure_archive_fits(MAX_PROFILE_BYTES + 1).is_err());
+
+        let temp = Temp::new("archive-limit");
+        let target = temp.0.join("backup.tbjprofile");
+        let actions: Vec<_> = (0..MAX_ACTIONS)
+            .map(|index| synthetic_action(&format!("Action{index}.webm"), MAX_ASSET_BYTES, 0))
+            .collect();
+        assert!(archive_size(b"{}", &[], &actions) > MAX_PROFILE_BYTES);
+        let error = write_export(&target, 0, b"{}", &[], &actions).unwrap_err();
+        assert!(error.to_string().contains("上限"), "{error}");
+        assert!(!target.exists());
+        assert_eq!(fs::read_dir(&temp.0).unwrap().count(), 0);
     }
 
     #[test]

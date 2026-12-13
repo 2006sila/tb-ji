@@ -13,7 +13,7 @@
 //! verbatim so a settings file with no custom lines speaks the same words
 //! as the old build.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, collections::BTreeMap};
 
 /// Most custom lines kept, from `.slice(0, 50)`.
 pub(super) const MAX_LINES: usize = 50;
@@ -30,6 +30,19 @@ const BUILT_IN_LINES: [&str; 6] = [
 
 /// `builtInPressLines`: the reaction when the character is pressed.
 const BUILT_IN_PRESS_LINES: [&str; 3] = ["呀？", "摸到了。", "嘿嘿。"];
+
+/// Dream lines: what the pet says while asleep. They are their own built-in
+/// group so neither the custom lines nor the press reactions leak into sleep.
+const BUILT_IN_DREAM_LINES: [&str; 8] = [
+    "呼……梦见代码一次跑通了。",
+    "唔……再睡五分钟。",
+    "梦里有好多小鱼干。",
+    "别关灯，我还在追蝴蝶。",
+    "嘿嘿……这个 bug 我抓到啦。",
+    "安静一点，月亮在充电。",
+    "我把星星排成了待办清单。",
+    "呼噜……别叫我，梦里在放假。",
+];
 
 /// Parses the legacy strict `#rrggbb` colour into `0xRRGGBB`.
 ///
@@ -74,6 +87,33 @@ pub(super) fn limits(text: &str) -> (usize, usize) {
     (total.min(MAX_LINES), total.saturating_sub(MAX_LINES))
 }
 
+pub(super) fn choices(lines: &[String], click: bool) -> impl Iterator<Item = &str> {
+    let defaults: &[&str] = if !lines.is_empty() {
+        &[]
+    } else if click {
+        &BUILT_IN_PRESS_LINES
+    } else {
+        &BUILT_IN_LINES
+    };
+    lines
+        .iter()
+        .map(String::as_str)
+        .chain(defaults.iter().copied())
+}
+
+/// Keep bindings for temporarily removed text only while the editor is open.
+/// Autosaves and backups must contain only the current lines.
+pub(super) fn reconcile_bindings(
+    lines: &[String],
+    click: bool,
+    active: &mut BTreeMap<String, String>,
+    paused: &mut BTreeMap<String, String>,
+) {
+    let present = |key: &str| choices(lines, click).any(|line| line == key);
+    paused.extend(active.extract_if(.., |key, _| !present(key)));
+    active.extend(paused.extract_if(.., |key, _| present(key)));
+}
+
 /// Picks the line to speak: an owned copy from `lines` when the user has
 /// custom lines, otherwise a borrowed archived built-in.
 ///
@@ -92,6 +132,12 @@ pub(super) fn choose(lines: &[String], click: bool, sample: f64) -> Cow<'static,
     }
 }
 
+/// Picks a built-in dream line; `sample` follows the same `0..=1` draw as
+/// [`choose`] and always returns a borrowed line.
+pub(super) fn dream(sample: f64) -> Cow<'static, str> {
+    Cow::Borrowed(BUILT_IN_DREAM_LINES[pick_index(BUILT_IN_DREAM_LINES.len(), sample)])
+}
+
 /// Maps a `0..=1` draw onto `0..len`, with `1.0` clamped to the last entry.
 fn pick_index(len: usize, sample: f64) -> usize {
     ((sample * len as f64).floor() as usize).min(len - 1)
@@ -100,6 +146,36 @@ fn pick_index(len: usize, sample: f64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_restores_a_binding_but_explicit_unbinding_sticks() {
+        let mut active = BTreeMap::from([("你好".into(), "wave".into())]);
+        let mut paused = BTreeMap::new();
+        reconcile_bindings(&lines(&["你好！"]), false, &mut active, &mut paused);
+        assert!(active.is_empty());
+        reconcile_bindings(
+            &lines(&["新句", "你好", "你好"]),
+            false,
+            &mut active,
+            &mut paused,
+        );
+        assert_eq!(active["你好"], "wave");
+        active.remove("你好");
+        reconcile_bindings(&[], false, &mut active, &mut paused);
+        reconcile_bindings(&lines(&["你好"]), false, &mut active, &mut paused);
+        assert!(active.is_empty());
+    }
+
+    #[test]
+    fn clearing_custom_lines_restores_builtin_click_bindings() {
+        let line = BUILT_IN_PRESS_LINES[0];
+        let mut active = BTreeMap::from([(line.to_string(), "wave".into())]);
+        let mut paused = BTreeMap::new();
+        reconcile_bindings(&lines(&["自定义"]), true, &mut active, &mut paused);
+        assert!(active.is_empty());
+        reconcile_bindings(&[], true, &mut active, &mut paused);
+        assert_eq!(active[line], "wave");
+    }
 
     fn lines(items: &[&str]) -> Vec<String> {
         items.iter().map(|item| (*item).to_owned()).collect()
@@ -196,6 +272,21 @@ mod tests {
         assert_eq!(list, lines(&["こんにちは、世界！", "🐾 𠮷 𐐷", "e\u{301}"]));
         assert_eq!(choose(&list, false, 0.0).as_ref(), "こんにちは、世界！");
         assert_eq!(choose(&list, false, 1.0).as_ref(), "e\u{301}");
+    }
+
+    #[test]
+    fn dream_lines_are_independent_built_ins() {
+        assert_eq!(dream(0.0).as_ref(), BUILT_IN_DREAM_LINES[0]);
+        assert_eq!(
+            dream(1.0).as_ref(),
+            BUILT_IN_DREAM_LINES[BUILT_IN_DREAM_LINES.len() - 1]
+        );
+        assert!(matches!(dream(1.0), Cow::Borrowed(_)));
+        for line in BUILT_IN_DREAM_LINES {
+            assert!(!line.is_empty());
+            assert!(!BUILT_IN_LINES.contains(&line), "{line:?}");
+            assert!(!BUILT_IN_PRESS_LINES.contains(&line), "{line:?}");
+        }
     }
 
     #[test]

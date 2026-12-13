@@ -1,11 +1,13 @@
 #![windows_subsystem = "windows"]
 
+mod action_drafts;
 mod action_ipc;
 mod action_library;
 mod action_pack;
 mod action_runtime;
 mod action_seam;
 mod action_ui;
+mod batch_actions;
 mod config;
 mod desktop;
 mod desktop_modes;
@@ -28,6 +30,7 @@ mod motion;
 mod panel;
 mod peek;
 mod pet_controls;
+mod physics;
 mod press;
 mod press_motion;
 mod profile_backup;
@@ -195,8 +198,10 @@ impl Options {
 struct Active {
     id: u64,
     clip: Option<usize>,
+    speed_percent: u16,
     started: Instant,
     first_pts: i64,
+    origin_pts: i64,
     last_due: Instant,
     last_duration: Duration,
     next: Option<Frame>,
@@ -206,7 +211,11 @@ struct Active {
 
 impl Active {
     fn due(&self, frame: &Frame) -> Instant {
-        self.started + Duration::from_micros(frame.pts.saturating_sub(self.first_pts).max(0) as u64)
+        self.started
+            + motion::playback_duration(
+                Duration::from_micros(frame.pts.saturating_sub(self.first_pts).max(0) as u64),
+                self.speed_percent,
+            )
     }
 
     /// Schedules a freshly decoded frame that is ready at `now`. A decoder that
@@ -215,7 +224,9 @@ impl Active {
     /// as stale while the decoder keeps chasing the original clock.
     fn record(&mut self, frame: &Frame, now: Instant) {
         let due = self.due(frame);
-        if now.saturating_duration_since(due) >= frame.duration {
+        if now.saturating_duration_since(due)
+            >= motion::playback_duration(frame.duration, self.speed_percent)
+        {
             self.started = now;
             self.first_pts = frame.pts;
             self.last_due = now;
@@ -229,7 +240,7 @@ impl Active {
         if let Some(frame) = &self.next {
             Some(self.due(frame))
         } else if self.ended {
-            Some(self.last_due + self.last_duration)
+            Some(self.last_due + motion::playback_duration(self.last_duration, self.speed_percent))
         } else {
             None
         }
@@ -249,6 +260,8 @@ fn sample() -> (f64, f64, f64) {
 struct Drag {
     cursor_start: POINT,
     foot_start: POINT,
+    samples: physics::Samples,
+    caught: bool,
     dpi: u32,
     moved: bool,
     origin_edge: work_edge::Edge,
@@ -264,6 +277,7 @@ impl Drag {
         dpi: u32,
         origin_edge: work_edge::Edge,
         hold_at: Option<Instant>,
+        caught: bool,
     ) -> Self {
         unsafe {
             SetCapture(hwnd);
@@ -271,6 +285,8 @@ impl Drag {
         Self {
             cursor_start: cursor,
             foot_start: foot,
+            samples: physics::Samples::new(Instant::now(), foot),
+            caught,
             dpi,
             moved: false,
             origin_edge,
@@ -337,8 +353,10 @@ mod tests {
         Active {
             id: 0,
             clip: None,
+            speed_percent: 100,
             started,
             first_pts,
+            origin_pts: first_pts,
             last_due: started,
             last_duration: Duration::ZERO,
             next: None,
@@ -351,6 +369,7 @@ mod tests {
         Frame {
             pixels: Vec::new(),
             canvas: 1,
+            total: None,
             pts,
             duration: Duration::from_millis(millis),
         }
@@ -372,6 +391,49 @@ mod tests {
             active.due(&frame(250_000, 50)),
             now + Duration::from_millis(50)
         );
+    }
+
+    #[test]
+    fn speed_percent_scales_frame_deadlines() {
+        let started = Instant::now();
+        let mut active = active(started, 0);
+        active.speed_percent = 200;
+        assert_eq!(
+            active.due(&frame(100_000, 50)),
+            started + Duration::from_millis(50)
+        );
+        active.speed_percent = 50;
+        assert_eq!(
+            active.due(&frame(100_000, 50)),
+            started + Duration::from_millis(200)
+        );
+    }
+
+    #[test]
+    fn late_rebase_boundary_follows_scaled_frame_duration() {
+        let started = Instant::now();
+        let late = frame(0, 100);
+
+        let mut active = active(started, 0);
+        active.speed_percent = 200;
+        active.record(&late, started + Duration::from_millis(49));
+        assert_eq!((active.started, active.first_pts), (started, 0));
+
+        active.record(&late, started + Duration::from_millis(50));
+        assert_eq!(
+            (active.started, active.first_pts),
+            (started + Duration::from_millis(50), 0)
+        );
+    }
+
+    #[test]
+    fn end_deadline_uses_scaled_last_duration() {
+        let started = Instant::now();
+        let mut active = active(started, 0);
+        active.speed_percent = 200;
+        active.record(&frame(0, 100), started);
+        active.ended = true;
+        assert_eq!(active.deadline(), Some(started + Duration::from_millis(50)));
     }
 
     #[test]
@@ -430,6 +492,7 @@ struct Pet {
     moving_left: bool,
     greeting: Option<Instant>,
     speech_at: Option<Instant>,
+    pub(crate) dream_at: Option<Instant>,
     last_line: Option<Cow<'static, str>>,
     bubble: Option<Bubble>,
     bubble_origin: Option<(i32, i32)>,
@@ -437,6 +500,7 @@ struct Pet {
     focus_card: focus::FocusCard,
     press: Option<press::Animation>,
     drag: Option<Drag>,
+    physics: physics::State,
     wander: wander::State,
     follow: follow::State,
     desktop: desktop::State,
@@ -475,6 +539,7 @@ impl Pet {
         self.interrupt_sleep_action();
         self.cancel_wander();
         self.cancel_drag()?;
+        self.settle_throw()?;
         self.visible = false;
         self.sync_recycle();
         self.displayed = None;
@@ -491,6 +556,7 @@ impl Pet {
         }
         self.greeting = None;
         self.speech_at = None;
+        self.dream_at = None;
         self.press = None;
         self.focus_card.destroy();
         unsafe {
@@ -587,11 +653,20 @@ impl Pet {
                 *old_clip != clip || old_frame.canvas != frame.canvas
             });
         let (first_pts, last_duration) = (frame.pts, frame.duration);
+        let total = frame.total;
+        let speed_percent =
+            clip.map_or(100, |clip| self.catalog.actions[clip].options.speed_percent);
         let recycled = self
             .displayed
             .replace((clip, frame))
             .map_or_else(Vec::new, |(_, frame)| frame.pixels);
         let start = Instant::now();
+        if let Some(index) = clip {
+            self.press_first_frame(index, start);
+            if self.held_clip_active(index) {
+                self.walk_frame(index, 0, total)?;
+            }
+        }
         if first_display || geometry_changed {
             self.reanchor_to_edge()?;
         }
@@ -619,8 +694,10 @@ impl Pet {
             self.active = Some(Active {
                 id,
                 clip,
+                speed_percent,
                 started: start,
                 first_pts,
+                origin_pts: first_pts,
                 last_due: start,
                 last_duration,
                 next: None,
@@ -730,10 +807,13 @@ impl Pet {
                 .as_ref()
                 .is_some_and(|bubble| now >= bubble.timer)
         {
-            self.last_line = self.bubble.take().map(|bubble| bubble.text);
+            if let Some(bubble) = self.bubble.take().filter(|b| b.priority != Priority::Dream) {
+                self.last_line = Some(bubble.text);
+            }
             self.dirty = true;
         }
         self.press_tick(now);
+        self.physics_tick(now)?;
         self.idle_tick(now);
         self.action_tick(now)?;
         self.speech_tick(now)?;
@@ -753,9 +833,17 @@ impl Pet {
         }
         if let Some(mut frame) = active.next.take() {
             active.record(&frame, now);
+            let walk = active
+                .clip
+                .map(|i| (i, frame.pts.saturating_sub(active.origin_pts), frame.total));
             let (clip, current) = self.displayed.as_mut().unwrap();
             let default_source = clip.is_none() || *clip == Some(self.catalog.idle);
             std::mem::swap(current, &mut frame);
+            if let Some((index, pts, total)) = walk {
+                if self.held_clip_active(index) {
+                    self.walk_frame(index, pts, total)?;
+                }
+            }
             let default_sleep_frame =
                 default_source && self.rest.sleeping() && self.rest.frame.is_some();
             if !default_sleep_frame {
@@ -822,10 +910,11 @@ impl Pet {
     }
 
     fn save_and_close_settings(&mut self) {
-        if self.file_picker.is_some()
-            || self.profile_job.is_some()
-            || self.media.import_in_progress()
-        {
+        if self.close_blocked() {
+            self.panel.as_ref().unwrap().show_close_blocked();
+            return;
+        }
+        if !self.confirm_action_drafts() {
             return;
         }
         if let Err(error) = self.record_panel_bounds() {
@@ -939,6 +1028,36 @@ impl Pet {
             self.dirty = true;
             return Ok(());
         }
+        if (panel::bindings::AMBIENT..panel::bindings::END).contains(&field) {
+            if self.panel.as_ref().unwrap().binding_field(
+                field,
+                &mut self.store.settings,
+                &self.catalog,
+            ) {
+                self.changed();
+            }
+            return Ok(());
+        }
+        if (panel::AUTO_PICK..=panel::AUTO_COOL).contains(&field)
+            || matches!(field, panel::AUTO_PERIOD | panel::AUTO_FESTIVAL)
+        {
+            self.activity_field(field, value);
+            return Ok(());
+        }
+        if (panel::AUTO_QUIET..=panel::AUTO_LIVELY).contains(&field) {
+            self.store.settings.autonomy_enabled = field != panel::AUTO_QUIET;
+            if field != panel::AUTO_QUIET {
+                self.store.settings.autonomy_interval_seconds =
+                    if field == panel::AUTO_NORMAL { 60 } else { 20 };
+            }
+            self.reset_autonomy();
+            self.changed();
+            let panel = self.panel.as_ref().unwrap();
+            for key in [panel::AUTO_ENABLED, panel::AUTO_INTERVAL] {
+                panel.refresh_field(&self.store.settings, self.fixed_pixels.is_none(), key);
+            }
+            return Ok(());
+        }
         if action_ui::is_field(field) {
             return self.action_field(field);
         }
@@ -988,14 +1107,25 @@ impl Pet {
             return Ok(());
         }
         if matches!(field, panel::CUSTOM_LINES | panel::CLICK_LINES) {
-            let lines = self.panel.as_ref().unwrap().read_line_edit(field);
+            let panel = self.panel.as_mut().unwrap();
+            let lines = panel.read_line_edit(field);
             let settings = &mut self.store.settings;
-            let target = if field == panel::CUSTOM_LINES {
-                &mut settings.custom_lines
+            let click = field == panel::CLICK_LINES;
+            let (target, bindings) = if click {
+                (
+                    &mut settings.press_squash_lines,
+                    &mut settings.click_actions,
+                )
             } else {
-                &mut settings.press_squash_lines
+                (&mut settings.custom_lines, &mut settings.ambient_actions)
             };
             if *target != lines {
+                speech_lines::reconcile_bindings(
+                    &lines,
+                    click,
+                    bindings,
+                    &mut panel.paused_lines[usize::from(click)],
+                );
                 *target = lines;
                 self.changed();
             }
@@ -1005,6 +1135,13 @@ impl Pet {
             return self.choose_bubble_color(field);
         }
         let enabled = value != 0;
+        if self.physics.flying()
+            && (matches!(field, panel::PIN | panel::SCALE)
+                || enabled && matches!(field, panel::FOLLOW | panel::THROUGH)
+                || field == panel::DRAG_THROW && !enabled)
+        {
+            self.settle_throw()?;
+        }
         let settings = &mut self.store.settings;
         let mut preset_status = None;
         match field {
@@ -1063,6 +1200,11 @@ impl Pet {
             panel::SPEECH => settings.speech_enabled = enabled,
             panel::KEEP_SPEECH => settings.speech_always_visible = enabled,
             panel::SNAP => settings.edge_snap_enabled = enabled,
+            panel::DRAG_ELASTIC => settings.drag_elastic = enabled,
+            panel::DRAG_THROW => settings.drag_throw = enabled,
+            panel::THROW_GRAVITY => settings.throw_gravity = enabled,
+            panel::THROW_BOUNCE => settings.throw_bounce = enabled,
+            panel::IMPACT_FEEDBACK => settings.impact_feedback = enabled,
             panel::SNAP_DISTANCE => settings.edge_snap_distance = value.clamp(0, 160) as f64,
             panel::RETURN_EDGE => settings.drag_return_to_edge_enabled = enabled,
             panel::PIN if !settings.follow_mouse => settings.bottom_pinned = enabled,
@@ -1092,11 +1234,28 @@ impl Pet {
             panel::PROXIMITY_MODE => {
                 settings.proximity_reaction_mode = proximity::Mode::from_index(value as usize)
             }
+            panel::CLICK_MODE => {
+                use config::ClickMode::*;
+                settings.click_mode = [Random, Press, Mixed, Off, Together][value as usize];
+            }
+            panel::IDLE_INTERVAL => settings.idle_interval_seconds = value.clamp(30, 600) as f64,
+            panel::IDLE_ACTIONS => settings.idle_actions_enabled = enabled,
+            panel::VIDEO_WALK => settings.video_walk = enabled,
+            panel::AUTO_ENABLED => settings.autonomy_enabled = enabled,
+            panel::AUTO_INTERVAL => {
+                settings.autonomy_interval_seconds = value.clamp(15, 600) as u16
+            }
+            panel::GROUP_FIRST..=panel::GROUP_LAST => {
+                settings.category_weights[(field - panel::GROUP_FIRST) as usize] =
+                    value.clamp(0, 100) as u16
+            }
             panel::IDLE_ENABLED => settings.idle_state_enabled = enabled,
             panel::IDLE_DELAY => settings.idle_delay_seconds = value.clamp(30, 1800) as f64,
             panel::SLEEP_DELAY => settings.sleep_delay_seconds = value.clamp(60, 3600) as f64,
             panel::IDLE_SNAP => settings.idle_snap_enabled = enabled,
             panel::IDLE_WAKE => settings.idle_wake_on_input = enabled,
+            panel::DREAM_TALK => settings.dream_talk = enabled,
+            panel::RANDOM_SLEEP => settings.random_sleep = enabled,
             panel::FOCUS_ENABLED => self.set_focus_enabled(enabled)?,
             panel::FOCUS_NOTIFY => settings.focus_notify_windows = enabled,
             panel::FOCUS_MINUTES => settings.focus_duration_minutes = value.clamp(5, 180) as f64,
@@ -1164,7 +1323,7 @@ impl Pet {
             panel::IDLE_ENABLED..=panel::IDLE_WAKE | panel::FOLLOW
         ) {
             self.reset_idle(Instant::now());
-        } else if field == panel::THROUGH {
+        } else if matches!(field, panel::THROUGH | panel::IDLE_ACTIONS) {
             self.rest.next = None;
         }
         if enabled && matches!(field, panel::FOLLOW | panel::THROUGH) {
@@ -1186,7 +1345,8 @@ impl Pet {
         }
         match field {
             panel::FOLLOW | panel::FOLLOW_INTERVAL => self.follow.next = None,
-            panel::THROUGH => self.cancel_wander(),
+            panel::THROUGH | panel::VIDEO_WALK => self.cancel_wander(),
+            panel::AUTO_ENABLED => self.reset_autonomy(),
             panel::MIRROR | panel::TURN => {
                 self.cancel_wander();
                 self.reanchor_to_edge()?;
@@ -1196,7 +1356,7 @@ impl Pet {
                 self.place_in_work_area()?;
                 self.record_position();
             }
-            panel::PRESS_MODE => self.press = None,
+            panel::PRESS_MODE | panel::CLICK_MODE => self.press = None,
             panel::PRESS_HOLD if !enabled => {
                 if let Some(drag) = &mut self.drag {
                     drag.hold_at = None;
@@ -1249,7 +1409,7 @@ impl Pet {
     }
 
     fn reanchor_to_edge(&mut self) -> Result<()> {
-        if self.drag.is_none() && self.placement_edge().is_some() {
+        if self.drag.is_none() && !self.physics.flying() && self.placement_edge().is_some() {
             self.place_in_work_area()?;
         }
         Ok(())
@@ -1286,6 +1446,7 @@ impl Pet {
             frame,
             self.greeting,
             self.speech_at,
+            self.dream_at,
             self.bubble
                 .as_ref()
                 .filter(|_| {
@@ -1294,6 +1455,7 @@ impl Pet {
                 .map(|bubble| bubble.timer),
             self.press.as_ref().map(|press| press.next),
             self.drag.as_ref().and_then(|drag| drag.hold_at),
+            self.physics.next,
             self.save_at
                 .filter(|_| !self.profile_job.as_ref().is_some_and(|job| job.committing)),
             self.wander.next,
@@ -1353,6 +1515,10 @@ impl Pet {
         let mut reaction = self.desktop.proximity.reaction();
         if let Some(press) = press {
             reaction.angle += press.angle;
+            // Shift the rotation pivot up towards the hand during a swing.
+            if self.physics.pose().is_some() {
+                reaction.dx -= press.angle.sin() * f64::from(body.bottom - body.top) * 0.68;
+            }
         } else if let Some(pose) = self.idle_pose(now) {
             body = idle::pose_rect(body, self.dpi, pose);
             reaction.angle += pose.angle;
@@ -1521,12 +1687,19 @@ impl Pet {
         Ok(())
     }
 
-    fn move_drag(&mut self) -> Result<()> {
+    fn move_drag(&mut self, cursor: POINT) -> Result<()> {
         let Some(drag) = &mut self.drag else {
             return Ok(());
         };
         let held = drag.held;
-        if let Some(foot) = drag.position(cursor_position()?) {
+        if let Some(foot) = drag.position(cursor) {
+            let now = Instant::now();
+            if self.store.settings.drag_throw {
+                drag.samples.update(now, foot);
+            }
+            if self.store.settings.drag_elastic {
+                self.physics.swing(foot.x - self.foot.x, self.size(), now);
+            }
             self.move_to(foot)?;
             self.dirty |= held;
         }
@@ -1539,8 +1712,9 @@ impl Pet {
         self.rest.next = None;
         self.dpi = window_dpi(self.hwnd)?;
         self.work_area = window::work_area(self.foot)?;
+        self.settle_throw()?;
         if self.drag.is_some() {
-            self.move_drag()?;
+            self.move_drag(cursor_position()?)?;
         } else {
             self.place_in_work_area()?;
         }
@@ -1549,11 +1723,11 @@ impl Pet {
         Ok(())
     }
 
-    fn release(&mut self) -> Result<()> {
+    fn release(&mut self, cursor: POINT) -> Result<()> {
         if self.drag.is_some() && unsafe { GetCapture() } != self.hwnd {
             return self.cancel_drag();
         }
-        self.move_drag()?;
+        self.move_drag(cursor)?;
         let Some(drag) = self.drag.take() else {
             return Ok(());
         };
@@ -1564,9 +1738,19 @@ impl Pet {
         self.dirty |= drag.held;
         let now = Instant::now();
         self.wake_idle(now);
-        if drag.moved {
+        if drag.moved || drag.caught {
+            if drag.moved
+                && self.store.settings.drag_throw
+                && self
+                    .physics
+                    .launch(&drag.samples, now, self.foot, self.dpi, drag.origin_edge)
+            {
+                return Ok(());
+            }
             self.finish_drag(drag.origin_edge)?;
-            self.say("新位置收到。", now, Priority::Drag)?;
+            if drag.moved {
+                self.say("新位置收到。", now, Priority::Drag)?;
+            }
         } else {
             self.click_feedback(now)?;
         }
@@ -1574,10 +1758,11 @@ impl Pet {
     }
 
     fn click_feedback(&mut self, now: Instant) -> Result<()> {
-        if !self.play_click_action()? && !self.sleep_video_on_screen() {
+        let line = speech_lines::choose(&self.store.settings.press_squash_lines, true, sample().0);
+        let spoken = self.can_say(now, Priority::Click).then_some(line.as_ref());
+        if !self.play_click_action(spoken)? && !self.sleep_video_on_screen() {
             self.start_press(now);
         }
-        let line = speech_lines::choose(&self.store.settings.press_squash_lines, true, sample().0);
         self.say(line, now, Priority::Click)
     }
 
@@ -1619,7 +1804,7 @@ impl Pet {
         if let Some(drag) = drag {
             window::set_drag_cursor(self.hwnd, false);
             self.dirty |= drag.held;
-            if drag.moved {
+            if drag.moved || drag.caught {
                 self.finish_drag(drag.origin_edge)?;
             }
         }
@@ -1731,22 +1916,23 @@ impl Pet {
             .filter(|(index, action)| *index != self.catalog.idle && action.listed())
             .map(|(index, action)| (index, action.id.as_str(), action.label.as_str()));
         let favorites = &self.store.settings.action_library.favorites;
-        let defaults: &[&str] = if favorites.is_empty() {
-            &["wave", "eat_in", "blink_smile"]
-        } else {
-            &[]
-        };
-        let common: Vec<_> = favorites
+        let find_listed = |id: &str| listed.clone().find(|&(_, listed_id, _)| id == listed_id);
+        let mut common: Vec<_> = favorites
             .iter()
             .map(String::as_str)
-            .chain(defaults.iter().copied())
-            .filter_map(|id| listed.clone().find(|&(_, listed_id, _)| id == listed_id))
+            .filter_map(find_listed)
             .take(4)
             .collect();
+        if common.is_empty() {
+            common.extend(
+                ["wave", "eat_in", "blink_smile"]
+                    .into_iter()
+                    .filter_map(find_listed),
+            );
+        }
         let choice =
             |(index, _, label)| (window::ACTION_BASE + index as u32, label, actions_enabled);
-        let other =
-            listed.filter(|(index, _, _)| !common.iter().any(|(chosen, _, _)| index == chosen));
+        let grouped = listed.map(|row| (self.catalog.actions[row.0].options.category, choice(row)));
         let toggles = [
             self.store.settings.click_through,
             self.store.settings.mirrored,
@@ -1781,14 +1967,14 @@ impl Pet {
             self.visible,
             self.modes.quiet(),
             toggles,
-            (common.iter().copied().map(choice), other.map(choice)),
+            (common.iter().copied().map(choice), grouped),
             &focus,
             menu_deadline,
         )?;
         self.command(id)
     }
 
-    fn hit_control(&self, packed: isize) -> io::Result<Option<u32>> {
+    fn mouse_point(&self, packed: isize) -> io::Result<POINT> {
         let mut point = POINT {
             x: packed as i16 as i32,
             y: (packed >> 16) as i16 as i32,
@@ -1796,6 +1982,11 @@ impl Pet {
         if unsafe { ClientToScreen(self.hwnd, &mut point) } == 0 {
             return Err(io::Error::last_os_error());
         }
+        Ok(point)
+    }
+
+    fn hit_control(&self, packed: isize) -> io::Result<Option<u32>> {
+        let point = self.mouse_point(packed)?;
         if let Some(command) = self.recycle.hit(point) {
             return Ok(Some(command));
         }
@@ -1814,7 +2005,8 @@ impl Pet {
             action_ipc::READY => self.receive_action_commands(),
             action_ui::PACK_READY => self.receive_action_pack(),
             file_picker::READY => self.receive_file_picker()?,
-            profile_ui::READY => self.receive_profile_job(),
+            // Wake the loop. Only the drain point below may commit a restore.
+            profile_ui::READY => (),
             focus::CARD_ACTION if self.focus_card_detached() => {
                 self.focus_command(message.wParam as u32)?;
             }
@@ -1831,7 +2023,24 @@ impl Pet {
                 }
             }
             panel::FIELD_CHANGED if self.panel.is_some() && self.file_picker.is_none() => {
-                self.set_field(message.wParam as i32, message.lParam)?
+                let field = message.wParam as i32;
+                if !matches!(field, panel::ACTION_TRIGGER | panel::ACTION_NEXT) {
+                    self.set_field(field, message.lParam)?;
+                }
+                if let Some(panel) = &self.panel {
+                    if panel.showing_actions() {
+                        panel.update_save_hint(&self.catalog);
+                    }
+                }
+            }
+            panel::DRAFT_CHANGED => {
+                if let Some(panel) = self
+                    .panel
+                    .as_ref()
+                    .filter(|p| p.hwnd as usize == message.wParam && p.showing_actions())
+                {
+                    panel.update_save_hint(&self.catalog);
+                }
             }
             panel::FOCUS_ACTION if self.panel.is_some() => {
                 self.focus_command(message.wParam as u32)?;
@@ -1859,10 +2068,33 @@ impl Pet {
                     .is_some_and(|panel| panel.hwnd as usize == message.wParam) =>
             {
                 let panel = self.panel.as_ref().unwrap();
-                let action_page_changed = panel.select_page(message.lParam as i32)?;
+                let requested = message.lParam as i32;
+                let target = if matches!(
+                    requested,
+                    panel::grid::CHOOSE_CLICK | panel::grid::CHOOSE_IDLE
+                ) {
+                    panel.reset_grid();
+                    panel::grid::PAGE
+                } else {
+                    requested
+                };
+                let action_page_changed = panel.select_page(target)?;
                 panel.refresh_focus(&self.store.settings);
                 if action_page_changed {
                     self.action_field(panel::ACTION_PAGE)?;
+                    self.panel.as_ref().unwrap().update_save_hint(&self.catalog);
+                } else if matches!(
+                    target,
+                    panel::grid::INTERACT
+                        | panel::grid::PAGE
+                        | panel::gallery::PAGE
+                        | panel::AUTO_PAGE
+                        | panel::bindings::PAGE
+                ) {
+                    self.refresh_actions(None);
+                }
+                if target == panel::grid::PAGE {
+                    self.panel.as_ref().unwrap().focus_column(requested);
                 }
                 self.dirty = true;
             }
@@ -1928,24 +2160,36 @@ impl Pet {
                     return Ok(());
                 }
                 if let Some(clip) = self.displayed.as_ref().map(|(clip, _)| *clip) {
-                    let cursor = cursor_position()?;
+                    let cursor = self.mouse_point(message.lParam)?;
                     let now = Instant::now();
                     let press = self.press_pose();
                     let (body, reaction) = self.paint_body(self.body(clip, press), now, press);
                     let hit = reaction.raster_about(body, press.map(|_| self.foot)).bounds;
                     if scene::contains(hit, cursor) {
                         self.wake_idle(now);
+                        self.cancel_wander();
+                        self.interrupt_ambient()?;
                         self.reset_desktop_effects(now);
                         self.press = None;
                         self.dirty = true;
-                        let origin = self.placement_edge().unwrap_or_else(|| {
-                            work_edge::Edge::nearest(self.body(clip, None), self.work_area)
-                        });
+                        let caught = self.physics.catch();
+                        let origin =
+                            caught.or_else(|| self.placement_edge()).unwrap_or_else(|| {
+                                work_edge::Edge::nearest(self.body(clip, None), self.work_area)
+                            });
                         let settings = &self.store.settings;
-                        let hold_at = (settings.press_squash_hold && settings.squash_strength > 0.)
+                        let hold_at = (settings.click_mode != config::ClickMode::Off
+                            && settings.press_squash_hold
+                            && settings.squash_strength > 0.)
                             .then_some(now + press::HOLD_DELAY);
                         self.drag = Some(Drag::start(
-                            self.hwnd, cursor, self.foot, self.dpi, origin, hold_at,
+                            self.hwnd,
+                            cursor,
+                            self.foot,
+                            self.dpi,
+                            origin,
+                            hold_at,
+                            caught.is_some(),
                         ));
                         window::set_drag_cursor(self.hwnd, true);
                     }
@@ -1965,7 +2209,9 @@ impl Pet {
                     self.controls.hovered = true;
                     self.dirty = true;
                 }
-                self.move_drag()?;
+                if self.drag.is_some() {
+                    self.move_drag(self.mouse_point(message.lParam)?)?;
+                }
             }
             WM_MOUSELEAVE => {
                 self.dirty |= std::mem::take(&mut self.controls.hovered);
@@ -1984,7 +2230,7 @@ impl Pet {
                 if self.store.settings.follow_mouse && !self.focus_pending() {
                     self.click_feedback(Instant::now())?;
                 } else {
-                    self.release()?;
+                    self.release(self.mouse_point(message.lParam)?)?;
                 }
             }
             window::CAPTURE_LOST if message.wParam != 0 || unsafe { GetCapture() } != self.hwnd => {
@@ -2012,13 +2258,14 @@ impl Pet {
             let mut message = MSG::default();
             while unsafe { PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
                 if message.message == WM_QUIT {
-                    if self.profile_restored {
-                        return Ok(());
-                    }
                     if self.profile_job.as_ref().is_some_and(|job| job.committing) {
                         continue;
                     }
+                    if self.panel.is_some() && !self.confirm_action_drafts() {
+                        continue;
+                    }
                     self.cancel_wander();
+                    self.settle_throw()?;
                     self.record_panel_bounds()?;
                     return self.save();
                 }
@@ -2055,6 +2302,10 @@ impl Pet {
             self.receive_action_pack();
             self.receive_file_picker()?;
             self.receive_profile_job();
+            // The restored file is authoritative. Never flush the previous session again.
+            if self.profile_restored {
+                return Ok(());
+            }
             self.leave_action_preview();
             let now = Instant::now();
             if self.save_at.is_some_and(|due| now >= due) {
@@ -2272,6 +2523,7 @@ fn run(options: Options, started: Instant, startup_stage: &mut Option<Code>) -> 
         moving_left: false,
         greeting: None,
         speech_at: None,
+        dream_at: None,
         last_line: None,
         bubble: None,
         bubble_origin: None,
@@ -2279,6 +2531,7 @@ fn run(options: Options, started: Instant, startup_stage: &mut Option<Code>) -> 
         focus_card: focus::FocusCard::default(),
         press: None,
         drag: None,
+        physics: physics::State::default(),
         wander: wander::State::default(),
         follow: follow::State::default(),
         desktop: desktop::State::default(),

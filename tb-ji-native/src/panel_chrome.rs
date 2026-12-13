@@ -20,7 +20,8 @@ use windows_sys::Win32::UI::{
         ODS_SELECTED, TBM_GETCHANNELRECT, TBM_GETTHUMBRECT, WM_MOUSELEAVE,
     },
     Input::KeyboardAndMouse::{
-        GetCapture, IsWindowEnabled, TrackMouseEvent, TME_LEAVE, TME_QUERY, TRACKMOUSEEVENT,
+        GetCapture, IsWindowEnabled, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+        TME_QUERY, TRACKMOUSEEVENT,
     },
     Shell::DefSubclassProc,
 };
@@ -41,11 +42,11 @@ pub(super) struct Palette {
     pub(super) card: u32,
     input: u32,
     pub(super) line: u32,
-    ink: u32,
-    muted: u32,
+    pub(super) ink: u32,
+    pub(super) muted: u32,
     disabled: u32,
-    accent: u32,
-    tint: u32,
+    pub(super) accent: u32,
+    pub(super) tint: u32,
     on_accent: u32,
     pub checker: [u32; 2],
 }
@@ -179,7 +180,7 @@ unsafe fn rounded_path(path: *mut GpPath, rect: RECT, diameter: i32) {
     }
 }
 
-fn rounded(dc: HDC, rect: RECT, diameter: i32, color: u32, border: u32) {
+pub(super) fn rounded(dc: HDC, rect: RECT, diameter: i32, color: u32, border: u32) {
     let drawn = unsafe {
         let mut graphics = ptr::null_mut();
         let mut path = ptr::null_mut();
@@ -272,7 +273,7 @@ fn checkmark(dc: HDC, bounds: RECT, dpi: u32, color: u32) {
     );
 }
 
-fn hovering(control: HWND) -> bool {
+pub(super) fn hovering(control: HWND) -> bool {
     let mut cursor = POINT::default();
     unsafe { GetCursorPos(&mut cursor) != 0 && WindowFromPoint(cursor) == control }
 }
@@ -341,7 +342,21 @@ pub(super) fn backdrop(hwnd: HWND, dc: HDC) {
     } else {
         let (width, height) = client_dips(hwnd, dpi);
         let cards = pages::page_cards(width, height);
-        [cards.settings, cards.preview, RECT::default()]
+        if matches!(
+            unsafe { GetWindowLongPtrW(hwnd, 0) } as i32,
+            grid::PAGE | gallery::PAGE
+        ) {
+            [
+                RECT {
+                    right: cards.preview.right,
+                    ..cards.settings
+                },
+                RECT::default(),
+                RECT::default(),
+            ]
+        } else {
+            [cards.settings, cards.preview, RECT::default()]
+        }
     };
     for card in cards.into_iter().filter(|rect| rect.right > rect.left) {
         rounded(dc, scale(card), px(28), p.card, p.line);
@@ -349,37 +364,42 @@ pub(super) fn backdrop(hwnd: HWND, dc: HDC) {
     if actions {
         action_rules(hwnd, dc, dpi, p);
     }
-    paint_edit_frames(hwnd, dc, dpi, p, actions);
+    paint_edit_frames(hwnd, dc, dpi, p);
 }
 
 pub(super) fn is_editor(id: i32) -> bool {
     ACTION_EDITS.contains(&id) || matches!(id, CUSTOM_LINES | CLICK_LINES | ACTION_QUERY)
 }
 
-fn paint_edit_frames(hwnd: HWND, dc: HDC, dpi: u32, p: &Palette, actions: bool) {
+fn paint_edit_frames(hwnd: HWND, dc: HDC, dpi: u32, p: &Palette) {
     let (width, height) = client_dips(hwnd, dpi);
     let px = |value| physical(value, dpi);
     let focused = unsafe { GetFocus() };
-    pages::layout(width, height, actions, |id, x, y, w, h| {
-        if is_editor(id) {
-            let edit = unsafe { GetDlgItem(hwnd, id) };
-            if unsafe { IsWindowVisible(edit) } == 0 {
-                return;
+    pages::layout_page(
+        width,
+        height,
+        unsafe { GetWindowLongPtrW(hwnd, 0) } as i32,
+        |id, x, y, w, h| {
+            if is_editor(id) {
+                let edit = unsafe { GetDlgItem(hwnd, id) };
+                if unsafe { IsWindowVisible(edit) } == 0 {
+                    return;
+                }
+                rounded(
+                    dc,
+                    RECT {
+                        left: px(x),
+                        top: px(y),
+                        right: px(x + w),
+                        bottom: px(y + h),
+                    },
+                    px(16),
+                    p.input,
+                    if edit == focused { p.accent } else { p.line },
+                );
             }
-            rounded(
-                dc,
-                RECT {
-                    left: px(x),
-                    top: px(y),
-                    right: px(x + w),
-                    bottom: px(y + h),
-                },
-                px(16),
-                p.input,
-                if edit == focused { p.accent } else { p.line },
-            );
-        }
-    });
+        },
+    );
 }
 
 fn action_rules(hwnd: HWND, dc: HDC, dpi: u32, p: &Palette) {
@@ -399,13 +419,12 @@ fn action_rules(hwnd: HWND, dc: HDC, dpi: u32, p: &Palette) {
             p.line,
         );
     };
-    pages::layout(width, height, true, |id, x, y, w, h| match id {
+    pages::layout(width, height, true, |id, _, y, _, h| match id {
         ACTION_PACK_IN => line(cards.library.left + 1, y - 5, cards.library.right - 1),
         ACTION_APPLY => line(cards.editor.left + 10, y - 5, cards.editor.right - 10),
         pages::ACTION_EDITOR_TITLE => {
             line(cards.editor.left + 1, y + h + 3, cards.editor.right - 1)
         }
-        pages::ACTION_CALIBRATION_TITLE => line(x + w + 5, y + h / 2, cards.editor.right - 12),
         ACTION_BG => line(cards.preview.left + 9, y - 4, cards.preview.right - 9),
         MEDIA_STATUS => {
             let top = px(y - 2);
@@ -429,6 +448,7 @@ pub(super) fn is_slider(id: i32) -> bool {
     SLIDERS
         .iter()
         .chain(WANDER_SLIDERS.iter())
+        .chain([&SPEED_SLIDER, &COOL_SLIDER])
         .any(|(slider, ..)| *slider == id)
 }
 
@@ -506,6 +526,10 @@ fn static_colors(p: &Palette, id: i32, actions: bool) -> (u32, u32) {
         }
         _ if pages::NAV_GROUPS.iter().any(|(group, _)| *group == id) => (p.muted, p.sidebar),
         _ if ACTION_EDITS.contains(&id) => (p.disabled, p.input),
+        grid::CLICK_NAMES | grid::IDLE_NAMES => (p.accent, p.card),
+        grid::SLEEP_NOTE | grid::MODE_HINT | AUTO_STATUS | AUTO_HELP => (p.muted, p.card),
+        bindings::TITLE | bindings::EVENTS_TITLE | AUTO_TITLE => (p.accent, p.card),
+        bindings::HELP => (p.muted, p.card),
         _ if is_slider(id - 200) => (p.accent, p.card),
         _ => (p.ink, p.card),
     }
@@ -526,7 +550,14 @@ pub(super) fn control_color(hwnd: HWND, dc: HDC, control: HWND, message: u32) ->
     brush(dc, background)
 }
 
-fn draw_label(dc: HDC, control: HWND, text: &[u16], bounds: RECT, color: u32, align: u32) {
+pub(super) fn draw_label(
+    dc: HDC,
+    control: HWND,
+    text: &[u16],
+    bounds: RECT,
+    color: u32,
+    align: u32,
+) {
     draw_text(
         dc,
         unsafe { SendMessageW(control, WM_GETFONT, 0, 0) } as HFONT,
@@ -558,16 +589,18 @@ pub(super) fn button(hwnd: HWND, draw: &DRAWITEMSTRUCT, id: i32) {
     let p = palette(hwnd);
     let actions = action_page(hwnd);
     let nav = pages::NAV.iter().position(|button| *button == id);
-    let primary = matches!(id, ACTION_APPLY | ACTION_PREVIEW) || id == CLOSE && !actions;
+    let primary = matches!(id, ACTION_APPLY | ACTION_PREVIEW | CLOSE);
     let flat = actions && matches!(id, ACTION_PACK_IN | ACTION_PACK_OUT | ACTION_REMOVE);
-    let selected = nav.is_some() && unsafe { GetWindowLongPtrW(hwnd, 0) } == id as isize;
+    let active = unsafe { GetWindowLongPtrW(hwnd, 0) } as i32;
+    let view = pages::view(id);
+    let selected = nav.is_some() && pages::section(active) == id || view == Some(active);
     let pressed = draw.itemState & ODS_SELECTED != 0;
     let disabled = draw.itemState & ODS_DISABLED != 0;
     let focused = draw.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS;
     let hot = !disabled && hovering(draw.hwndItem);
     let outside = if nav.is_some() {
         p.sidebar
-    } else if matches!(id, CLOSE | THEME) {
+    } else if matches!(id, CLOSE | THEME | pages::ACTION_BACK) || view.is_some() {
         p.surface
     } else {
         p.card
@@ -625,15 +658,14 @@ pub(super) fn button(hwnd: HWND, draw: &DRAWITEMSTRUCT, id: i32) {
     let icon = if let Some(nav) = nav {
         Some(
             [
-                0xe80f, 0xe790, 0xe815, 0xe714, 0xe7f4, 0xe708, 0xe7c1, 0xe74d, 0xe823, 0xe8f2,
-                0xe8d2, 0xe713,
+                0xe790, 0xe714, 0xe815, 0xe7f4, 0xe708, 0xe8f2, 0xe823, 0xe713,
             ][nav],
         )
     } else if actions {
         match id {
-            ACTION_PREVIEW | ACTION_PAGE_IMPORT => Some(0),
+            ACTION_PREVIEW => Some(0),
+            ACTION_PAGE_IMPORT if bounds.right - bounds.left >= px(80) => Some(0),
             ACTION_PACK_IN | ACTION_PACK_OUT if bounds.right - bounds.left >= px(82) => Some(0),
-            CLOSE => Some(0xe74e),
             _ => None,
         }
     } else {
@@ -913,7 +945,7 @@ pub(super) fn action_item(
             label.as_mut_ptr() as isize,
         )
     };
-    let size = (card.bottom - card.top - px(8)).clamp(px(16), px(27));
+    let size = (card.bottom - card.top - px(8)).clamp(px(16), px(42));
     let top = (card.top + card.bottom - size) / 2;
     let tile = RECT {
         left: card.left + px(5),
@@ -1047,14 +1079,34 @@ fn checkbox(control: HWND, dc: HDC) {
         return;
     }
 
-    let switch = matches!(
-        id,
-        MIRROR | TURN | HIDE_GEAR | LAUNCH_AT_LOGIN | QUIET | ACTION_NO_MIRROR
-    );
+    let cell = (grid::ROWS..grid::END).contains(&id)
+        || (grid::BATCH_FIRST..grid::BATCH_ROW_END).contains(&id);
+    let switch = (grid::ROWS..grid::END).contains(&id) && (id - grid::ROWS) % 6 == 1
+        || matches!(
+            id,
+            MIRROR
+                | TURN
+                | HIDE_GEAR
+                | LAUNCH_AT_LOGIN
+                | QUIET
+                | ACTION_NO_MIRROR
+                | IDLE_ACTIONS
+                | AUTO_ENABLED
+                | AUTO_INCLUDE
+                | DRAG_ELASTIC
+                | DRAG_THROW
+                | THROW_GRAVITY
+                | THROW_BOUNCE
+                | IMPACT_FEEDBACK
+                | RANDOM_SLEEP
+                | DREAM_TALK
+        );
     let width = px(if switch { 30 } else { 16 });
     let height = px(16);
     let top = (rect.bottom - height) / 2;
-    let left = if switch {
+    let left = if cell {
+        (rect.right - width) / 2
+    } else if switch {
         rect.right - width - px(2)
     } else {
         px(2)
@@ -1100,6 +1152,9 @@ fn checkbox(control: HWND, dc: HDC) {
     } else if checked {
         checkmark(dc, icon, dpi, p.on_accent);
     }
+    if cell {
+        return;
+    }
     let text = RECT {
         left: if switch { px(2) } else { icon.right + px(7) },
         right: if switch {
@@ -1140,10 +1195,21 @@ pub(super) fn action_badge(hwnd: HWND, draw: &DRAWITEMSTRUCT) {
             p.tint,
             p.tint,
         );
+        let id = &label[..count as usize];
+        let caption = if id
+            .iter()
+            .copied()
+            .take("imported:".len())
+            .eq("imported:".encode_utf16())
+        {
+            &['导' as u16, '入' as u16, '动' as u16, '作' as u16][..]
+        } else {
+            id
+        };
         draw_label(
             draw.hDC,
             draw.hwndItem,
-            &label[..count as usize],
+            caption,
             draw.rcItem,
             p.accent,
             DT_CENTER,
@@ -1245,6 +1311,194 @@ pub(super) unsafe extern "system" fn edit_proc(
     result
 }
 
+// Keep the list box as the only source of scroll position, including keyboard
+// navigation, selection changes and wheel scrolling.
+pub(super) unsafe extern "system" fn list_proc(
+    list: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    scroll: usize,
+) -> LRESULT {
+    if msg == WM_MOUSEWHEEL {
+        return SendMessageW(scroll as HWND, msg, w, l);
+    }
+    let result = DefSubclassProc(list, msg, w, l);
+    if matches!(
+        msg,
+        WM_VSCROLL
+            | WM_KEYDOWN
+            | WM_CHAR
+            | WM_LBUTTONDOWN
+            | WM_TIMER
+            | LB_SETTOPINDEX
+            | LB_SETCURSEL
+            | LB_SETITEMHEIGHT
+            | LB_RESETCONTENT
+            | WM_SIZE
+    ) || msg == WM_MOUSEMOVE && GetCapture() == list
+    {
+        InvalidateRect(scroll as HWND, ptr::null(), 0);
+    }
+    result
+}
+
+struct ListThumb {
+    top: i32,
+    height: i32,
+    travel: i32,
+    last: i32,
+    page: i32,
+}
+impl ListThumb {
+    unsafe fn read(list: HWND, height: i32, dpi: u32) -> Option<Self> {
+        let count = SendMessageW(list, LB_GETCOUNT, 0, 0) as i32;
+        let row = SendMessageW(list, LB_GETITEMHEIGHT, 0, 0).max(1) as i32;
+        let page = (height / row).max(1);
+        let last = count - page;
+        if last <= 0 || height <= physical(24, dpi) {
+            return None;
+        }
+        let size = ((height as i64 * height as i64) / (count as i64 * row as i64)) as i32;
+        let size = size.max(physical(24, dpi));
+        let travel = height - size;
+        let index = SendMessageW(list, LB_GETTOPINDEX, 0, 0) as i32;
+        let top = ((index as i64 * travel as i64 + last as i64 / 2) / last as i64) as i32;
+        Some(Self {
+            top,
+            height: size,
+            travel,
+            last,
+            page,
+        })
+    }
+}
+
+pub(super) unsafe extern "system" fn scroll_proc(
+    bar: HWND,
+    msg: u32,
+    w: WPARAM,
+    l: LPARAM,
+    _: usize,
+    list: usize,
+) -> LRESULT {
+    let list = list as HWND;
+    let panel = GetParent(bar);
+    let thumb = |r: &mut RECT| {
+        GetClientRect(bar, r);
+        ListThumb::read(list, r.bottom, layout_dpi(panel))
+    };
+    let paint = |dc| {
+        let mut r = RECT::default();
+        let t = thumb(&mut r);
+        let p = palette(panel);
+        fill(dc, &r, p.card);
+        if let Some(t) = t {
+            let hot = GetCapture() == bar || hovering(bar);
+            let width = physical(if hot { 6 } else { 4 }, layout_dpi(panel));
+            let left = (r.right - width) / 2;
+            let color = if hot {
+                p.accent
+            } else {
+                mix(p.card, p.accent, 3)
+            };
+            rounded(
+                dc,
+                RECT {
+                    left,
+                    right: left + width,
+                    top: t.top,
+                    bottom: t.top + t.height,
+                },
+                width,
+                color,
+                color,
+            );
+        }
+    };
+    let y = (l >> 16) as i16 as i32;
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT if w == 0 => {
+            let mut ps = PAINTSTRUCT::default();
+            paint(BeginPaint(bar, &mut ps));
+            EndPaint(bar, &ps);
+            0
+        }
+        WM_PRINTCLIENT | WM_PRINT | WM_PAINT => {
+            paint(w as HDC);
+            0
+        }
+        WM_MOUSEWHEEL => {
+            // While captured the bar stores the drag offset instead of fractional wheel motion.
+            if GetCapture() == bar || IsWindowEnabled(list) == 0 {
+                return 0;
+            }
+            let Some(t) = thumb(&mut RECT::default()) else {
+                return 0;
+            };
+            let mut lines = 0u32;
+            if SystemParametersInfoW(
+                SPI_GETWHEELSCROLLLINES,
+                0,
+                ptr::addr_of_mut!(lines).cast(),
+                0,
+            ) == 0
+            {
+                eprintln!("读取鼠标滚轮设置失败：{}", io::Error::last_os_error());
+                return 0;
+            }
+            let delta = (w >> 16) as i16 as i32;
+            let motion = GetWindowLongPtrW(bar, GWLP_USERDATA) as i32
+                + delta * lines.min(t.page as u32) as i32;
+            SetWindowLongPtrW(bar, GWLP_USERDATA, (motion % 120) as isize);
+            let index = SendMessageW(list, LB_GETTOPINDEX, 0, 0) as i32;
+            let next = (index - motion / 120).clamp(0, t.last);
+            if next != index {
+                SendMessageW(list, LB_SETTOPINDEX, next as usize, 0);
+            }
+            0
+        }
+        WM_CAPTURECHANGED => {
+            SetWindowLongPtrW(bar, GWLP_USERDATA, 0);
+            InvalidateRect(bar, ptr::null(), 0);
+            0
+        }
+        WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
+            if let Some(t) = thumb(&mut RECT::default()) {
+                if (t.top..t.top + t.height).contains(&y) {
+                    SetWindowLongPtrW(bar, GWLP_USERDATA, (y - t.top) as isize);
+                    SetCapture(bar);
+                } else {
+                    let index = SendMessageW(list, LB_GETTOPINDEX, 0, 0) as i32;
+                    let next = if y < t.top {
+                        index - t.page
+                    } else {
+                        index + t.page
+                    };
+                    SendMessageW(list, LB_SETTOPINDEX, next.clamp(0, t.last) as usize, 0);
+                }
+            }
+            0
+        }
+        WM_MOUSEMOVE if GetCapture() == bar => {
+            if let Some(t) = thumb(&mut RECT::default()) {
+                let pos = (y - GetWindowLongPtrW(bar, GWLP_USERDATA) as i32).clamp(0, t.travel);
+                let index = (pos as i64 * t.last as i64 + t.travel as i64 / 2) / t.travel as i64;
+                if index as isize != SendMessageW(list, LB_GETTOPINDEX, 0, 0) {
+                    SendMessageW(list, LB_SETTOPINDEX, index as usize, 0);
+                }
+            }
+            0
+        }
+        WM_LBUTTONUP | WM_CANCELMODE if GetCapture() == bar => {
+            ReleaseCapture();
+            0
+        }
+        _ => control_proc(bar, msg, w, l, 0, 2),
+    }
+}
 pub(super) unsafe extern "system" fn control_proc(
     hwnd: HWND,
     message: u32,

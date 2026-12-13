@@ -44,6 +44,7 @@ impl Pet {
     pub(super) fn recover_pet(&mut self) -> Result<()> {
         let now = Instant::now();
         self.cancel_drag()?;
+        self.settle_throw()?;
         self.cancel_wander();
         self.wake_idle(now);
         self.reset_desktop_effects(now);

@@ -549,7 +549,7 @@ pub fn menu<'a>(
     toggles: [bool; 9],
     actions: (
         impl Iterator<Item = (u32, &'a str, bool)>,
-        impl Iterator<Item = (u32, &'a str, bool)>,
+        impl Iterator<Item = (crate::motion::Category, (u32, &'a str, bool))> + Clone,
     ),
     focus: &[(u32, String, bool)],
     deadline: Option<Instant>,
@@ -569,24 +569,30 @@ pub fn menu<'a>(
         let has_other = other.peek().is_some();
         if has_common || has_other {
             let all = append_submenu(popup, "全部动作")?;
-            let append_action = |(id, label, enabled): (u32, &str, bool)| {
+            let append_action = |menu, (id, label, enabled): (u32, &str, bool)| {
                 let label = if label.contains('&') {
                     std::borrow::Cow::Owned(label.replace('&', "&&"))
                 } else {
                     std::borrow::Cow::Borrowed(label)
                 };
                 let flags = MF_STRING | if enabled { 0 } else { MF_GRAYED };
-                append_menu(all, flags, id as usize, &label)
+                append_menu(menu, flags, id as usize, &label)
             };
             if has_common {
                 append_menu(all, MF_STRING | MF_GRAYED, 0, "常用动作")?;
-                common.try_for_each(append_action)?;
+                common.try_for_each(|row| append_action(all, row))?;
                 if has_other {
                     append_menu(all, MF_SEPARATOR, 0, "")?;
-                    append_menu(all, MF_STRING | MF_GRAYED, 0, "其他动作")?;
                 }
             }
-            other.try_for_each(append_action)?;
+            for category in crate::motion::Category::ALL {
+                let mut entries = other.clone().filter(|(group, _)| *group == category);
+                if let Some((_, first)) = entries.next() {
+                    let submenu = append_submenu(all, category.label())?;
+                    append_action(submenu, first)?;
+                    entries.try_for_each(|(_, row)| append_action(submenu, row))?;
+                }
+            }
         }
         for (id, label, enabled) in focus {
             let flags = MF_STRING | if *enabled { 0 } else { MF_GRAYED };

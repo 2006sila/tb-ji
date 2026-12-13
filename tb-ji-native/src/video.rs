@@ -56,6 +56,8 @@ pub struct Frame {
     pub canvas: u32,
     pub pts: i64,
     pub duration: Duration,
+    /// Total duration of the decoded clip, when the container declares one.
+    pub total: Option<Duration>,
 }
 
 #[derive(Debug)]
@@ -142,6 +144,7 @@ impl Decoder {
                     canvas,
                     pts,
                     duration: Duration::from_micros(duration as u64),
+                    total: self.total,
                 }))
             }
             0 => Ok(None),

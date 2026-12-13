@@ -64,6 +64,21 @@ impl Assets {
 }
 
 impl Pet {
+    /// True while the settings window must stay open for a picker, media
+    /// import, or profile job to finish.
+    pub(super) fn close_blocked(&self) -> bool {
+        self.file_picker.is_some() || self.profile_job.is_some() || self.media.import_in_progress()
+    }
+
+    /// Restores the close hint as soon as the last blocking job finishes.
+    pub(super) fn refresh_close_hint(&self) {
+        if !self.close_blocked() {
+            if let Some(panel) = &self.panel {
+                panel.clear_close_blocked();
+            }
+        }
+    }
+
     pub(super) fn set_media_status(&mut self, status: String) {
         self.media.status = status;
         self.media.show_seam_status = false;
@@ -146,6 +161,7 @@ impl Pet {
         let Some(load) = self.media.avatar_load.take_if(|load| load.id == id) else {
             return Ok(());
         };
+        self.refresh_close_hint();
         match result {
             Ok(avatar) => {
                 if load.change_settings {
@@ -216,6 +232,7 @@ impl Pet {
         else {
             return Ok(());
         };
+        self.refresh_close_hint();
         match result {
             Ok((image, path)) => {
                 self.media.background = Some(image);
@@ -383,6 +400,7 @@ impl Pet {
             }
             panel::AVATAR_RESET => {
                 self.media.avatar_load = None;
+                self.refresh_close_hint();
                 self.media.avatar_showing = false;
                 if self.store.settings.avatar_path.is_some() {
                     self.media.mark_cleanup();

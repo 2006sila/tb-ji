@@ -5,16 +5,17 @@ use std::{
 
 use serde::Serialize;
 use serde_json::{json, Value};
+use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
 
 use crate::{
     action_ipc::{self, Command},
-    motion::{Catalog, Trigger},
+    config::ClickMode,
+    motion::{Catalog, Category, Trigger},
     video::{Frame, Request},
     Pet, Result,
 };
 
 const HISTORY: usize = 64;
-const IDLE_INTERVAL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,9 +68,18 @@ pub(super) struct State {
     receipts: VecDeque<Receipt>,
     successor: Option<Successor>,
     sleep_attempted: bool,
-    last_click: Option<usize>,
-    last_idle: Option<usize>,
-    idle_at: Option<Instant>,
+    /// The most recent automatic click/idle clip. A combined click+idle action
+    /// is skipped while another candidate remains, so it cannot repeat across
+    /// the two categories back to back.
+    last_auto: Option<usize>,
+    /// When the last automatic idle action fired. The next one is due
+    /// `idle_interval_seconds` later, so saving a new interval re-uses this
+    /// trigger time instead of waiting for an already scheduled deadline.
+    idle_since: Option<Instant>,
+    activity_since: Option<Instant>,
+    last_played: Vec<Option<Instant>>,
+    ambient: Option<usize>,
+    press_on_start: Option<usize>,
     sleep: Option<[usize; 3]>,
     held: Option<usize>,
 }
@@ -91,6 +101,18 @@ pub(super) fn configured_sleep_clips(
         (action.imported, action.id.as_str())
     }
 
+    let mut best: Option<[usize; 3]> = None;
+    visit_sleep_groups(catalog, |group| {
+        if accept(group)
+            && best.is_none_or(|current| rank(catalog, group[0]) < rank(catalog, current[0]))
+        {
+            best = Some(group);
+        }
+    });
+    best
+}
+
+fn visit_sleep_groups(catalog: &Catalog, mut visit: impl FnMut([usize; 3])) {
     let matching = |trigger| {
         catalog
             .actions
@@ -108,7 +130,7 @@ pub(super) fn configured_sleep_clips(
             .find(|(_, action)| action.id == id)
             .map(|(index, _)| index)
     };
-    let mut best: Option<[usize; 3]> = None;
+    let mut linked_group = false;
     for (start, _) in matching(Trigger::SleepStart) {
         let Some(looping) = linked(start, Trigger::SleepLoop) else {
             continue;
@@ -116,33 +138,171 @@ pub(super) fn configured_sleep_clips(
         let Some(end) = linked(looping, Trigger::SleepEnd) else {
             continue;
         };
-        let group = [start, looping, end];
-        if accept(group)
-            && best.is_none_or(|[current, _, _]| rank(catalog, start) < rank(catalog, current))
-        {
-            best = Some(group);
-        }
+        visit([start, looping, end]);
+        linked_group = true;
     }
-    if best.is_some() {
-        return best;
+    if linked_group {
+        return;
     }
     let unique = |trigger| {
         let mut clips = matching(trigger);
         let (index, _) = clips.next()?;
         clips.next().is_none().then_some(index)
     };
-    let group = [
-        unique(Trigger::SleepStart)?,
-        unique(Trigger::SleepLoop)?,
-        unique(Trigger::SleepEnd)?,
-    ];
-    accept(group).then_some(group)
+    if let [Some(start), Some(looping), Some(end)] =
+        [Trigger::SleepStart, Trigger::SleepLoop, Trigger::SleepEnd].map(unique)
+    {
+        visit([start, looping, end]);
+    }
 }
 
 fn playable_sleep_clips(catalog: &Catalog) -> Option<[usize; 3]> {
     let enabled = |clips: [usize; 3]| clips.iter().all(|&clip| catalog.actions[clip].enabled());
     configured_sleep_clips(catalog, enabled)
         .or_else(|| catalog.bindings.sleep.filter(|&clips| enabled(clips)))
+}
+
+fn random_sleep_clips(catalog: &Catalog, roll: f64) -> Option<[usize; 3]> {
+    let mut groups = Vec::new();
+    let builtin = catalog.bindings.sleep;
+    let mut add = |group: [usize; 3]| {
+        if group.iter().all(|&i| catalog.actions[i].enabled()) {
+            groups.push(group);
+        }
+    };
+    if let Some(group) = builtin {
+        add(group);
+    }
+    visit_sleep_groups(catalog, |group| {
+        if Some(group) != builtin {
+            add(group)
+        }
+    });
+    let draw = ticket(groups.len() as u64, roll)?;
+    Some(groups[draw.0 as usize])
+}
+
+impl State {
+    fn cooled_down(&self, catalog: &Catalog, clip: usize, now: Instant) -> bool {
+        let seconds = catalog.actions[clip].options.cooldown_seconds;
+        seconds == 0
+            || self
+                .last_played
+                .get(clip)
+                .copied()
+                .flatten()
+                .is_none_or(|last| {
+                    now.saturating_duration_since(last) >= Duration::from_secs(seconds.into())
+                })
+    }
+
+    // Only replace the background clip that entering the decision phase would cancel.
+    fn focus_can_replace(&self, current: Option<usize>, queued: Option<usize>) -> bool {
+        self.ambient.is_some() && self.ambient == current && queued.is_none()
+    }
+}
+
+/// A trigger uses per-clip weights. Autonomous playback first draws a nonempty
+/// category, so adding more clips to it does not change its overall chance.
+fn pick_action(
+    catalog: &Catalog,
+    trigger: Option<Trigger>,
+    state: &State,
+    weights: &[u16; 6],
+    now: Instant,
+    rolls: (f64, f64),
+    local: SYSTEMTIME,
+) -> Option<usize> {
+    let candidates = || {
+        catalog
+            .actions
+            .iter()
+            .enumerate()
+            .filter(|(index, action)| {
+                let options = &action.options;
+                if !action.enabled() || options.weight == 0 {
+                    return false;
+                }
+                let eligible = match trigger {
+                    Some(kind) => options.trigger.includes(kind),
+                    None => {
+                        action.editable()
+                            && options.autonomous
+                            && !options.trigger.is_sleep()
+                            && weights[options.category as usize] != 0
+                    }
+                };
+                eligible
+                    && (trigger == Some(Trigger::Click)
+                        || (options.period.matches(local.wHour)
+                            && options.festival.matches(local.wMonth, local.wDay)))
+                    && state.cooled_down(catalog, *index, now)
+            })
+    };
+    let skip = state
+        .last_auto
+        .filter(|&last| candidates().any(|(i, _)| i != last));
+    let available = || candidates().filter(|(i, _)| Some(*i) != skip);
+    let mut totals = [0u64; 6];
+    for (_, action) in available() {
+        totals[action.options.category as usize] += u64::from(action.options.weight);
+    }
+    let category = if trigger.is_none() {
+        let mut chances = [0u64; 6];
+        for (i, total) in totals.iter().enumerate() {
+            if *total > 0 {
+                chances[i] = weights[i].into();
+            }
+        }
+        let mut draw = ticket(chances.iter().sum(), rolls.0)?;
+        Some(
+            Category::ALL
+                .into_iter()
+                .find(|c| draw.take(chances[*c as usize]))?,
+        )
+    } else {
+        None
+    };
+    let total = match category {
+        Some(c) => totals[c as usize],
+        None => totals.iter().sum(),
+    };
+    let mut draw = ticket(total, rolls.1)?;
+    available().find_map(|(i, a)| {
+        (category.is_none_or(|c| c == a.options.category) && draw.take(a.options.weight.into()))
+            .then_some(i)
+    })
+}
+
+struct Ticket(u64);
+fn ticket(total: u64, roll: f64) -> Option<Ticket> {
+    (total > 0).then(|| Ticket(((roll * total as f64) as u64).min(total - 1)))
+}
+impl Ticket {
+    fn take(&mut self, weight: u64) -> bool {
+        if self.0 < weight {
+            return true;
+        }
+        self.0 -= weight;
+        false
+    }
+}
+
+/// `Random` always tries a click action; `Mixed` splits evenly with the legacy
+/// press effect; `Press` and `Off` never select an action.
+fn click_action_wins(mode: ClickMode, roll: f64) -> bool {
+    match mode {
+        ClickMode::Random | ClickMode::Together => true,
+        ClickMode::Mixed => roll < 0.5,
+        ClickMode::Press | ClickMode::Off => false,
+    }
+}
+
+/// Whether the last idle action is due again, measured from its trigger time.
+/// Reading the interval here means a saved change takes effect on the next
+/// tick instead of waiting for the old deadline.
+fn idle_action_due(last: Option<Instant>, now: Instant, interval: Duration) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= interval)
 }
 
 impl Pet {
@@ -158,6 +318,7 @@ impl Pet {
         if !action.enabled() {
             return Err("该动作已停用。".into());
         }
+        self.cancel_wander();
         self.clear_action_request();
         let action = &self.catalog.actions[clip];
         self.actions.next_request += 1;
@@ -183,6 +344,8 @@ impl Pet {
     pub(super) fn clear_action_request(&mut self) {
         self.actions.successor = None;
         self.actions.held = None;
+        self.actions.ambient = None;
+        self.actions.press_on_start = None;
         if let Some(row) = self.actions.receipts.back_mut().filter(|row| row.pending()) {
             row.state = Stage::Cancelled;
             let status = row.message();
@@ -195,6 +358,12 @@ impl Pet {
     }
 
     pub(super) fn action_started(&mut self, clip: usize) {
+        if clip != self.catalog.idle {
+            if self.actions.last_played.len() <= clip {
+                self.actions.last_played.resize(clip + 1, None);
+            }
+            self.actions.last_played[clip] = Some(Instant::now());
+        }
         self.update_action(clip, Stage::Accepted, Stage::Playing, None);
         self.record_library_play(clip);
     }
@@ -204,6 +373,16 @@ impl Pet {
     }
 
     pub(super) fn action_failed(&mut self, clip: usize, error: &str, opening: bool) {
+        if self.actions.held == Some(clip) {
+            self.cancel_wander();
+            self.actions.held = None;
+        }
+        if self.actions.ambient == Some(clip) {
+            self.actions.ambient = None;
+        }
+        if self.actions.press_on_start == Some(clip) {
+            self.actions.press_on_start = None;
+        }
         let from = if opening {
             Stage::Accepted
         } else {
@@ -286,7 +465,11 @@ impl Pet {
         if event != "work_done" {
             return json!({"ok":false,"error":"unknown_event"});
         }
-        let Some(clip) = self.catalog.bindings.work_done else {
+        let clip = match self.store.settings.event_actions.get(event) {
+            Some(id) => self.bound_clip(id),
+            None => self.catalog.bindings.work_done,
+        };
+        let Some(clip) = clip else {
             return json!({"ok":false,"error":"event_unbound"});
         };
         if !self.catalog.actions[clip].enabled() {
@@ -295,14 +478,65 @@ impl Pet {
         if !self.can_play_action() {
             return json!({"ok":false,"error":"default_character_unavailable"});
         }
-        if !self.idle_for_auto()
+        if !self.ready_for_binding(false) {
+            return json!({"ok":false,"error":"character_busy"});
+        }
+        self.action_response(clip)
+    }
+
+    fn bound_clip(&self, id: &str) -> Option<usize> {
+        self.catalog.index_by_id(id).filter(|&i| {
+            let action = &self.catalog.actions[i];
+            action.editable() && !action.options.trigger.is_sleep()
+        })
+    }
+
+    fn ready_for_binding(&self, focus_end: bool) -> bool {
+        if !self.auto_interaction_allowed()
             || self.rest.sleeping()
             || self.actions.sleep.is_some()
             || self.wander.motion_start().is_some()
         {
-            return json!({"ok":false,"error":"character_busy"});
+            return false;
         }
-        self.action_response(clip)
+        let active = self.active.as_ref().and_then(|a| a.clip);
+        (self.pending.is_none() && active == Some(self.catalog.idle))
+            || (focus_end
+                && self
+                    .actions
+                    .focus_can_replace(self.pending.map_or(active, |(_, clip)| clip), self.queued))
+    }
+
+    pub(super) fn play_bound_event(&mut self, event: &str) -> Result<()> {
+        let Some(id) = self.store.settings.event_actions.get(event) else {
+            return Ok(());
+        };
+        if let Some(clip) = self.bound_clip(id) {
+            if self.catalog.actions[clip].enabled() && self.ready_for_binding(event == "focus_end")
+            {
+                self.request_action(clip)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn line_clip(&self, id: &str, now: Instant) -> Option<usize> {
+        self.bound_clip(id).filter(|&i| {
+            self.catalog.actions[i].enabled() && self.actions.cooled_down(&self.catalog, i, now)
+        })
+    }
+
+    pub(super) fn play_ambient_line(&mut self, line: &str) -> Result<()> {
+        let Some(id) = self.store.settings.ambient_actions.get(line) else {
+            return Ok(());
+        };
+        if let Some(clip) = self.line_clip(id, Instant::now()) {
+            if self.ready_for_binding(false) {
+                self.request_action(clip)?;
+                self.actions.ambient = Some(clip);
+            }
+        }
+        Ok(())
     }
 
     fn action_response(&mut self, clip: usize) -> Value {
@@ -312,59 +546,104 @@ impl Pet {
         }
     }
 
-    fn idle_for_auto(&self) -> bool {
+    fn auto_interaction_allowed(&self) -> bool {
         self.can_play_action()
-            && self.pending.is_none()
             && self.drag.is_none()
+            && !self.physics.flying()
             && self.press.is_none()
             && !self.store.settings.follow_mouse
             && !self.focus_pending()
             && !self.recycle.pending()
             && self.drop_count == 0
             && !self.desktop.peek.is_hidden()
+    }
+
+    fn idle_for_auto(&self) -> bool {
+        self.auto_interaction_allowed()
+            && self.pending.is_none()
             && self
                 .active
                 .as_ref()
                 .is_some_and(|active| active.clip == Some(self.catalog.idle))
     }
 
-    fn pick_action(&self, trigger: Trigger, previous: Option<usize>) -> Option<usize> {
-        let candidates = || {
-            self.catalog
-                .actions
-                .iter()
-                .enumerate()
-                .filter(|(_, action)| action.enabled() && action.options.trigger == trigger)
-        };
-        let skip = previous.filter(|&index| candidates().any(|(clip, _)| clip != index));
-        let pool = || candidates().filter(|(clip, _)| Some(*clip) != skip);
-        let total: u64 = pool()
-            .map(|(_, action)| u64::from(action.options.weight))
-            .sum();
-        if total == 0 {
-            return None;
-        }
-        let mut roll = ((crate::sample().1 * total as f64) as u64).min(total - 1);
-        pool().find_map(|(clip, action)| {
-            let weight = u64::from(action.options.weight);
-            if roll < weight {
-                Some(clip)
-            } else {
-                roll -= weight;
-                None
+    pub(super) fn play_impact(&mut self) -> Result<()> {
+        if let Some(clip) = self.catalog.bindings.impact {
+            if self.can_play_action()
+                && self.catalog.actions[clip].enabled()
+                && self.pending.is_none()
+                && self
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.clip == Some(self.catalog.idle))
+            {
+                self.request_action(clip)?;
             }
-        })
+        }
+        Ok(())
     }
 
-    pub(super) fn play_click_action(&mut self) -> Result<bool> {
+    pub(super) fn press_first_frame(&mut self, clip: usize, now: Instant) {
+        if self.actions.press_on_start.take() == Some(clip)
+            && self.store.settings.click_mode == ClickMode::Together
+            && self.drag.is_none()
+        {
+            self.start_press(now);
+        }
+    }
+
+    pub(super) fn interrupt_ambient(&mut self) -> Result<()> {
+        if self.actions.ambient.is_some() {
+            self.clear_action_request();
+            self.select(self.catalog.idle)?;
+        }
+        Ok(())
+    }
+
+    fn choose_auto(&self, trigger: Option<Trigger>, now: Instant) -> Option<usize> {
+        let (group, action, _) = crate::sample();
+        let mut local = SYSTEMTIME::default();
+        if trigger != Some(Trigger::Click) {
+            unsafe { GetLocalTime(&mut local) };
+        }
+        pick_action(
+            &self.catalog,
+            trigger,
+            &self.actions,
+            &self.store.settings.category_weights,
+            now,
+            (group, action),
+            local,
+        )
+    }
+
+    pub(super) fn reset_autonomy(&mut self) {
+        self.actions.activity_since = None;
+    }
+
+    pub(super) fn play_click_action(&mut self, line: Option<&str>) -> Result<bool> {
+        let mode = self.store.settings.click_mode;
+        if mode == ClickMode::Off {
+            return Ok(true);
+        }
         if !self.idle_for_auto() || self.rest.sleeping() || self.actions.sleep.is_some() {
             return Ok(false);
         }
-        let Some(clip) = self.pick_action(Trigger::Click, self.actions.last_click) else {
+        if !click_action_wins(mode, crate::sample().1) {
+            return Ok(false);
+        }
+        let now = Instant::now();
+        let bound = line
+            .and_then(|line| self.store.settings.click_actions.get(line))
+            .and_then(|id| self.line_clip(id, now));
+        let Some(clip) = bound.or_else(|| self.choose_auto(Some(Trigger::Click), now)) else {
             return Ok(false);
         };
-        self.actions.last_click = Some(clip);
+        self.actions.last_auto = Some(clip);
         self.request_action(clip)?;
+        if mode == ClickMode::Together {
+            self.actions.press_on_start = Some(clip);
+        }
         Ok(true)
     }
 
@@ -374,7 +653,8 @@ impl Pet {
 
     pub(super) fn sync_motion_action(&mut self) -> Result<()> {
         let bindings = &self.catalog.bindings;
-        if bindings.drag.is_none() && bindings.wander.is_none() {
+        let walk = self.wander_clip();
+        if bindings.drag.is_none() && walk.is_none() && self.actions.held.is_none() {
             return Ok(());
         }
         let desired = if !self.can_play_action()
@@ -387,7 +667,7 @@ impl Pet {
         } else if let Some(drag) = &self.drag {
             bindings.drag.filter(|_| drag.moved)
         } else {
-            self.wander.motion_start().and(bindings.wander)
+            self.wander.motion_start().and(walk)
         };
         let desired = desired.filter(|&clip| self.catalog.actions[clip].enabled());
         if self.actions.held == desired {
@@ -419,11 +699,50 @@ impl Pet {
     }
 
     pub(super) fn action_tick(&mut self, now: Instant) -> Result<()> {
+        let blocked = self.rest.sleeping()
+            || self.focus_pending()
+            || self.recycle.pending()
+            || self.drop_count != 0
+            || self.drag.is_some()
+            || self.physics.flying()
+            || self.store.settings.follow_mouse
+            || self.desktop.peek.is_hidden();
+        if blocked
+            || self.rest.resting()
+            || self.rest.action_idle
+            || !self.store.settings.autonomy_enabled
+            || !self.can_play_action()
+        {
+            self.reset_autonomy();
+        } else {
+            let since = *self.actions.activity_since.get_or_insert(now);
+            if now.duration_since(since)
+                >= Duration::from_secs(self.store.settings.autonomy_interval_seconds.into())
+                && self.idle_for_auto()
+                && self.wander.motion_start().is_none()
+                && self.actions.sleep.is_none()
+            {
+                self.actions.activity_since = Some(now);
+                if let Some(clip) = self.choose_auto(None, now) {
+                    self.request_action(clip)?;
+                    self.actions.ambient = Some(clip);
+                    self.actions.last_auto = Some(clip);
+                }
+            }
+        }
+        if blocked {
+            self.interrupt_ambient()?;
+        }
         if self.rest.sleeping() {
-            self.actions.idle_at = None;
+            self.actions.idle_since = None;
             if !self.actions.sleep_attempted && self.idle_for_auto() {
                 self.actions.sleep_attempted = true;
-                if let Some(clips) = playable_sleep_clips(&self.catalog) {
+                let chosen = if self.store.settings.random_sleep {
+                    random_sleep_clips(&self.catalog, crate::sample().0)
+                } else {
+                    playable_sleep_clips(&self.catalog)
+                };
+                if let Some(clips) = chosen {
                     self.actions.sleep = Some(clips);
                     self.select(clips[0])?;
                 }
@@ -438,18 +757,23 @@ impl Pet {
             {
                 self.select(self.catalog.idle)?;
             }
-        } else if self.rest.resting() {
+        } else if self.rest.action_idle && self.store.settings.idle_actions_enabled {
             self.actions.sleep_attempted = false;
-            if self.actions.idle_at.is_none_or(|due| now >= due) && self.idle_for_auto() {
-                self.actions.idle_at = Some(now + IDLE_INTERVAL);
-                if let Some(clip) = self.pick_action(Trigger::Idle, self.actions.last_idle) {
-                    self.actions.last_idle = Some(clip);
+            let interval = Duration::from_secs_f64(self.store.settings.idle_interval_seconds);
+            if idle_action_due(self.actions.idle_since, now, interval)
+                && self.idle_for_auto()
+                && self.wander.motion_start().is_none()
+            {
+                self.actions.idle_since = Some(now);
+                if let Some(clip) = self.choose_auto(Some(Trigger::Idle), now) {
+                    self.actions.last_auto = Some(clip);
                     self.request_action(clip)?;
+                    self.actions.ambient = Some(clip);
                 }
             }
         } else {
             self.actions.sleep_attempted = false;
-            self.actions.idle_at = None;
+            self.actions.idle_since = None;
         }
         Ok(())
     }
@@ -508,6 +832,12 @@ impl Pet {
         {
             return self.catalog.idle;
         }
+        if self.store.settings.video_walk
+            && self.actions.held == Some(clip)
+            && self.wander_clip() == Some(clip)
+        {
+            return self.catalog.idle;
+        }
         if [self.catalog.bindings.drag, self.catalog.bindings.wander].contains(&Some(clip)) {
             return if self.held_clip_active(clip) {
                 clip
@@ -551,6 +881,16 @@ impl Pet {
     pub(super) fn finish_clip(&mut self, clip: usize) -> Result<()> {
         self.action_ended(clip);
         let next = self.next_action(clip);
+        if self.actions.ambient == Some(clip) {
+            self.actions.ambient = (next != self.catalog.idle).then_some(next);
+        }
+        if self.actions.held == Some(clip)
+            && self.wander_clip() == Some(clip)
+            && self.store.settings.video_walk
+        {
+            self.end_video_walk(clip);
+            self.actions.held = None;
+        }
         if let Some(successor) = self
             .actions
             .successor
@@ -757,6 +1097,73 @@ mod tests {
     }
 
     #[test]
+    fn random_sleep_draws_only_intact_enabled_sets() {
+        let temp = Temp::new("random-sleep");
+        let mut catalog = Catalog::load(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/motion/actions.json"),
+        )
+        .unwrap();
+        for prefix in ["a", "b"] {
+            write_sleep_group(&temp.0, prefix);
+        }
+        catalog.load_imported(&temp.0).unwrap();
+        let group = |prefix: &str| {
+            ["start", "loop", "end"].map(|part| {
+                catalog
+                    .index_by_id(&format!("imported:{prefix}_{part}"))
+                    .unwrap()
+            })
+        };
+        let [a, b] = ["a", "b"].map(group);
+        let builtin = catalog.bindings.sleep.unwrap();
+        let draws = [0., 0.5, 1.].map(|roll| random_sleep_clips(&catalog, roll).unwrap());
+        for set in [builtin, a, b] {
+            assert!(draws.contains(&set));
+        }
+        catalog.actions[a[1]].options.disabled = true;
+        catalog.actions[builtin[2]].options.disabled = true;
+        assert_eq!(random_sleep_clips(&catalog, 0.), Some(b));
+        catalog.actions[b[0]].options.disabled = true;
+        assert_eq!(random_sleep_clips(&catalog, 1.), None);
+    }
+
+    #[test]
+    fn schedule_checks_both_conditions_for_background_playback_only() {
+        let temp = Temp::new("schedule");
+        let mut row = action("test", "once", None);
+        row["hidden"] = json!(false);
+        let mut catalog = load(&temp, &[row]);
+        let i = catalog.index_by_id("test").unwrap();
+        let options = &mut catalog.actions[i].options;
+        options.trigger = Trigger::ClickIdle;
+        options.autonomous = true;
+        options.period = crate::motion::Period::ALL[1];
+        options.festival = crate::motion::Festival::ALL[1];
+        let pick = |trigger, hour, day| {
+            pick_action(
+                &catalog,
+                trigger,
+                &State::default(),
+                &[1; 6],
+                Instant::now(),
+                (0., 0.),
+                SYSTEMTIME {
+                    wHour: hour,
+                    wMonth: 1,
+                    wDay: day,
+                    ..Default::default()
+                },
+            )
+        };
+        for trigger in [None, Some(Trigger::Idle)] {
+            assert_eq!(pick(trigger, 5, 1), Some(i));
+            assert_eq!(pick(trigger, 9, 1), None);
+            assert_eq!(pick(trigger, 5, 2), None);
+        }
+        assert_eq!(pick(Some(Trigger::Click), 9, 2), Some(i));
+    }
+
+    #[test]
     fn disabled_chain_is_skipped_before_ranking_and_builtin_fallback() {
         let temp = Temp::new("sleep-disabled");
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/motion/actions.json");
@@ -823,6 +1230,229 @@ mod tests {
             picked(&catalog),
             Some(vec!["sleep_in", "sleep_loop", "sleep_out"])
         );
+    }
+
+    fn set_action(catalog: &mut Catalog, id: &str, trigger: Trigger, weight: u16, disabled: bool) {
+        let action = catalog
+            .actions
+            .iter_mut()
+            .find(|action| action.id == id)
+            .unwrap();
+        action.options.trigger = trigger;
+        action.options.weight = weight;
+        action.options.disabled = disabled;
+    }
+
+    #[test]
+    fn focus_end_can_only_replace_the_background_clip_without_a_waiting_request() {
+        let mut state = State::default();
+        assert!(!state.focus_can_replace(None, None));
+        assert!(!state.focus_can_replace(Some(2), None));
+        state.ambient = Some(2);
+        assert!(state.focus_can_replace(Some(2), None));
+        assert!(!state.focus_can_replace(Some(2), Some(3)));
+        assert!(!state.focus_can_replace(Some(3), None));
+    }
+
+    #[test]
+    fn cooldown_expires_at_the_boundary_and_is_per_action() {
+        let temp = Temp::new("line-cooldown");
+        let mut catalog = load(
+            &temp,
+            &[action("wave", "once", None), action("jump", "once", None)],
+        );
+        let mut state = State::default();
+        let now = Instant::now();
+        for action in &mut catalog.actions[1..] {
+            action.options.cooldown_seconds = 15;
+        }
+        state.last_played = vec![None, Some(now)];
+        assert!(!state.cooled_down(&catalog, 1, now + Duration::from_millis(14999)));
+        assert!(state.cooled_down(&catalog, 2, now));
+        assert!(state.cooled_down(&catalog, 1, now + Duration::from_secs(15)));
+        catalog.actions[1].options.cooldown_seconds = 0;
+        assert!(state.cooled_down(&catalog, 1, now));
+    }
+
+    #[test]
+    fn click_modes_split_between_the_action_and_the_legacy_press() {
+        assert!(click_action_wins(ClickMode::Random, 0.));
+        assert!(click_action_wins(ClickMode::Random, 1.));
+        assert!(click_action_wins(ClickMode::Together, 1.));
+        assert!(!click_action_wins(ClickMode::Press, 0.));
+        assert!(click_action_wins(ClickMode::Mixed, 0.499));
+        assert!(!click_action_wins(ClickMode::Mixed, 0.5));
+        assert!(!click_action_wins(ClickMode::Off, 0.));
+    }
+
+    #[test]
+    fn idle_interval_is_recomputed_from_the_last_trigger() {
+        let now = Instant::now();
+        assert!(idle_action_due(None, now, Duration::from_secs(30)));
+        assert!(idle_action_due(
+            Some(now - Duration::from_secs(30)),
+            now,
+            Duration::from_secs(30)
+        ));
+        assert!(!idle_action_due(
+            Some(now - Duration::from_secs(29)),
+            now,
+            Duration::from_secs(30)
+        ));
+        // A shortened interval applies to the time already elapsed since the
+        // last trigger, instead of waiting for the previously scheduled one.
+        assert!(idle_action_due(
+            Some(now - Duration::from_secs(40)),
+            now,
+            Duration::from_secs(30)
+        ));
+        assert!(!idle_action_due(
+            Some(now - Duration::from_secs(40)),
+            now,
+            Duration::from_secs(600)
+        ));
+    }
+
+    #[test]
+    fn picks_dual_actions_for_both_categories_and_skips_immediate_repeats() {
+        let temp = Temp::new("pick-triggers");
+        let mut catalog = load(
+            &temp,
+            &[
+                action("click", "once", None),
+                action("dual", "once", None),
+                action("idle_only", "once", None),
+            ],
+        );
+        set_action(&mut catalog, "click", Trigger::Click, 1, false);
+        set_action(&mut catalog, "dual", Trigger::ClickIdle, 3, false);
+        set_action(&mut catalog, "idle_only", Trigger::Idle, 1, false);
+        let click = catalog.index_by_id("click").unwrap();
+        let dual = catalog.index_by_id("dual").unwrap();
+        let idle = catalog.index_by_id("idle_only").unwrap();
+        let pick_action = |catalog: &Catalog, trigger, previous, roll| {
+            super::pick_action(
+                catalog,
+                Some(trigger),
+                &State {
+                    last_auto: previous,
+                    ..Default::default()
+                },
+                &[1; 6],
+                Instant::now(),
+                (0., roll),
+                SYSTEMTIME::default(),
+            )
+        };
+
+        // Each click/idle category includes its own actions and dual actions.
+        assert_eq!(pick_action(&catalog, Trigger::Click, None, 0.), Some(click));
+        assert_eq!(pick_action(&catalog, Trigger::Idle, None, 0.), Some(dual));
+        assert_eq!(
+            pick_action(&catalog, Trigger::Click, None, 0.749),
+            Some(dual)
+        );
+        assert_eq!(pick_action(&catalog, Trigger::Idle, None, 1.), Some(idle));
+
+        // The previous auto clip is skipped while another candidate remains,
+        // which also stops a dual action repeating across the two categories.
+        assert_eq!(
+            pick_action(&catalog, Trigger::Click, Some(dual), 0.),
+            Some(click)
+        );
+        assert_eq!(
+            pick_action(&catalog, Trigger::Idle, Some(dual), 0.),
+            Some(idle)
+        );
+
+        // A disabled action never enters the pool.
+        set_action(&mut catalog, "click", Trigger::Click, 1, true);
+        assert_eq!(pick_action(&catalog, Trigger::Click, None, 0.), Some(dual));
+
+        // A single remaining candidate may repeat instead of selecting nothing.
+        set_action(&mut catalog, "click", Trigger::Click, 1, false);
+        set_action(&mut catalog, "dual", Trigger::ClickIdle, 1, true);
+        assert_eq!(
+            pick_action(&catalog, Trigger::Click, Some(click), 0.),
+            Some(click)
+        );
+    }
+
+    #[test]
+    fn autonomous_categories_skip_disabled_empty_and_cooling_clips() {
+        let temp = Temp::new("activity");
+        let clips = ["a", "b", "c"].map(|id| {
+            let mut row = action(id, "once", None);
+            row["hidden"] = json!(false);
+            row
+        });
+        let mut catalog = load(&temp, &clips);
+        let now = Instant::now();
+        let mut state = State::default();
+        let [a, b, c] = ["a", "b", "c"].map(|id| catalog.index_by_id(id).unwrap());
+        for i in [a, b, c] {
+            let o = &mut catalog.actions[i].options;
+            o.autonomous = true;
+            o.trigger = Trigger::ClickIdle;
+            o.cooldown_seconds = 30;
+        }
+        catalog.actions[c].options.category = Category::Play;
+        let pick = |catalog: &Catalog, state: &State, roll| {
+            pick_action(
+                catalog,
+                None,
+                state,
+                &[1, 1, 100, 0, 0, 0],
+                now,
+                (roll, 0.),
+                SYSTEMTIME::default(),
+            )
+        };
+        assert_eq!(pick(&catalog, &state, 0.49), Some(a));
+        assert_eq!(pick(&catalog, &state, 0.5), Some(c));
+        assert_eq!(
+            pick_action(
+                &catalog,
+                None,
+                &state,
+                &[0; 6],
+                now,
+                (0., 0.),
+                SYSTEMTIME::default()
+            ),
+            None
+        );
+        state.last_played = vec![Some(now); catalog.actions.len()];
+        for trigger in [None, Some(Trigger::Click), Some(Trigger::Idle)] {
+            assert_eq!(
+                pick_action(
+                    &catalog,
+                    trigger,
+                    &state,
+                    &[1; 6],
+                    now,
+                    (0., 0.),
+                    SYSTEMTIME::default()
+                ),
+                None
+            );
+            assert_eq!(
+                pick_action(
+                    &catalog,
+                    trigger,
+                    &state,
+                    &[1; 6],
+                    now + Duration::from_secs(30),
+                    (0., 0.),
+                    SYSTEMTIME::default()
+                ),
+                Some(a)
+            );
+        }
+        state.last_played[c] = None;
+        assert_eq!(pick(&catalog, &state, 0.), Some(c));
+        catalog.actions[c].options.disabled = true;
+        assert_eq!(pick(&catalog, &state, 0.), None);
     }
 
     #[test]

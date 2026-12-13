@@ -24,12 +24,7 @@ const CACHE_BYTES: usize = 3 * 1024 * 1024;
 const FAILED_PATHS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[repr(usize)]
-pub(super) enum Thumbnail {
-    Wave,
-    Meal,
-    Imported,
-}
+pub(super) struct Thumbnail(usize);
 
 /// What one library row draws and which media file it probes.
 ///
@@ -55,17 +50,34 @@ impl RowArt {
     }
 }
 
-fn bundled_of(action: &Action) -> Option<Thumbnail> {
-    match action.id.as_str() {
-        "wave" => Some(Thumbnail::Wave),
-        "eat_in" => Some(Thumbnail::Meal),
-        _ => None,
-    }
+pub(super) fn bundled_of(action: &Action) -> Option<Thumbnail> {
+    // Horizontal square cells in action-covers.png, independent of catalog order.
+    const IDS: [&str; 18] = [
+        "wave",
+        "eat_in",
+        "eat",
+        "eat_out",
+        "nod",
+        "blink_smile",
+        "daydream",
+        "work_done_wave",
+        "stretch",
+        "look_around",
+        "curtsy",
+        "nap",
+        "march",
+        "happy_jump",
+        "shy",
+        "sleep_in",
+        "sleep_loop",
+        "sleep_out",
+    ];
+    IDS.iter().position(|id| *id == action.id).map(Thumbnail)
 }
 
 pub(super) struct Thumbnails {
-    items: [Bitmap; 3],
-    posters: [Bitmap; 2],
+    glyph: Bitmap,
+    covers: Bitmap,
     cache: RefCell<Cache>,
 }
 
@@ -91,21 +103,14 @@ struct Cache {
 impl Thumbnails {
     pub(super) fn new() -> Result<Self> {
         Ok(Self {
-            items: [
-                load(include_bytes!("../assets/action-wave-thumbnail.png"))?,
-                load(include_bytes!("../assets/action-meal-thumbnail.png"))?,
-                video_glyph()?,
-            ],
-            posters: [
-                load(include_bytes!("../assets/action-wave-poster.png"))?,
-                load(include_bytes!("../assets/action-meal-poster.png"))?,
-            ],
+            glyph: video_glyph()?,
+            covers: load(include_bytes!("../assets/action-covers.png"))?,
             cache: RefCell::default(),
         })
     }
 
     pub(super) fn paint_poster(&self, dc: HDC, rectangle: RECT, kind: Thumbnail) {
-        paint_bitmap(dc, rectangle, &self.posters[kind as usize]);
+        paint_bitmap(dc, rectangle, &self.covers, kind.0 as i32);
     }
 
     /// Mirrors the visible library rows. The owned paths are only rebuilt when
@@ -132,10 +137,10 @@ impl Thumbnails {
     /// starts a decode.
     pub(super) fn paint_row(&self, dc: HDC, rectangle: RECT, index: usize) {
         let cache = self.cache.borrow();
-        let glyph = &self.items[Thumbnail::Imported as usize];
+        let glyph = &self.glyph;
         let bitmap = match cache.rows.get(index) {
             Some(row) => match row.bundled {
-                Some(kind) => &self.items[kind as usize],
+                Some(kind) => return self.paint_poster(dc, rectangle, kind),
                 None => cache
                     .tiles
                     .iter()
@@ -144,13 +149,13 @@ impl Thumbnails {
             },
             None => glyph,
         };
-        paint_bitmap(dc, rectangle, bitmap);
+        paint_bitmap(dc, rectangle, bitmap, 0);
     }
 
     /// Media still missing for the rows currently on screen, one at a time so
     /// scrolling cannot accumulate work. Built-in rows are included so their
     /// duration is probed even though they keep the bundled art.
-    pub(super) fn visible_requests(&self, range: Range<usize>) -> Vec<PathBuf> {
+    pub(super) fn visible_requests(&self, range: Range<usize>, gallery: bool) -> Vec<PathBuf> {
         let mut cache = self.cache.borrow_mut();
         if cache.pending.len() >= PENDING_LIMIT {
             return Vec::new();
@@ -160,14 +165,14 @@ impl Thumbnails {
             let Some(row) = cache.rows.get(index) else {
                 continue;
             };
-            let path = row.path.clone();
-            if cache.tiles.iter().any(|tile| tile.path == path)
-                || cache.pending.iter().any(|kept| *kept == path)
-                || cache.failed.iter().any(|failed| *failed == path)
-                || requests.iter().any(|kept: &PathBuf| *kept == path)
+            if (gallery && row.bundled.is_some())
+                || cache.tiles.iter().any(|tile| tile.path == row.path)
+                || cache.pending.contains(&row.path)
+                || cache.failed.contains(&row.path)
             {
                 continue;
             }
+            let path = row.path.clone();
             cache.pending.push(path.clone());
             requests.push(path);
             if cache.pending.len() >= PENDING_LIMIT {
@@ -308,18 +313,14 @@ fn still_bitmap(canvas: u32, pixels: &[u8]) -> Option<Bitmap> {
     Some(bitmap)
 }
 
-fn paint_bitmap(dc: HDC, rectangle: RECT, bitmap: &Bitmap) {
+fn paint_bitmap(dc: HDC, rectangle: RECT, bitmap: &Bitmap, cell: i32) {
     let available_width = rectangle.right - rectangle.left;
     let available_height = rectangle.bottom - rectangle.top;
     if available_width <= 0 || available_height <= 0 {
         return;
     }
-    let width = available_width
-        .min(available_height * bitmap.width / bitmap.height)
-        .max(1);
-    let height = available_height
-        .min(available_width * bitmap.height / bitmap.width)
-        .max(1);
+    let width = available_width.min(available_height);
+    let height = width;
     let left = rectangle.left + (available_width - width) / 2;
     let top = rectangle.top + (available_height - height) / 2;
     unsafe {
@@ -330,9 +331,9 @@ fn paint_bitmap(dc: HDC, rectangle: RECT, bitmap: &Bitmap) {
             width,
             height,
             bitmap.dc,
+            cell * bitmap.height,
             0,
-            0,
-            bitmap.width,
+            bitmap.height,
             bitmap.height,
             BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,

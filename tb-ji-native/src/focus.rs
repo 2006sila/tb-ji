@@ -527,6 +527,14 @@ impl Pet {
         }
         let timestamp = now_ms();
         if let Some(next) = session.expired(timestamp) {
+            // Entering the decision phase forbids automatic actions, so the end
+            // of a round has to play while that round still owns the pet.
+            let event = if next.state == Phase::Decision {
+                "focus_end"
+            } else {
+                "break_end"
+            };
+            self.play_event_logged(event);
             self.update_focus(next);
             if self.store.settings.focus_notify_windows {
                 let (icon, title, body) = if next.state == Phase::Decision {
@@ -565,6 +573,7 @@ impl Pet {
             return Ok(());
         };
         let minutes = next.remaining(timestamp).div_ceil(60).max(1);
+        self.play_event_logged("focus_reminder");
         self.update_focus(next);
         self.say(
             format!("专注还剩约 {minutes} 分钟，准备收尾吧。"),
@@ -600,14 +609,19 @@ impl Pet {
         ) {
             self.transition_focus(previous, next);
             match id {
-                START | RESUME => {
-                    self.say("专注开始，加油。", now, crate::speech::Priority::Notice)?
+                START => {
+                    self.play_event_logged("focus_start");
+                    self.say("专注开始，加油。", now, crate::speech::Priority::Notice)?;
                 }
-                BREAK => self.say(
-                    "休息开始，放松一下吧。",
-                    now,
-                    crate::speech::Priority::Notice,
-                )?,
+                RESUME => self.say("专注开始，加油。", now, crate::speech::Priority::Notice)?,
+                BREAK => {
+                    self.play_event_logged("break_start");
+                    self.say(
+                        "休息开始，放松一下吧。",
+                        now,
+                        crate::speech::Priority::Notice,
+                    )?;
+                }
                 SNOOZE => self.say("再专注 5 分钟。", now, crate::speech::Priority::Notice)?,
                 _ => {}
             }
@@ -620,6 +634,11 @@ impl Pet {
         if previous.state == Phase::Decision {
             self.dirty = true;
             self.focus_card.destroy();
+            // A recycle result card only stands in for the speech bubble while
+            // the decision owns it; leaving the decision lets the ordinary
+            // bubble show again. A confirmation question and a confirmed batch
+            // still being recycled stay untouched.
+            self.recycle.dismiss_result();
         }
     }
 
@@ -646,6 +665,14 @@ impl Pet {
         self.store.settings.focus_session = session;
         self.dirty = true;
         self.changed();
+    }
+
+    /// Timer and recycle-result actions are side effects of another flow: a
+    /// playback failure is logged and that flow carries on unchanged.
+    pub(super) fn play_event_logged(&mut self, event: &str) {
+        if let Err(error) = self.play_bound_event(event) {
+            eprintln!("动作事件「{event}」播放失败：{error}");
+        }
     }
 
     pub(super) fn focus_pending(&self) -> bool {
@@ -732,6 +759,24 @@ mod tests {
             Some(Session::default())
         );
         assert_eq!(Session::default().apply(START, NOW, false, 25, 5), None);
+    }
+
+    #[test]
+    fn every_way_out_of_the_decision_phase_changes_it() {
+        let decision = Session {
+            state: Phase::Decision,
+            ..Session::default()
+        };
+        for command in [BREAK, SNOOZE, SKIP] {
+            let next = decision.apply(command, NOW, true, 25, 5).unwrap();
+            assert_ne!(
+                next.state,
+                Phase::Decision,
+                "command {command} must exit the decision"
+            );
+        }
+        // Disabling the timer cancels a pending decision as well.
+        assert_eq!(decision.cancel(), Some(Session::default()));
     }
 
     #[test]

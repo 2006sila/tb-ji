@@ -1,8 +1,7 @@
 use std::{path::PathBuf, sync::mpsc, thread};
 
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MessageBoxW, PostMessageW, PostQuitMessage, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO,
-    WM_APP,
+    MessageBoxW, PostMessageW, IDYES, MB_DEFBUTTON2, MB_ICONQUESTION, MB_YESNO, WM_APP,
 };
 
 use crate::{profile_backup, window, Pet};
@@ -114,10 +113,11 @@ impl Pet {
             Ok(Outcome::Inspected(prepared)) => self.confirm_profile_restore(prepared),
             Ok(Outcome::Restored) => {
                 self.profile_restored = true;
-                unsafe { PostQuitMessage(0) };
+                return;
             }
             Err(error) => self.report_profile_job(format!("配置备份操作失败：{error}")),
         }
+        self.refresh_close_hint();
     }
 
     fn confirm_profile_restore(&mut self, prepared: profile_backup::PreparedRestore) {

@@ -72,23 +72,36 @@ impl Pet {
         };
         let operation = picker.operation;
         self.file_picker = None;
-        match picked {
+        let result = match picked {
             Ok(Some(path)) => match operation {
-                Operation::Asset(field) => self.asset_picked(field, path)?,
-                Operation::Pack { export } => self.start_pack_job(path, export),
-                Operation::Profile { export } => self.start_profile_job(path, export),
-                Operation::Diagnostics => self.export_diagnostics(&path),
-            },
-            Ok(None) => {}
-            Err(error) => match operation {
-                Operation::Profile { .. } | Operation::Diagnostics => {
-                    self.system_status = Some(error);
-                    self.refresh_system();
+                Operation::Asset(field) => self.asset_picked(field, path),
+                Operation::Pack { export } => {
+                    self.start_pack_job(path, export);
+                    Ok(())
                 }
-                _ => self.set_media_status(error),
+                Operation::Profile { export } => {
+                    self.start_profile_job(path, export);
+                    Ok(())
+                }
+                Operation::Diagnostics => {
+                    self.export_diagnostics(&path);
+                    Ok(())
+                }
             },
-        }
-        Ok(())
+            Ok(None) => Ok(()),
+            Err(error) => {
+                match operation {
+                    Operation::Profile { .. } | Operation::Diagnostics => {
+                        self.system_status = Some(error);
+                        self.refresh_system();
+                    }
+                    _ => self.set_media_status(error),
+                }
+                Ok(())
+            }
+        };
+        self.refresh_close_hint();
+        result
     }
 }
 

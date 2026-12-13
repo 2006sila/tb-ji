@@ -173,6 +173,7 @@ fn render(
     Frame {
         pixels: buffer,
         canvas,
+        total: None,
         pts,
         duration,
     }

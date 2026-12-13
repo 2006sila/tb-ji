@@ -270,6 +270,13 @@ impl Receiver {
         self.card.result(succeeded, failed, overflow, now);
     }
 
+    /// Leaving the focus decision releases the speech area back to ordinary
+    /// bubbles. Only a result card that stood in for the bubble is dropped; an
+    /// open confirmation question and a confirmed batch still running are kept.
+    pub(super) fn dismiss_result(&mut self) {
+        self.card.dismiss_result();
+    }
+
     /// Card bounds and sprite for the current frame, or nothing while idle.
     pub(super) fn overlay(
         &mut self,
@@ -539,11 +546,17 @@ impl Pet {
         let message = summary(outcome.succeeded, outcome.failed, outcome.overflow);
         // Overflow items were never processed, so they are as reportable as
         // failed ones; success is the only state that earns the plain icon.
-        let icon = if outcome.failed != 0 || outcome.overflow != 0 {
-            NotificationIcon::RecycleWarning
-        } else {
+        let clean = outcome.failed == 0 && outcome.overflow == 0;
+        let icon = if clean {
             NotificationIcon::RecycleDone
+        } else {
+            NotificationIcon::RecycleWarning
         };
+        self.play_event_logged(if clean {
+            "recycle_done"
+        } else {
+            "recycle_warning"
+        });
         match self.tray.notify(icon, TITLE, &message) {
             Ok(()) => eprintln!("已向 Windows 提交回收结果：{message}"),
             Err(error) => eprintln!("{message} 通知提交失败：{error}"),

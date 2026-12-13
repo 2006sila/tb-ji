@@ -12,7 +12,9 @@
       "path": "idle.webm",
       "canvas": [640, 640],
       "foot": [320, 616],
-      "playback": "loop"
+      "playback": "loop",
+      "category": "daily",
+      "autonomous": false
     },
     {
       "id": "wave",
@@ -20,7 +22,9 @@
       "path": "wave.webm",
       "canvas": [640, 640],
       "foot": [320, 616],
-      "playback": "once"
+      "playback": "once",
+      "category": "daily",
+      "autonomous": false
     },
     {
       "id": "eat_in",
@@ -29,7 +33,9 @@
       "canvas": [640, 640],
       "foot": [320, 616],
       "playback": "once",
-      "next": "eat"
+      "next": "eat",
+      "category": "food",
+      "autonomous": false
     },
     {
       "id": "eat",
@@ -39,7 +45,9 @@
       "foot": [320, 616],
       "playback": "once",
       "next": "eat_out",
-      "hidden": true
+      "hidden": true,
+      "category": "food",
+      "autonomous": false
     },
     {
       "id": "eat_out",
@@ -48,7 +56,9 @@
       "canvas": [640, 640],
       "foot": [320, 616],
       "playback": "once",
-      "hidden": true
+      "hidden": true,
+      "category": "food",
+      "autonomous": false
     },
     {
       "id": "nod",
@@ -56,7 +66,9 @@
       "path": "nod.webm",
       "canvas": [640, 640],
       "foot": [320, 616],
-      "playback": "once"
+      "playback": "once",
+      "category": "daily",
+      "autonomous": true
     },
     {
       "id": "blink_smile",
@@ -64,7 +76,9 @@
       "path": "blink_smile.webm",
       "canvas": [640, 640],
       "foot": [320, 616],
-      "playback": "once"
+      "playback": "once",
+      "category": "daily",
+      "autonomous": true
     },
     {
       "id": "daydream",
@@ -72,7 +86,9 @@
       "path": "daydream.webm",
       "canvas": [640, 640],
       "foot": [320, 616],
-      "playback": "once"
+      "playback": "once",
+      "category": "mood",
+      "autonomous": true
     },
     {
       "id": "work_done_wave",
@@ -80,7 +96,9 @@
       "path": "work_done.webm",
       "canvas": [640, 640],
       "foot": [320, 616],
-      "playback": "once"
+      "playback": "once",
+      "category": "work",
+      "autonomous": false
     },
     {
       "id": "stretch",
@@ -88,7 +106,10 @@
       "path": "stretch.webm",
       "canvas": [640, 640],
       "foot": [320, 616],
-      "playback": "once"
+      "playback": "once",
+      "trigger": "idle",
+      "category": "mood",
+      "autonomous": true
     },
     {
       "id": "look_around",
@@ -96,7 +117,10 @@
       "path": "look_around.webm",
       "canvas": [640, 640],
       "foot": [320, 616],
-      "playback": "once"
+      "playback": "once",
+      "trigger": "idle",
+      "category": "play",
+      "autonomous": true
     },
     {
       "id": "curtsy",
@@ -104,7 +128,53 @@
       "path": "curtsy.webm",
       "canvas": [640, 640],
       "foot": [320, 616],
-      "playback": "once"
+      "playback": "once",
+      "category": "daily",
+      "autonomous": false
+    },
+    {
+      "id": "nap",
+      "label": "原地小憩沉眠",
+      "path": "nap.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "trigger": "idle",
+      "category": "mood",
+      "autonomous": true
+    },
+    {
+      "id": "march",
+      "label": "原地轻快踏步",
+      "path": "march.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "trigger": "idle",
+      "category": "play",
+      "autonomous": true
+    },
+    {
+      "id": "happy_jump",
+      "label": "开心跃动",
+      "path": "happy_jump.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "trigger": "click",
+      "category": "play",
+      "autonomous": false
+    },
+    {
+      "id": "shy",
+      "label": "害羞惊讶",
+      "path": "shy.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "trigger": "click",
+      "category": "play",
+      "autonomous": false
     },
     {
       "id": "sleep_in",
@@ -114,6 +184,8 @@
       "foot": [320, 616],
       "playback": "once",
       "hidden": true,
+      "category": "daily",
+      "autonomous": false,
       "previous_video": [
         { "size": 3108854, "sha256": "5eb70dc155b84b316c0146218901e2cd93ad2882256222b3bc39d1c0d2f88a04" },
         { "size": 3158779, "sha256": "88f26072cd92a6275a35750e454aa6f20bcca1b99f5181196e1107c2f3951a2e" }
@@ -127,6 +199,8 @@
       "foot": [320, 616],
       "playback": "loop",
       "hidden": true,
+      "category": "daily",
+      "autonomous": false,
       "previous_video": [
         { "size": 1325398, "sha256": "e7c20c28963a3d881c56058bb3c26c4a36c3f13b3caa61e446c812d468aeed75" }
       ]
@@ -139,6 +213,8 @@
       "foot": [320, 616],
       "playback": "once",
       "hidden": true,
+      "category": "daily",
+      "autonomous": false,
       "previous_video": [
         { "size": 3444583, "sha256": "c7d1992e3162b6544994b2b053f6b6bc290a6ba35568999df56a9bf0f5f1d76a" },
         { "size": 3508261, "sha256": "02c9b6795e7d5feb8847229522fc7e75ea9e00d403fc17f59a95891f89e7ba65" },

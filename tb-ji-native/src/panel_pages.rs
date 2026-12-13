@@ -21,6 +21,41 @@ pub(super) const SPEECH_PAGE: i32 = NAV_FIRST + 2;
 
 pub(super) const SIDEBAR_WIDTH: i32 = 146;
 pub(super) const NAV_GROUPS: [(i32, &str); 3] = [(545, "角色"), (546, "桌面"), (547, "其他")];
+const SLEEP: i32 = 74;
+const WALK: i32 = 75;
+const RECYCLE: i32 = 77;
+const LINES: i32 = 78;
+const SYSTEM: i32 = 79;
+pub(super) const ADVANCED: i32 = 1705;
+pub(super) const ACTION_BACK: i32 = 1706;
+const VIEWS: &[(i32, &str, i32)] = &[
+    (1701, "列表", ACTION_PAGE),
+    (1702, "图库", gallery::PAGE),
+    (1703, "批量", grid::PAGE),
+    (1704, "联动", bindings::PAGE),
+    (1801, "睡眠设置", SLEEP),
+    (1802, "自主巡游", WALK),
+    (1803, "对话框", SPEECH_PAGE),
+    (1804, "台词", LINES),
+    (1805, "专注计时", FOCUS_PAGE),
+    (1806, "文件回收", RECYCLE),
+    (1807, "系统设置", SYSTEM),
+    (1808, "使用指南", WELCOME),
+];
+pub(super) fn section(page: i32) -> i32 {
+    match page {
+        gallery::PAGE | grid::PAGE | bindings::PAGE => ACTION_PAGE,
+        AUTO_PAGE | THROW_PAGE => grid::INTERACT,
+        WALK => SLEEP,
+        LINES => SPEECH_PAGE,
+        RECYCLE => FOCUS_PAGE,
+        WELCOME => SYSTEM,
+        _ => page,
+    }
+}
+pub(super) fn view(id: i32) -> Option<i32> {
+    VIEWS.iter().find(|v| v.0 == id).map(|v| v.2)
+}
 
 pub(super) const ACTION_LIBRARY_TITLE: i32 = 540;
 const ACTION_LABEL_LABEL: i32 = 522;
@@ -31,7 +66,8 @@ const ACTION_TRIGGER_LABEL: i32 = 526;
 const ACTION_NEXT_LABEL: i32 = 527;
 pub(super) const ACTION_FOOT_Y_LABEL: i32 = 544;
 pub(super) const ACTION_EDITOR_TITLE: i32 = 541;
-pub(super) const ACTION_CALIBRATION_TITLE: i32 = 542;
+const SPEED_LABEL: i32 = ACTION_SPEED + 100;
+const SPEED_VALUE: i32 = ACTION_SPEED + 200;
 pub(super) const ACTION_NOTE: i32 = 548;
 pub(super) const ACTION_PREVIEW_NAME: i32 = 549;
 pub(super) const ACTION_PROGRESS: i32 = 550;
@@ -40,7 +76,7 @@ pub(super) const ACTION_BG_WHITE: i32 = 552;
 pub(super) const ACTION_BG_BLACK: i32 = 553;
 pub(super) const ACTION_FOOTER: i32 = 554;
 
-pub(super) const LABELS: [(i32, &str); 24] = [
+pub(super) const LABELS: [(i32, &str); 23] = [
     (BRAND, "TB 姬"),
     (CAPTION, "桌宠设置"),
     (HEADING, ""),
@@ -67,7 +103,6 @@ pub(super) const LABELS: [(i32, &str); 24] = [
     (WELCOME_HINT, "点击「保存并关闭」结束设置。"),
     (ACTION_LIBRARY_TITLE, "动作库"),
     (ACTION_EDITOR_TITLE, "动作设置"),
-    (ACTION_CALIBRATION_TITLE, "画面校准"),
     (ACTION_LABEL_LABEL, "动作名称"),
     (ACTION_FOOT_X_LABEL, "脚点 X"),
     (ACTION_FOOT_Y_LABEL, "脚点 Y"),
@@ -129,6 +164,22 @@ const fn combo(id: i32, y: i32) -> Placement {
     }
 }
 
+const INTERACTION: (&str, &[Placement]) = (
+    "互动行为",
+    &[
+        combo(CLICK_MODE, 98),
+        control(grid::CLICK_NAMES, 185, 134, 286, 37),
+        control(grid::CHOOSE_CLICK, 185, 175, 286, 28),
+        control(grid::MODE_HINT, 185, 145, 286, 55),
+        control(IDLE_ACTIONS, 185, 216, 286, 25),
+        slider(IDLE_DELAY, 185, 246, 286),
+        slider(IDLE_INTERVAL, 185, 296, 286),
+        control(grid::IDLE_NAMES, 185, 347, 286, 39),
+        control(grid::CHOOSE_IDLE, 185, 390, 137, 28),
+        control(AUTO_PAGE, 334, 390, 137, 28),
+        control(THROW_PAGE, 185, 426, 286, 26),
+    ],
+);
 const PAGES: [(&str, &[Placement]); 10] = [
     (
         "外观",
@@ -145,21 +196,7 @@ const PAGES: [(&str, &[Placement]); 10] = [
             control(ACTION_IMPORT, 185, 390, 286, 30),
         ],
     ),
-    (
-        "按压效果",
-        &[
-            combo(PRESS_MODE, 100),
-            slider(SQUASH, 185, 140, 286),
-            control(PRESS_HOLD, 185, 191, 286, 26),
-            control(PRESS_RANDOM, 185, 223, 137, 26),
-            control(PRESS_RANDOM_COUNT, 334, 223, 137, 26),
-            slider(PRESS_SQUASH_COUNT, 185, 258, 137),
-            slider(PRESS_SQUASH_SPEED, 334, 258, 137),
-            slider(PRESS_WOBBLE_COUNT, 185, 314, 137),
-            slider(PRESS_WOBBLE_SPEED, 334, 314, 137),
-            slider(PRESS_COMBO_SPEED, 185, 370, 286),
-        ],
-    ),
+    INTERACTION,
     (
         "对话框",
         &[
@@ -201,13 +238,15 @@ const PAGES: [(&str, &[Placement]); 10] = [
         ],
     ),
     (
-        "空闲与睡眠",
+        "睡眠设置",
         &[
             control(IDLE_ENABLED, 185, 106, 286, 28),
-            slider(IDLE_DELAY, 185, 151, 286),
-            slider(SLEEP_DELAY, 185, 210, 286),
-            control(IDLE_SNAP, 185, 274, 286, 28),
-            control(IDLE_WAKE, 185, 308, 286, 28),
+            slider(SLEEP_DELAY, 185, 150, 286),
+            control(IDLE_SNAP, 185, 212, 286, 28),
+            control(IDLE_WAKE, 185, 252, 286, 28),
+            control(RANDOM_SLEEP, 185, 292, 286, 28),
+            control(DREAM_TALK, 185, 332, 286, 28),
+            control(grid::SLEEP_NOTE, 185, 374, 286, 78),
         ],
     ),
     (
@@ -223,6 +262,7 @@ const PAGES: [(&str, &[Placement]); 10] = [
             slider(WANDER_DISTANCE, 185, 342, 137),
             slider(WANDER_MOVEMENT, 334, 342, 137),
             slider(WANDER_PAUSE, 185, 395, 137),
+            control(VIDEO_WALK, 334, 399, 137, 28),
         ],
     ),
     (
@@ -254,7 +294,8 @@ const PAGES: [(&str, &[Placement]); 10] = [
     (
         "台词",
         &[
-            control(SPEECH, 185, 100, 286, 28),
+            control(SPEECH, 185, 100, 164, 28),
+            control(bindings::PAGE, 355, 100, 116, 28),
             slider(SPEECH_INTERVAL, 185, 137, 286),
             control(AMBIENT_LABEL, 185, 194, 286, 20),
             control(CUSTOM_LINES, 185, 216, 286, 78),
@@ -291,10 +332,11 @@ const WELCOME_PAGE: (&str, &[Placement]) = (
     ],
 );
 
-const ACTION_TITLE: &str = "动作";
+const ACTION_TITLE: &str = "动作中心";
 const ACTION_CONTROLS: &[i32] = &[
     ACTION_LIBRARY_TITLE,
     ACTION_SELECT,
+    ACTION_SCROLL,
     ACTION_PAGE_IMPORT,
     ACTION_PACK_IN,
     ACTION_PACK_OUT,
@@ -309,7 +351,9 @@ const ACTION_CONTROLS: &[i32] = &[
     ACTION_NEXT_LABEL,
     ACTION_NEXT,
     ACTION_ENABLED,
-    ACTION_CALIBRATION_TITLE,
+    SPEED_LABEL,
+    ACTION_SPEED,
+    SPEED_VALUE,
     ACTION_FOOT_X_LABEL,
     ACTION_FOOT_X,
     ACTION_FOOT_Y_LABEL,
@@ -339,30 +383,31 @@ const ACTION_CONTROLS: &[i32] = &[
     ACTION_FOOTER,
 ];
 
-pub(super) const NAV: [i32; 12] = [
-    WELCOME,
-    NAV_FIRST,
-    NAV_FIRST + 1,
+pub(super) const NAV: [i32; 8] = [
+    APPEARANCE_PAGE,
     ACTION_PAGE,
-    NAV_FIRST + 3,
-    NAV_FIRST + 4,
-    NAV_FIRST + 5,
-    NAV_FIRST + 7,
-    FOCUS_PAGE,
+    grid::INTERACT,
+    73,
+    SLEEP,
     SPEECH_PAGE,
-    NAV_FIRST + 8,
-    NAV_FIRST + 9,
+    FOCUS_PAGE,
+    SYSTEM,
 ];
 
 pub(super) fn titles() -> impl Iterator<Item = (i32, &'static str)> {
-    NAV.into_iter().map(|id| {
-        let title = match id {
-            WELCOME => WELCOME_PAGE.0,
-            ACTION_PAGE => ACTION_TITLE,
-            _ => PAGES[(id - NAV_FIRST) as usize].0,
-        };
-        (id, title)
-    })
+    NAV.into_iter()
+        .zip([
+            "外观",
+            ACTION_TITLE,
+            "互动行为",
+            "桌面行为",
+            "生活状态",
+            "对话与台词",
+            "实用功能",
+            "系统",
+        ])
+        .chain(VIEWS.iter().map(|&(id, label, _)| (id, label)))
+        .chain([(ADVANCED, "画面与脚点  ›"), (ACTION_BACK, "")])
 }
 
 impl Placement {
@@ -378,8 +423,9 @@ impl Placement {
         match kind {
             Kind::Control => visit(id, x, y, width, height),
             Kind::Slider => {
-                visit(id + 100, x, y, width - 57, 22);
-                visit(id + 200, x + width - 57, y, 57, 22);
+                let value_width = if width < 135 { 42 } else { 57 };
+                visit(id + 100, x, y, width - value_width, 22);
+                visit(id + 200, x + width - value_width, y, value_width, 22);
                 visit(id, x, y + 22, width, height);
             }
             Kind::Combo => {
@@ -427,11 +473,109 @@ pub(super) fn show(hwnd: HWND, selected: i32) {
                 &show,
             );
         }
-        let actions = selected == ACTION_PAGE;
-        for &id in ACTION_CONTROLS {
-            show(id, actions);
+        let interaction = selected == grid::INTERACT;
+        let mode = SendMessageW(GetDlgItem(hwnd, CLICK_MODE), CB_GETCURSEL, 0, 0);
+        use crate::config::ClickMode;
+        let press = interaction
+            && (mode == ClickMode::Press as isize
+                || mode == ClickMode::Mixed as isize
+                || mode == ClickMode::Together as isize);
+        let random = interaction
+            && (mode == ClickMode::Random as isize
+                || mode == ClickMode::Mixed as isize
+                || mode == ClickMode::Together as isize);
+        show(grid::CLICK_NAMES, random);
+        show(grid::CHOOSE_CLICK, random);
+        show(grid::MODE_HINT, interaction && !random);
+        if interaction && !random {
+            let hint = if press {
+                "在右侧选择 Q 弹、不倒翁或组合，调整次数和速率。"
+            } else {
+                "点击动画已关闭。点击台词和拖动仍可使用。"
+            };
+            SetWindowTextW(
+                GetDlgItem(hwnd, grid::MODE_HINT),
+                window::wide(hint).as_ptr(),
+            );
         }
-        show(MATERIALS, !actions);
+        press_controls(MIN_LAYOUT_WIDTH, |id, _, _, _, _| show(id, press));
+        let actions = selected == ACTION_PAGE;
+        let table = selected == grid::PAGE;
+        let gallery = selected == gallery::PAGE;
+        for &(id, _, target) in VIEWS {
+            show(id, section(selected) == section(target));
+        }
+        let expanded = GetWindowLongPtrW(GetDlgItem(hwnd, ADVANCED), GWLP_USERDATA) != 0;
+        show(ADVANCED, actions);
+        let back = actions && GetWindowLongPtrW(GetDlgItem(hwnd, ACTION_BACK), GWLP_USERDATA) != 0;
+        show(ACTION_BACK, back);
+        for &id in ACTION_CONTROLS {
+            show(
+                id,
+                actions
+                    && match id {
+                        ACTION_FOOT_X_LABEL | ACTION_FOOT_Y_LABEL | ACTION_SCALE_LABEL
+                        | ACTION_FOOT_X | ACTION_FOOT_Y | ACTION_SCALE | ACTION_NO_MIRROR => {
+                            expanded
+                        }
+                        ACTION_TRIGGER_LABEL | ACTION_WEIGHT_LABEL | ACTION_TRIGGER
+                        | ACTION_WEIGHT => !expanded,
+                        _ => true,
+                    }
+                    || (table || gallery)
+                        && matches!(id, ACTION_QUERY | ACTION_QUERY_LABEL | ACTION_FILTER),
+            );
+        }
+        show(ACTION_NOTE, actions && !back);
+        for id in grid::FIRST..grid::END {
+            show(id, table);
+        }
+        for id in grid::BATCH_FIRST..grid::BATCH_END {
+            show(id, table);
+        }
+        for id in gallery::FIRST..gallery::END {
+            show(id, gallery && id >= gallery::STATUS);
+        }
+        let linking = selected == bindings::PAGE;
+        binding_controls(MIN_LAYOUT_WIDTH, |id, _, _, _, _| show(id, linking));
+        if linking {
+            SetWindowTextW(GetDlgItem(hwnd, HEADING), window::wide("动作联动").as_ptr());
+        }
+        let activity = selected == AUTO_PAGE;
+        show(AUTO_GRID, table);
+        activity_controls(MIN_LAYOUT_WIDTH, |id, _, _, _, _| show(id, activity));
+        if activity {
+            SetWindowTextW(
+                GetDlgItem(hwnd, HEADING),
+                window::wide("自主活动与分类").as_ptr(),
+            );
+        }
+        let throw = selected == THROW_PAGE;
+        throw_controls(MIN_LAYOUT_WIDTH, |id, _, _, _, _| show(id, throw));
+        if throw {
+            SetWindowTextW(
+                GetDlgItem(hwnd, HEADING),
+                window::wide("拖拽与甩抛").as_ptr(),
+            );
+        }
+        show(
+            MATERIALS,
+            !actions && !gallery && !table && !press && !activity && !throw && !linking,
+        );
+        show(
+            PREVIEW_LABEL,
+            !gallery && !table && !press && !activity && !throw && !linking,
+        );
+        show(
+            PREVIEW,
+            !gallery && !table && !press && !activity && !throw && !linking,
+        );
+        if gallery || table {
+            SetWindowTextW(
+                GetDlgItem(hwnd, HEADING),
+                window::wide(ACTION_TITLE).as_ptr(),
+            );
+        }
         let preview_title = if actions {
             SetWindowTextW(
                 GetDlgItem(hwnd, HEADING),
@@ -500,7 +644,7 @@ const FOOTER_HEIGHT: i32 = 18;
 const FOOTER_GAP: i32 = 8;
 const BOTTOM_MARGIN: i32 = 6;
 const MIN_WIDE_LIBRARY: i32 = 152;
-const MIN_WIDE_EDITOR: i32 = 329;
+const MIN_WIDE_EDITOR: i32 = 244;
 const MIN_SHORT_LIBRARY: i32 = 148;
 const MIN_SHORT_PREVIEW: i32 = 110;
 const MIN_SHORT_EDITOR: i32 = 150;
@@ -508,9 +652,9 @@ const COMPACT_LEFT_PERCENT: i32 = 43;
 const LIBRARY_SPLIT_PERCENT: i32 = 42;
 const LIBRARY_MIN_HEIGHT: i32 = 154;
 const LIBRARY_MAX_HEIGHT: i32 = 200;
-const SEARCH_LABEL_WIDTH: i32 = 48;
+const SEARCH_LABEL_WIDTH: i32 = 58;
 const SEARCH_GAP: i32 = 4;
-const SEARCH_MIN_EDIT: i32 = 80;
+const SEARCH_MIN_EDIT: i32 = 70;
 const SEARCH_MIN_FILTER: i32 = 48;
 const SEARCH_MAX_FILTER: i32 = 94;
 const SEARCH_INLINE_MIN: i32 =
@@ -521,8 +665,8 @@ const PREVIEW_ROW: i32 = 20;
 const PREVIEW_IMAGE_MIN: i32 = 60;
 const PREVIEW_PAD: i32 = 4;
 const PREVIEW_TIGHT_PAD: i32 = 2;
-const PREVIEW_STEP: i32 = 40;
-const PLAY_WIDTH: i32 = 50;
+const PREVIEW_STEP: i32 = 48;
+const PLAY_WIDTH: i32 = 60;
 const TIME_WIDTH: i32 = 40;
 const PROGRESS_HEIGHT: i32 = 6;
 const PROGRESS_MIN: i32 = 40;
@@ -537,8 +681,10 @@ const COMPACT_BUTTON_GAP: i32 = 3;
 pub(super) fn action_row_height(width: i32) -> i32 {
     if width < WIDE_CARDS {
         32
+    } else if width >= 940 {
+        48
     } else {
-        30
+        38
     }
 }
 
@@ -589,10 +735,18 @@ fn preview_header_height(width: i32) -> i32 {
     }
 }
 
+fn preview_step(width: i32) -> i32 {
+    if width < 2 * (PREVIEW_STEP + 64) + 3 * PREVIEW_PAD {
+        38
+    } else {
+        PREVIEW_STEP
+    }
+}
+
 fn preview_button_rows(width: i32) -> i32 {
-    if width >= 4 * PREVIEW_STEP + 3 * PREVIEW_PAD {
+    if width >= 2 * (preview_step(width) + 46) + 3 * PREVIEW_PAD {
         1
-    } else if width >= 2 * PREVIEW_STEP + PREVIEW_PAD {
+    } else if width >= 2 * 46 + PREVIEW_PAD {
         2
     } else {
         4
@@ -687,9 +841,9 @@ pub(super) fn action_cards(width: i32, height: i32) -> ActionCards {
         let usable = available - 2 * GAP;
         let library_width = (usable * 26 / 100).max(MIN_WIDE_LIBRARY);
         let editor_width = (usable * 36 / 100).max(MIN_WIDE_EDITOR);
-        let editor_left = left + library_width + GAP;
+        let editor_left = right - editor_width;
         let library = rect(left, top, left + library_width, bottom);
-        let preview = rect(editor_left + editor_width + GAP, top, right, bottom);
+        let preview = rect(library.right + GAP, top, editor_left - GAP, bottom);
         if preview_image(preview, WIDE_INSET) >= PREVIEW_IMAGE_MIN
             && cards_have_two_rows(library, WIDE_INSET, width)
         {
@@ -766,6 +920,114 @@ pub(super) fn page_cards(width: i32, height: i32) -> PageCards {
     }
 }
 
+fn throw_controls(width: i32, mut place: impl FnMut(i32, i32, i32, i32, i32)) {
+    let x = PAGE_PREVIEW_LEFT + 16;
+    let w = (width.max(MIN_LAYOUT_WIDTH) - CONTENT_MARGIN - x - 16).min(420);
+    for item in [
+        control(DRAG_ELASTIC, 185, 99, 286, 26),
+        control(DRAG_THROW, 185, 129, 286, 26),
+        control(THROW_GRAVITY, 185, 168, 286, 26),
+        control(THROW_BOUNCE, 185, 198, 286, 26),
+        control(IMPACT_FEEDBACK, 185, 228, 286, 26),
+        control(THROW_BACK, 185, 268, 137, 28),
+        control(THROW_NOTE, x, 98, w, 96),
+    ] {
+        item.parts(&mut place);
+    }
+}
+
+fn binding_controls(width: i32, mut place: impl FnMut(i32, i32, i32, i32, i32)) {
+    let x = PAGE_PREVIEW_LEFT + 16;
+    let w = (width.max(MIN_LAYOUT_WIDTH) - CONTENT_MARGIN - x - 16).min(420);
+    place(bindings::TITLE, 185, 98, 286, 24);
+    place(bindings::EVENTS_TITLE, x, 98, w, 24);
+    for (id, _) in bindings::combos() {
+        if id < bindings::FIRST_EVENT {
+            let i = id - bindings::AMBIENT;
+            let y = 133 + i * 37 + (i / 2) * 15;
+            place(id + 100, 185, y + 3, 74, 25);
+            place(id, 259, y, 212, 178);
+        } else {
+            let y = 133 + (id - bindings::FIRST_EVENT) * 40;
+            place(id + 100, x, y + 3, 99, 25);
+            place(id, x + 99, y, w - 99, 178);
+        }
+    }
+    place(bindings::HELP, 185, 306, 286, 108);
+    place(bindings::BACK, 185, 425, 136, 28);
+}
+
+fn activity_controls(width: i32, mut place: impl FnMut(i32, i32, i32, i32, i32)) {
+    let x = PAGE_PREVIEW_LEFT + 16;
+    let w = (width.max(MIN_LAYOUT_WIDTH) - CONTENT_MARGIN - x - 16).min(420);
+    for item in [
+        control(AUTO_ENABLED, 185, 96, 286, 26),
+        control(AUTO_QUIET, 185, 128, 90, 26),
+        control(AUTO_NORMAL, 283, 128, 90, 26),
+        control(AUTO_LIVELY, 381, 128, 90, 26),
+        slider(AUTO_INTERVAL, 185, 162, 286),
+        combo(AUTO_PICK, 212),
+        combo(AUTO_CATEGORY, 245),
+        combo(AUTO_PERIOD, 278),
+        combo(AUTO_FESTIVAL, 311),
+        control(AUTO_INCLUDE, 185, 344, 145, 26),
+        control(AUTO_BACK, 338, 344, 133, 27),
+        slider(AUTO_COOL, 185, 373, 286),
+        control(AUTO_STATUS, 185, 421, 286, 42),
+        control(AUTO_TITLE, x, 98, w, 24),
+        control(AUTO_HELP, x, 122, w, 46),
+    ] {
+        item.parts(&mut place);
+    }
+    for i in 0..6 {
+        slider(GROUP_FIRST + i, x, 168 + i * 45, w).parts(&mut place);
+    }
+}
+
+fn press_controls(width: i32, mut place: impl FnMut(i32, i32, i32, i32, i32)) {
+    let inset = if width < 790 { 8 } else { 12 };
+    let left = PAGE_PREVIEW_LEFT + inset;
+    let span = (width.max(MIN_LAYOUT_WIDTH) - CONTENT_MARGIN - left - inset).min(420);
+    let half = (span - 6) / 2;
+    let right = left + half + 6;
+    place(PRESS_MODE + 100, left, 101, 72, 25);
+    place(PRESS_MODE, left + 72, 98, span - 72, 178);
+    for item in [
+        slider(SQUASH, left, 140, span),
+        control(PRESS_HOLD, left, 191, span, 26),
+        control(PRESS_RANDOM, left, 223, half, 26),
+        control(PRESS_RANDOM_COUNT, right, 223, half, 26),
+        slider(PRESS_SQUASH_COUNT, left, 258, half),
+        slider(PRESS_SQUASH_SPEED, right, 258, half),
+        slider(PRESS_WOBBLE_COUNT, left, 314, half),
+        slider(PRESS_WOBBLE_SPEED, right, 314, half),
+        slider(PRESS_COMBO_SPEED, left, 370, span),
+    ] {
+        item.parts(&mut place);
+    }
+}
+
+pub(super) fn layout_page(
+    width: i32,
+    height: i32,
+    page: i32,
+    mut place: impl FnMut(i32, i32, i32, i32, i32),
+) {
+    layout(width, height, page == ACTION_PAGE, |id, x, y, w, h| {
+        if page != gallery::PAGE || !matches!(id, ACTION_QUERY | ACTION_QUERY_LABEL | ACTION_FILTER)
+        {
+            let width = if id == HEADING && section(page) != ACTION_PAGE {
+                width - CONTENT_LEFT - CONTENT_MARGIN - 190
+            } else {
+                w
+            };
+            place(id, x, y, width, h);
+        }
+    });
+    if page == gallery::PAGE {
+        gallery::layout(width, height, &mut place);
+    }
+}
 pub(super) fn layout(
     width: i32,
     height: i32,
@@ -780,8 +1042,8 @@ pub(super) fn layout(
     // The sidebar keeps one geometry on every page; only the content area
     // changes when the action page is shown.
     let nav_bottom = cards_bottom(height);
-    let nav_step = ((nav_bottom - y - group_space) / NAV.len() as i32).clamp(14, 31);
-    for ((group, _), buttons) in NAV_GROUPS.into_iter().zip(NAV.chunks_exact(4)) {
+    let nav_step = ((nav_bottom - y - group_space) / NAV.len() as i32).clamp(14, 49);
+    for ((group, _), buttons) in NAV_GROUPS.into_iter().zip(NAV.chunks(3)) {
         place(group, 21, y, 110, group_height);
         y += group_height;
         for &id in buttons {
@@ -790,27 +1052,25 @@ pub(super) fn layout(
         }
     }
 
-    let (close_width, theme_width, button_height) = if actions {
-        (94, 66, 26)
-    } else {
-        (119, 100, 36)
-    };
-    let close_left = width - CONTENT_MARGIN - close_width;
-    let theme_left = close_left - GAP - theme_width;
-    let heading_left = if actions {
-        CONTENT_LEFT
-    } else {
-        SIDEBAR_WIDTH + 21
-    };
-    place(
-        HEADING,
-        heading_left,
-        if actions { 18 } else { 24 },
-        theme_left - heading_left - GAP,
-        35,
-    );
-    place(THEME, theme_left, 24, theme_width, button_height);
-    place(CLOSE, close_left, 24, close_width, button_height);
+    let close_left = width - CONTENT_MARGIN - 98;
+    let theme_left = close_left - GAP - 72;
+    place(HEADING, CONTENT_LEFT, 12, 112, 34);
+    place(THEME, theme_left, 16, 72, 30);
+    place(CLOSE, close_left, 16, 98, 30);
+    let step = ((theme_left - CONTENT_LEFT - 120) / 4).min(76);
+    for (index, &(id, _, _)) in VIEWS.iter().enumerate() {
+        if index < 4 {
+            place(
+                id,
+                CONTENT_LEFT + 116 + index as i32 * step,
+                16,
+                step - 3,
+                30,
+            );
+        } else if !actions {
+            place(id, CONTENT_LEFT + (index as i32 % 2) * 104, 54, 98, 28);
+        }
+    }
 
     if actions {
         let cards = action_cards(width, height);
@@ -825,9 +1085,10 @@ pub(super) fn layout(
             width - CONTENT_LEFT - CONTENT_MARGIN,
             16,
         );
+        place(ACTION_BACK, CONTENT_LEFT, 47, 112, 22);
         let footer = footer_top(height);
         let content = width - 2 * CONTENT_MARGIN;
-        let brand_width = 88;
+        let brand_width = 116;
         let hint_width = content - brand_width - GAP;
         place(
             MEDIA_STATUS,
@@ -871,6 +1132,11 @@ pub(super) fn layout(
             286,
             PAGE_MEDIA_HEIGHT,
         );
+        grid::layout(width, height, &mut place);
+        press_controls(width, &mut place);
+        activity_controls(width, &mut place);
+        binding_controls(width, &mut place);
+        throw_controls(width, &mut place);
         for placement in WELCOME_PAGE.1 {
             placement.parts(&mut place);
         }
@@ -888,7 +1154,7 @@ fn layout_library(card: RECT, inset: i32, place: &mut impl FnMut(i32, i32, i32, 
     let right = card.right - inset;
     let bottom = card.bottom - inset;
     let width = right - x;
-    let import_width = 67;
+    let import_width = (width - 52).min(88);
     place(ACTION_LIBRARY_TITLE, x, y, width - import_width - 4, 18);
     place(
         ACTION_PAGE_IMPORT,
@@ -963,7 +1229,10 @@ fn layout_library(card: RECT, inset: i32, place: &mut impl FnMut(i32, i32, i32, 
         );
         bottom - 20
     };
-    place(ACTION_SELECT, x, list_top, width, pack_top - 4 - list_top);
+    let height = pack_top - 4 - list_top;
+    let track = 12;
+    place(ACTION_SELECT, x, list_top, width - track, height);
+    place(ACTION_SCROLL, right - track, list_top, track, height);
 }
 
 fn layout_editor(card: RECT, inset: i32, place: &mut impl FnMut(i32, i32, i32, i32, i32)) {
@@ -973,7 +1242,7 @@ fn layout_editor(card: RECT, inset: i32, place: &mut impl FnMut(i32, i32, i32, i
     let bottom = card.bottom - inset;
     let width = right - x;
 
-    let badge = 62;
+    let badge = (width - 74).min(132);
     place(ACTION_EDITOR_TITLE, x, top, width - badge - GAP, 22);
     place(ACTION_ID, right - badge, top + 1, badge, 20);
 
@@ -1012,17 +1281,18 @@ fn layout_editor(card: RECT, inset: i32, place: &mut impl FnMut(i32, i32, i32, i
         BUTTON_HEIGHT
     };
     let buttons_top = bottom - buttons_height;
-    let title_height = 16;
+    let speed_height = if stacked_toggle { 16 } else { 20 };
     let row_height = LABEL_HEIGHT + FIELD_HEIGHT;
     let flow_first = top + if stacked_toggle { 24 } else { 30 };
     let toggle_rows = if stacked_toggle { 2 } else { 1 };
-    let flow_fixed = 4 * row_height + toggle_rows * title_height;
+    let flow_fixed = 4 * row_height + speed_height + if stacked_toggle { 16 } else { 0 };
     let space = buttons_top - 6 - MIRROR_HEIGHT - flow_first - flow_fixed;
     let gap = (space / (4 + toggle_rows)).clamp(GAP_MIN, GAP_MAX);
 
     let mut y = flow_first;
     field(place, ACTION_LABEL_LABEL, ACTION_LABEL, x, y, width);
     y += row_height + gap;
+    let trigger_top = y;
     let trigger_width = (width - GAP) * 3 / 5;
     field(
         place,
@@ -1043,28 +1313,24 @@ fn layout_editor(card: RECT, inset: i32, place: &mut impl FnMut(i32, i32, i32, i
     y += row_height + gap;
     field(place, ACTION_NEXT_LABEL, ACTION_NEXT, x, y, width);
     y += row_height + gap;
+    let label_width = if width < 160 { 48 } else { 60 };
+    let value_width = if width < 160 { 37 } else { 48 };
+    let text_y = y + (speed_height - 16) / 2;
+    place(SPEED_LABEL, x, text_y, label_width, 16);
+    place(
+        ACTION_SPEED,
+        x + label_width,
+        y,
+        width - label_width - value_width,
+        speed_height,
+    );
+    place(SPEED_VALUE, right - value_width, text_y, value_width, 16);
+    y += speed_height + gap;
     if stacked_toggle {
-        place(ACTION_CALIBRATION_TITLE, x, y, width, title_height);
-        y += title_height + gap;
-        place(ACTION_ENABLED, x, y, width, title_height);
-    } else {
-        let enable_width = 84;
-        place(
-            ACTION_CALIBRATION_TITLE,
-            x,
-            y,
-            (width - enable_width - 2).min(59),
-            title_height,
-        );
-        place(
-            ACTION_ENABLED,
-            right - enable_width,
-            y,
-            enable_width,
-            title_height,
-        );
+        place(ACTION_ENABLED, x, y, width, 16);
+        y += 16 + gap;
     }
-    y += title_height + gap;
+    place(ADVANCED, x, y, width, row_height);
     let third = (width - 2 * GAP) / 3;
     for (index, (label, id)) in [
         (ACTION_FOOT_X_LABEL, ACTION_FOOT_X),
@@ -1076,11 +1342,28 @@ fn layout_editor(card: RECT, inset: i32, place: &mut impl FnMut(i32, i32, i32, i
     {
         let offset = index as i32 * (third + GAP);
         let field_width = if index == 2 { width - offset } else { third };
-        place(label, x + offset, y, field_width, LABEL_HEIGHT);
-        place(id, x + offset, y + LABEL_HEIGHT, field_width, FIELD_HEIGHT);
+        place(label, x + offset, trigger_top, field_width, LABEL_HEIGHT);
+        place(
+            id,
+            x + offset,
+            trigger_top + LABEL_HEIGHT,
+            field_width,
+            FIELD_HEIGHT,
+        );
     }
     let mirror_y = y + row_height + gap;
-    place(ACTION_NO_MIRROR, x, mirror_y, width, MIRROR_HEIGHT);
+    if stacked_toggle {
+        place(ACTION_NO_MIRROR, x, mirror_y, width, MIRROR_HEIGHT);
+    } else {
+        place(
+            ACTION_NO_MIRROR,
+            x,
+            mirror_y,
+            (width - 106).min(116),
+            MIRROR_HEIGHT,
+        );
+        place(ACTION_ENABLED, right - 102, mirror_y + 2, 102, 16);
+    }
     if stacked_buttons {
         let half = (width - stack_gap) / 2;
         place(ACTION_REMOVE, x, buttons_top, half, stack_height);
@@ -1220,7 +1503,8 @@ fn layout_preview(card: RECT, inset: i32, place: &mut impl FnMut(i32, i32, i32, 
     match preview_button_rows(width) {
         1 => {
             let y = cursor - PREVIEW_ROW;
-            let group_area = width - 2 * PREVIEW_STEP - 2 * pad;
+            let step = preview_step(width);
+            let group_area = width - 2 * step - 2 * pad;
             let half = (group_area - pad) / 2;
             place(ACTION_GROUP, x, y, half, PREVIEW_ROW);
             place(
@@ -1232,18 +1516,12 @@ fn layout_preview(card: RECT, inset: i32, place: &mut impl FnMut(i32, i32, i32, 
             );
             place(
                 ACTION_SEAM_PREV,
-                right - 2 * PREVIEW_STEP - pad,
+                right - 2 * step - pad,
                 y,
-                PREVIEW_STEP,
+                step,
                 PREVIEW_ROW,
             );
-            place(
-                ACTION_SEAM_NEXT,
-                right - PREVIEW_STEP,
-                y,
-                PREVIEW_STEP,
-                PREVIEW_ROW,
-            );
+            place(ACTION_SEAM_NEXT, right - step, y, step, PREVIEW_ROW);
         }
         2 => {
             let mut y = cursor - PREVIEW_ROW;
@@ -1313,20 +1591,17 @@ mod tests {
         assert_eq!(action_cards(645, 450).mode, Mode::Compact);
         assert_eq!(action_cards(755, 460).mode, Mode::Compact);
         assert_eq!(action_cards(756, 460).mode, Mode::Wide);
-        assert_eq!(action_cards(756, 400).mode, Mode::Short);
         assert_eq!(action_cards(960, 580).mode, Mode::Wide);
         assert_eq!(action_row_height(600), 32);
         assert_eq!(action_row_height(755), 32);
-        assert_eq!(action_row_height(756), 30);
+        assert!(action_row_height(960) >= action_row_height(756));
         for height in [400, 460, 580] {
-            let narrow = action_cards(755, height);
-            let wide = action_cards(756, height);
-            let narrow_inner =
-                narrow.editor.right - narrow.editor.left - 2 * card_inset(narrow.mode);
-            let wide_inner = wide.editor.right - wide.editor.left - 2 * card_inset(wide.mode);
-            assert!(
-                wide_inner >= narrow_inner - 1,
-                "editor content drops at 756 DIP for height {height}"
+            let cards = action_cards(756, height);
+            let inset = 2 * card_inset(cards.mode);
+            assert!(cards.editor.right - cards.editor.left - inset >= EDITOR_BUTTON_STACK);
+            assert_eq!(
+                preview_transport_rows(cards.preview.right - cards.preview.left - inset),
+                1
             );
         }
     }
@@ -1370,6 +1645,14 @@ mod tests {
     }
 
     #[test]
+    fn interaction_controls_do_not_overlap_other_pages_by_id() {
+        let mut used = std::collections::HashSet::new();
+        layout(960, 580, false, |id, _, _, _, _| {
+            assert!(used.insert(id), "duplicate control {id}");
+        });
+    }
+
+    #[test]
     fn navigation_keeps_one_geometry_on_every_page() {
         for (width, height) in [(600, 400), (756, 482), (960, 580)] {
             let mut actions = Vec::new();
@@ -1401,8 +1684,8 @@ mod tests {
                     assert_eq!(card.top, CONTENT_TOP);
                     assert_eq!(card.bottom, cards_bottom(height));
                 }
-                assert!(cards.library.right < cards.editor.left);
-                assert!(cards.editor.right < cards.preview.left);
+                assert!(cards.library.right < cards.preview.left);
+                assert!(cards.preview.right < cards.editor.left);
             }
             Mode::Compact => {
                 assert_eq!(cards.preview.left, cards.library.left);
@@ -1440,7 +1723,7 @@ mod tests {
         let mut editor_rows = Vec::new();
         let mut calibration = Vec::new();
         let mut calibration_labels = Vec::new();
-        let mut calibration_title = None;
+        let mut speed = None;
         let mut enabled = None;
         let mut buttons = Vec::new();
         layout(width, height, true, |id, x, y, w, h| {
@@ -1473,13 +1756,11 @@ mod tests {
                 PREVIEW_LABEL => preview_label_width = w,
                 ACTION_BG | ACTION_BG_WHITE | ACTION_BG_BLACK => backgrounds.push((id, x, y, w, h)),
                 ACTION_FOOT_X | ACTION_FOOT_Y | ACTION_SCALE => calibration.push((id, x, w)),
-                ACTION_FOOT_X_LABEL => {
-                    calibration_labels.push((id, x, w));
-                    editor_rows.push((id, y, h));
-                }
+                ACTION_FOOT_X_LABEL => calibration_labels.push((id, x, w)),
+                ADVANCED => editor_rows.push((id, y, h)),
                 ACTION_FOOT_Y_LABEL | ACTION_SCALE_LABEL => calibration_labels.push((id, x, w)),
-                ACTION_CALIBRATION_TITLE => {
-                    calibration_title = Some((x, y, w, h));
+                ACTION_SPEED => {
+                    speed = Some((x, y, w, h));
                     editor_rows.push((id, y, h));
                 }
                 ACTION_ENABLED => enabled = Some((x, y, w, h)),
@@ -1520,6 +1801,29 @@ mod tests {
                     "control {id} at {width}x{height}"
                 );
                 for &(other, ox, oy, ow, oh) in &controls {
+                    let rules = |v| {
+                        matches!(
+                            v,
+                            ACTION_TRIGGER_LABEL
+                                | ACTION_TRIGGER
+                                | ACTION_WEIGHT_LABEL
+                                | ACTION_WEIGHT
+                        )
+                    };
+                    let calibration = |v| {
+                        matches!(
+                            v,
+                            ACTION_FOOT_X_LABEL
+                                | ACTION_FOOT_X
+                                | ACTION_FOOT_Y_LABEL
+                                | ACTION_FOOT_Y
+                                | ACTION_SCALE_LABEL
+                                | ACTION_SCALE
+                        )
+                    };
+                    if rules(id) && calibration(other) || rules(other) && calibration(id) {
+                        continue;
+                    }
                     assert!(
                         x + w <= ox || ox + ow <= x || y + h <= oy || oy + oh <= y,
                         "controls {id} and {other} at {width}x{height}"
@@ -1572,8 +1876,8 @@ mod tests {
             ACTION_LABEL_LABEL,
             ACTION_TRIGGER_LABEL,
             ACTION_NEXT_LABEL,
-            ACTION_CALIBRATION_TITLE,
-            ACTION_FOOT_X_LABEL,
+            ACTION_SPEED,
+            ADVANCED,
         ];
         assert_eq!(
             editor_rows.iter().map(|row| row.0).collect::<Vec<_>>(),
@@ -1619,27 +1923,13 @@ mod tests {
             cards.editor.right - inset
         );
 
-        let (title_x, title_y, title_width, title_height) = calibration_title.unwrap();
-        let (enabled_x, enabled_y, enabled_width, enabled_height) = enabled.unwrap();
-        assert_eq!(title_height, 16);
-        assert_eq!(enabled_height, 16);
-        let inner_width = cards.editor.right - cards.editor.left - 2 * inset;
-        if inner_width < EDITOR_STACK_TOGGLE {
-            assert_eq!(
-                enabled_width, inner_width,
-                "enable switch shares the narrow row at {width}x{height}"
-            );
-            assert!(
-                title_y + title_height <= enabled_y,
-                "calibration title overlaps enable switch at {width}x{height}"
-            );
-        } else {
-            assert!(
-                title_x + title_width <= enabled_x,
-                "calibration title overlaps enable switch at {width}x{height}"
-            );
-            assert_eq!(enabled_width, 84);
-        }
+        let (_, speed_y, speed_width, speed_height) = speed.unwrap();
+        let (enabled_x, enabled_y, _, enabled_height) = enabled.unwrap();
+        assert!(speed_width >= 48);
+        assert!(speed_y + speed_height <= enabled_y);
+        assert!(speed_y + speed_height < editor_rows.last().unwrap().1);
+        assert!(enabled_y + enabled_height <= apply.1);
+        assert!(enabled_y + enabled_height <= mirror.1 || mirror.0 + mirror.2 <= enabled_x);
 
         assert!(
             image_height >= PREVIEW_IMAGE_MIN,

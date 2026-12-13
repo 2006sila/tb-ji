@@ -27,13 +27,14 @@ pub enum Filter {
     Trigger(Trigger),
 }
 
-pub const FILTERS: [Filter; 9] = [
+pub const FILTERS: [Filter; 10] = [
     Filter::All,
     Filter::Favorites,
     Filter::Recent,
     Filter::Trigger(Trigger::Manual),
     Filter::Trigger(Trigger::Click),
     Filter::Trigger(Trigger::Idle),
+    Filter::Trigger(Trigger::ClickIdle),
     Filter::Trigger(Trigger::SleepStart),
     Filter::Trigger(Trigger::SleepLoop),
     Filter::Trigger(Trigger::SleepEnd),
@@ -48,6 +49,7 @@ impl Filter {
             Self::Trigger(Trigger::Manual) => "手动",
             Self::Trigger(Trigger::Click) => "点击",
             Self::Trigger(Trigger::Idle) => "空闲",
+            Self::Trigger(Trigger::ClickIdle) => "点击＋空闲",
             Self::Trigger(Trigger::SleepStart) => "入睡",
             Self::Trigger(Trigger::SleepLoop) => "睡眠循环",
             Self::Trigger(Trigger::SleepEnd) => "醒来",
@@ -58,12 +60,24 @@ impl Filter {
         FILTERS.get(index).copied().unwrap_or_default()
     }
 
-    fn accepts(self, action: &Action, memory: &LibraryMemory) -> bool {
+    fn accepts(
+        self,
+        index: usize,
+        action: &Action,
+        memory: &LibraryMemory,
+        sleep: Option<[usize; 3]>,
+    ) -> bool {
         match self {
             Self::All => true,
             Self::Favorites => memory.is_favorite(&action.id),
             Self::Recent => memory.recent_rank(&action.id).is_some(),
-            Self::Trigger(trigger) => action.options.trigger == trigger,
+            Self::Trigger(trigger) => {
+                let role = sleep.and_then(|group| group.iter().position(|&clip| clip == index));
+                let effective = role.map_or(action.options.trigger, |i| {
+                    [Trigger::SleepStart, Trigger::SleepLoop, Trigger::SleepEnd][i]
+                });
+                effective.includes(trigger)
+            }
         }
     }
 }
@@ -74,12 +88,15 @@ impl Filter {
 /// indexes (the editable clips). The returned indexes point into `actions`, so
 /// the panel can keep the real catalog index for every visible row. The recent
 /// filter is ordered newest first; every other filter keeps catalog order.
+/// `sleep` is `catalog.bindings.sleep`: its three clips join the matching
+/// sleep filters by role even though their player trigger stays unchanged.
 pub fn visible(
     actions: &[Action],
     candidates: &[usize],
     query: &str,
     filter: Filter,
     memory: &LibraryMemory,
+    sleep: Option<[usize; 3]>,
 ) -> Vec<usize> {
     let tokens: Vec<&str> = query.split_whitespace().collect();
     let mut shown: Vec<usize> = candidates
@@ -89,7 +106,7 @@ pub fn visible(
             let Some(action) = actions.get(index) else {
                 return false;
             };
-            filter.accepts(action, memory) && matches_tokens(action, &tokens)
+            filter.accepts(index, action, memory, sleep) && matches_tokens(action, &tokens)
         })
         .collect();
     if filter == Filter::Recent {
@@ -224,6 +241,16 @@ impl LibraryMemory {
     pub fn recent_rank(&self, id: &str) -> Option<usize> {
         self.recent.iter().position(|kept| kept == id)
     }
+
+    /// Drops every favourite and recent entry for an action that no longer
+    /// exists; returns whether either list changed.
+    pub fn forget(&mut self, id: &str) -> bool {
+        let favorites = self.favorites.len();
+        let recent = self.recent.len();
+        self.favorites.retain(|kept| kept != id);
+        self.recent.retain(|kept| kept != id);
+        favorites != self.favorites.len() || recent != self.recent.len()
+    }
 }
 
 fn dedupe(ids: &mut Vec<String>) {
@@ -278,7 +305,8 @@ mod tests {
         let actions = catalog();
         let candidates = [0, 1, 2, 3];
         let memory = LibraryMemory::default();
-        let search = |query: &str| visible(&actions, &candidates, query, Filter::All, &memory);
+        let search =
+            |query: &str| visible(&actions, &candidates, query, Filter::All, &memory, None);
         assert_eq!(search("挥"), vec![0]);
         assert_eq!(search("WAVE"), vec![0, 3]);
         assert_eq!(search("stretch"), vec![2]);
@@ -295,11 +323,18 @@ mod tests {
         memory.set_favorite("win-wave", true);
         memory.set_favorite("wave", true);
         assert_eq!(
-            visible(&actions, &candidates, "", Filter::Favorites, &memory),
+            visible(&actions, &candidates, "", Filter::Favorites, &memory, None),
             vec![0, 3]
         );
         assert_eq!(
-            visible(&actions, &candidates, "回", Filter::Favorites, &memory),
+            visible(
+                &actions,
+                &candidates,
+                "回",
+                Filter::Favorites,
+                &memory,
+                None
+            ),
             vec![3]
         );
         assert_eq!(
@@ -308,7 +343,8 @@ mod tests {
                 &candidates,
                 "",
                 Filter::Trigger(Trigger::Idle),
-                &memory
+                &memory,
+                None
             ),
             vec![2]
         );
@@ -317,9 +353,80 @@ mod tests {
             &candidates,
             "吃饭",
             Filter::Trigger(Trigger::Idle),
-            &memory
+            &memory,
+            None
         )
         .is_empty());
+    }
+
+    #[test]
+    fn trigger_filters_include_the_dual_click_idle_class() {
+        let actions = vec![
+            action("click", "点击动作", Trigger::Click, "click.webm"),
+            action("idle", "空闲动作", Trigger::Idle, "idle.webm"),
+            action("both", "双类动作", Trigger::ClickIdle, "both.webm"),
+            action("manual", "手动动作", Trigger::Manual, "manual.webm"),
+            action("sleep", "入睡动作", Trigger::SleepStart, "sleep.webm"),
+        ];
+        let candidates = [0, 1, 2, 3, 4];
+        let memory = LibraryMemory::default();
+        let filter = |filter| visible(&actions, &candidates, "", filter, &memory, None);
+
+        assert_eq!(filter(Filter::Trigger(Trigger::Click)), vec![0, 2]);
+        assert_eq!(filter(Filter::Trigger(Trigger::Idle)), vec![1, 2]);
+        assert_eq!(filter(Filter::Trigger(Trigger::ClickIdle)), vec![2]);
+        assert_eq!(filter(Filter::Trigger(Trigger::Manual)), vec![3]);
+        assert_eq!(filter(Filter::Trigger(Trigger::SleepStart)), vec![4]);
+        assert!(filter(Filter::Trigger(Trigger::SleepLoop)).is_empty());
+        assert_eq!(Filter::Trigger(Trigger::ClickIdle).label(), "点击＋空闲");
+    }
+
+    #[test]
+    fn sleep_filters_use_binding_roles_for_builtin_clips() {
+        let actions = vec![
+            action("sleep_in", "入睡", Trigger::Manual, "sleep_in.webm"),
+            action("sleep_loop", "睡眠循环", Trigger::Manual, "sleep_loop.webm"),
+            action("sleep_out", "醒来", Trigger::Manual, "sleep_out.webm"),
+            action(
+                "custom_sleep",
+                "自定义入睡",
+                Trigger::SleepStart,
+                "custom.webm",
+            ),
+            action("wave", "挥手", Trigger::Manual, "wave.webm"),
+        ];
+        let candidates = [0, 1, 2, 3, 4];
+        let memory = LibraryMemory::default();
+        let filter = |filter| visible(&actions, &candidates, "", filter, &memory, Some([0, 1, 2]));
+        assert_eq!(filter(Filter::Trigger(Trigger::SleepStart)), vec![0, 3]);
+        assert_eq!(filter(Filter::Trigger(Trigger::SleepLoop)), vec![1]);
+        assert_eq!(filter(Filter::Trigger(Trigger::SleepEnd)), vec![2]);
+        assert_eq!(filter(Filter::Trigger(Trigger::Manual)), vec![4]);
+        assert!(visible(
+            &actions,
+            &candidates,
+            "醒来",
+            Filter::Trigger(Trigger::SleepStart),
+            &memory,
+            Some([0, 1, 2])
+        )
+        .is_empty());
+        assert_eq!(
+            visible(
+                &actions,
+                &[4, 3],
+                "",
+                Filter::Trigger(Trigger::SleepStart),
+                &memory,
+                Some([0, 1, 2])
+            ),
+            vec![3]
+        );
+
+        // The roles come from the binding, not from a rewritten player trigger.
+        let without = |filter| visible(&actions, &candidates, "", filter, &memory, None);
+        assert_eq!(without(Filter::Trigger(Trigger::SleepStart)), vec![3]);
+        assert!(without(Filter::Trigger(Trigger::SleepLoop)).is_empty());
     }
 
     #[test]
@@ -333,7 +440,7 @@ mod tests {
         assert!(memory.mark_recent("wave"));
         assert_eq!(memory.recent, vec!["wave", "stretch"]);
         assert_eq!(
-            visible(&actions, &candidates, "", Filter::Recent, &memory),
+            visible(&actions, &candidates, "", Filter::Recent, &memory, None),
             vec![0, 2]
         );
         for index in 0..(RECENT_LIMIT + 4) {
@@ -361,12 +468,33 @@ mod tests {
     }
 
     #[test]
+    fn forgetting_a_removed_action_drops_its_favourite_and_recent_entries() {
+        let mut memory = LibraryMemory::default();
+        memory.set_favorite("gone", true);
+        memory.set_favorite("kept", true);
+        memory.mark_recent("gone");
+        memory.mark_recent("mid");
+        memory.mark_recent("kept");
+        assert!(memory.forget("gone"));
+        assert!(!memory.is_favorite("gone"));
+        assert_eq!(memory.favorites, vec!["kept"]);
+        assert_eq!(memory.recent, vec!["kept", "mid"]);
+        assert!(!memory.forget("gone"));
+        assert!(!memory.forget("never-seen"));
+    }
+
+    #[test]
     fn filter_index_round_trips_for_the_dropdown() {
         for (index, filter) in FILTERS.into_iter().enumerate() {
             assert_eq!(Filter::from_index(index), filter);
             assert!(!filter.label().is_empty());
         }
         assert_eq!(Filter::from_index(usize::MAX), Filter::All);
+        assert_eq!(Filter::from_index(FILTERS.len()), Filter::All);
+        assert_eq!(
+            Filter::from_index(FILTERS.len() - 1),
+            FILTERS[FILTERS.len() - 1]
+        );
     }
 
     #[test]

@@ -13,8 +13,9 @@ use crate::{
     action_runtime::configured_sleep_clips,
     action_seam::PreviewClip,
     file_picker::Operation,
-    motion::ActionOptions,
+    motion::{ActionOptions, Trigger},
     panel,
+    panel::grid,
     video::Frame,
     Pet, Result,
 };
@@ -53,7 +54,10 @@ impl State {
 }
 
 pub(super) fn is_field(field: i32) -> bool {
-    panel::ACTION_BACKGROUNDS.iter().any(|(id, _)| *id == field)
+    (grid::FIRST..grid::END).contains(&field)
+        || (grid::BATCH_FIRST..grid::BATCH_END).contains(&field)
+        || (panel::gallery::FIRST..panel::gallery::END).contains(&field)
+        || panel::ACTION_BACKGROUNDS.iter().any(|(id, _)| *id == field)
         || matches!(
             field,
             panel::ACTION_PAGE
@@ -73,6 +77,7 @@ pub(super) fn is_field(field: i32) -> bool {
                 | panel::ACTION_FILTER
                 | panel::ACTION_FAVORITE
                 | panel::ACTION_ENABLED
+                | panel::ACTION_SPEED
         )
 }
 
@@ -117,18 +122,21 @@ impl Pet {
         let Some(panel) = &self.panel else {
             return;
         };
-        if !panel.showing_actions() {
-            return;
+        match panel.current_page() {
+            grid::INTERACT => return panel.interaction_names(&self.catalog.actions),
+            panel::AUTO_PAGE => return panel.activity_list(&self.catalog),
+            panel::bindings::PAGE => {
+                return panel.binding_list(&self.store.settings, &self.catalog)
+            }
+            grid::PAGE => return self.refresh_grid(0),
+            panel::gallery::PAGE => {
+                return panel.fill_gallery(&self.catalog.actions, self.visible_actions(panel), 0)
+            }
+            panel::ACTION_PAGE => (),
+            _ => return,
         }
         let previous = self.action_editor_target();
-        let candidates: Vec<_> = self.library_clips().collect();
-        let visible = action_library::visible(
-            &self.catalog.actions,
-            &candidates,
-            &panel.action_query(),
-            panel.action_filter(),
-            &self.store.settings.action_library,
-        );
+        let visible = self.visible_actions(panel);
         let visible_row = |clip| visible.iter().position(|&index| index == clip);
         let row = preferred
             .and_then(visible_row)
@@ -193,7 +201,10 @@ impl Pet {
         if clip != self.catalog.idle && self.store.settings.action_library.mark_recent(&action.id) {
             self.changed();
             if self.panel.as_ref().is_some_and(|panel| {
-                panel.showing_actions() && panel.action_filter() == Filter::Recent
+                matches!(
+                    panel.current_page(),
+                    grid::PAGE | panel::ACTION_PAGE | panel::gallery::PAGE
+                ) && panel.action_filter() == Filter::Recent
             }) {
                 self.refresh_actions(None);
             }
@@ -247,6 +258,7 @@ impl Pet {
             || bindings.wander == Some(clip)
             || bindings.drag == Some(clip)
             || bindings.work_done == Some(clip)
+            || bindings.impact == Some(clip)
         {
             return choices;
         }
@@ -353,6 +365,193 @@ impl Pet {
         }
     }
 
+    fn visible_actions(&self, panel: &panel::Panel) -> Vec<usize> {
+        action_library::visible(
+            &self.catalog.actions,
+            &self.library_clips().collect::<Vec<_>>(),
+            &panel.action_query(),
+            panel.action_filter(),
+            &self.store.settings.action_library,
+            self.catalog.bindings.sleep,
+        )
+    }
+
+    pub(super) fn refresh_grid(&self, field: i32) {
+        let panel = self.panel.as_ref().unwrap();
+        panel.fill_grid(
+            &self.catalog.actions,
+            &self.store.settings,
+            self.visible_actions(panel),
+            field,
+        );
+    }
+
+    fn grid_field(&mut self, field: i32) -> Result<()> {
+        let panel = self.panel.as_ref().unwrap();
+        let mut target = None;
+        let mut preview = false;
+        if (grid::ROWS..grid::END).contains(&field) {
+            let Some(clip) = panel.grid_clip(field) else {
+                return Ok(());
+            };
+            let action = &self.catalog.actions[clip];
+            let col = (field - grid::ROWS) % 6;
+            match col {
+                0 | 5 => {
+                    target = Some(clip);
+                    preview = col == 5;
+                }
+                _ if self.action_ui.pack_busy() || self.media.action_importing => (),
+                1 => return self.set_library_enabled(clip, !action.enabled()),
+                2 | 3 if action.editable() && !action.options.trigger.is_sleep() => {
+                    let mut options = action.options.clone();
+                    if !action.imported {
+                        options.label = Some(action.label.clone());
+                    }
+                    options.trigger = options.trigger.toggle(if col == 2 {
+                        Trigger::Click
+                    } else {
+                        Trigger::Idle
+                    });
+                    match self.save_action_options(clip, options) {
+                        Ok(()) => self
+                            .panel
+                            .as_ref()
+                            .unwrap()
+                            .sync_trigger(&self.catalog.actions[clip]),
+                        Err(error) => {
+                            self.refresh_grid(field);
+                            self.panel
+                                .as_ref()
+                                .unwrap()
+                                .grid_error(&format!("保存失败：{error}"));
+                            return Ok(());
+                        }
+                    }
+                }
+                4 => {
+                    if self
+                        .store
+                        .settings
+                        .action_library
+                        .toggle_favorite(&action.id)
+                    {
+                        self.changed();
+                    }
+                }
+                _ => (),
+            }
+        }
+        if let Some(clip) = target {
+            return self.open_library_clip(clip, preview);
+        }
+        self.refresh_grid(field);
+        Ok(())
+    }
+
+    fn open_library_clip(&mut self, clip: usize, preview: bool) -> Result<()> {
+        self.panel
+            .as_ref()
+            .unwrap()
+            .select_page(panel::ACTION_PAGE)?;
+        self.refresh_actions(None);
+        self.panel.as_ref().unwrap().select_grid_target(clip);
+        self.refresh_action_selection();
+        self.refresh_media();
+        self.dirty = true;
+        if preview {
+            return self.action_field(panel::ACTION_PREVIEW);
+        }
+        Ok(())
+    }
+
+    pub(super) fn activity_field(&mut self, field: i32, value: isize) {
+        let panel = self.panel.as_ref().unwrap();
+        if panel.current_page() != panel::AUTO_PAGE {
+            return;
+        }
+        if field == panel::AUTO_PICK {
+            return panel.activity_details(&self.catalog, None);
+        }
+        let Some(clip) = panel.activity_selection() else {
+            return;
+        };
+        if self.action_ui.pack_busy() || self.media.action_importing {
+            return panel.activity_details(&self.catalog, Some("请等动作导入或导出完成后再编辑。"));
+        }
+        let a = &self.catalog.actions[clip];
+        let mut options = a.options.clone();
+        match field {
+            panel::AUTO_CATEGORY => options.category = crate::motion::Category::ALL[value as usize],
+            panel::AUTO_INCLUDE => options.autonomous = value != 0,
+            panel::AUTO_COOL => options.cooldown_seconds = value as u16,
+            panel::AUTO_PERIOD => options.period = crate::motion::Period::ALL[value as usize],
+            panel::AUTO_FESTIVAL => options.festival = crate::motion::Festival::ALL[value as usize],
+            _ => unreachable!(),
+        }
+        if options == a.options {
+            return;
+        }
+        options.legacy_fields = [false; 3];
+        if !a.imported {
+            options.label = Some(a.label.clone());
+        }
+        let error = self
+            .save_action_options(clip, options)
+            .err()
+            .map(|e| format!("保存失败：{e}"));
+        self.panel
+            .as_ref()
+            .unwrap()
+            .activity_details(&self.catalog, error.as_deref());
+    }
+
+    pub(super) fn save_action_options(
+        &mut self,
+        clip: usize,
+        options: ActionOptions,
+    ) -> Result<()> {
+        if !self.catalog.actions[clip].editable() {
+            self.catalog
+                .set_speed(clip, options.speed_percent, &mut self.store)
+        } else if self.catalog.actions[clip].imported {
+            self.catalog.update_imported(clip, options)
+        } else {
+            self.catalog.update_builtin(clip, options, &mut self.store)
+        }
+    }
+
+    fn set_library_enabled(&mut self, clip: usize, enabled: bool) -> Result<()> {
+        match self.catalog.set_enabled(clip, enabled, &mut self.store) {
+            Ok(()) => {
+                if !enabled {
+                    self.stop_disabled_action(clip)?;
+                }
+                self.reconsider_sleep_action(clip);
+                self.refresh_actions(None);
+                self.set_media_status(
+                    if enabled {
+                        "已启用动作。"
+                    } else {
+                        "已停用动作。"
+                    }
+                    .into(),
+                );
+            }
+            Err(error) => {
+                self.refresh_actions(None);
+                let message = format!("无法保存动作启用状态：{error}");
+                let panel = self.panel.as_ref().unwrap();
+                if panel.current_page() == grid::PAGE {
+                    panel.grid_error(&message);
+                } else {
+                    self.set_media_status(message);
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn action_field(&mut self, field: i32) -> Result<()> {
         if field == panel::ACTION_APPLY
             && self
@@ -373,10 +572,29 @@ impl Pet {
             self.dirty = true;
             return Ok(());
         }
+        if panel.current_page() == panel::gallery::PAGE {
+            if let Some(clip) = panel.gallery_clip(field) {
+                return self.open_library_clip(clip, false);
+            }
+            panel.fill_gallery(&self.catalog.actions, self.visible_actions(panel), field);
+            return Ok(());
+        }
+        if panel.current_page() == grid::PAGE {
+            if (grid::BATCH_FIRST..grid::BATCH_END).contains(&field) {
+                return self.batch_field(field);
+            }
+            if field == grid::DETAILS {
+                return self.media_field(panel::ACTION_IMPORT, 0);
+            }
+            return self.grid_field(field);
+        }
         if !panel.showing_actions() {
             return Ok(());
         }
         match field {
+            panel::ACTION_SPEED => {
+                panel.set_action_details(self.selected_action().map(|i| &self.catalog.actions[i]))
+            }
             panel::ACTION_SELECT => {
                 self.clear_action_removal();
                 self.stop_action_preview();
@@ -420,7 +638,7 @@ impl Pet {
                 if panel.preview.borrow().action_playing() {
                     self.stop_action_preview();
                 } else if let Some(clip) = self.selected_action() {
-                    match panel.action_options() {
+                    match panel.action_options(&self.catalog.actions[clip].options) {
                         Ok(options) => {
                             let action = &self.catalog.actions[clip];
                             panel.preview.borrow_mut().start_action(
@@ -441,26 +659,7 @@ impl Pet {
             _ if self.action_ui.pack_busy() || self.media.action_importing => {}
             panel::ACTION_ENABLED => {
                 if let Some(clip) = self.action_editor_target() {
-                    let enabled = panel.action_enabled();
-                    match self.catalog.set_enabled(clip, enabled, &mut self.store) {
-                        Ok(()) => {
-                            if !enabled {
-                                self.stop_disabled_action(clip)?;
-                            }
-                            self.reconsider_sleep_action(clip);
-                            self.refresh_actions(None);
-                            let status = if enabled {
-                                "已启用动作。"
-                            } else {
-                                "已停用动作。"
-                            };
-                            self.set_media_status(status.into());
-                        }
-                        Err(error) => {
-                            panel.set_action_enabled(self.catalog.actions[clip].enabled());
-                            self.set_media_status(format!("无法保存动作启用状态：{error}"));
-                        }
-                    }
+                    return self.set_library_enabled(clip, panel.action_enabled());
                 }
             }
             panel::ACTION_GROUP => self.start_group_preview(),
@@ -482,15 +681,9 @@ impl Pet {
             panel::ACTION_APPLY => {
                 if let Some(clip) = self.selected_action() {
                     let result = panel
-                        .action_options()
+                        .action_options(&self.catalog.actions[clip].options)
                         .map_err(Into::into)
-                        .and_then(|options| {
-                            if self.catalog.actions[clip].imported {
-                                self.catalog.update_imported(clip, options)
-                            } else {
-                                self.catalog.update_builtin(clip, options, &mut self.store)
-                            }
-                        });
+                        .and_then(|options| self.save_action_options(clip, options));
                     match result {
                         Ok(()) => {
                             self.clear_successor();
@@ -531,6 +724,7 @@ impl Pet {
         ActionOptions {
             foot: options.foot,
             scale: options.scale,
+            speed_percent: options.speed_percent,
             no_mirror: options.no_mirror,
             ..ActionOptions::default()
         }
@@ -587,7 +781,7 @@ impl Pet {
         let Some(clip) = self.selected_action() else {
             return Ok(None);
         };
-        let draft = panel.action_options()?;
+        let draft = panel.action_options(&self.catalog.actions[clip].options)?;
         let style = panel.action_preview_style();
         let clips = self
             .preview_chain(clip, draft.next.as_deref())
@@ -649,7 +843,7 @@ impl Pet {
         let Some(clip) = self.selected_action() else {
             return Ok(None);
         };
-        let draft = panel.action_options()?;
+        let draft = panel.action_options(&self.catalog.actions[clip].options)?;
         let style = panel.action_preview_style();
         let a = &self.catalog.actions[clip];
         let next = if draft.next.is_none() {
@@ -748,6 +942,20 @@ impl Pet {
         self.stop_action_preview();
         let status = match self.catalog.remove_imported(clip) {
             Ok(()) => {
+                let id = &self.catalog.actions[clip].id;
+                let settings = &mut self.store.settings;
+                for bindings in [
+                    &mut settings.ambient_actions,
+                    &mut settings.click_actions,
+                    &mut settings.event_actions,
+                ] {
+                    bindings.retain(|_, action| action != id);
+                }
+                settings.action_library.forget(id);
+                for lines in &mut self.panel.as_mut().unwrap().paused_lines {
+                    lines.retain(|_, action| action.as_str() != id.as_str());
+                }
+                self.changed();
                 let next = self
                     .imported_clips()
                     .next()

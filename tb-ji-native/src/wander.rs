@@ -17,6 +17,13 @@ pub(super) const MODES: [(&str, &str); 7] = [
 pub(super) const DURATIONS: [u64; 5] = [5, 10, 30, 60, 0];
 const FIRST_DELAY: Duration = Duration::from_secs(3);
 const STEP: Duration = Duration::from_millis(30);
+const MARCH_CLIP: &str = "march";
+const MARCH_DURATION: Duration = Duration::from_millis(6_500);
+const WALK_LEAD: Duration = Duration::from_millis(800);
+const WALK_TAIL: Duration = Duration::from_millis(1_700);
+// A walk clip that never presents its first frame (missing media, a rejected
+// import or a disabled action) must not keep the pet busy forever.
+const WALK_START_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy)]
 pub(super) struct Profile {
@@ -144,12 +151,18 @@ impl Settings {
 pub(super) struct State {
     pub next: Option<Instant>,
     leg: Option<Leg>,
+    walk: Option<Walk>,
     run: Option<Run>,
     moved: bool,
 }
 
 impl State {
     pub(super) fn motion_start(&self) -> Option<Instant> {
+        // A video walk is active as soon as its target is planned: the clip must
+        // be selected and held while the decoder prepares its first frame.
+        if let Some(walk) = &self.walk {
+            return Some(walk.start);
+        }
         self.leg
             .as_ref()
             .and_then(|leg| (leg.from.x != leg.to.x || leg.from.y != leg.to.y).then_some(leg.start))
@@ -162,6 +175,16 @@ struct Leg {
     to: POINT,
 }
 
+#[derive(Clone, Copy)]
+struct Walk {
+    clip: usize,
+    start: Instant,
+    from: POINT,
+    to: POINT,
+    started: bool,
+}
+
+#[derive(Clone, Copy)]
 struct Run {
     profile: Profile,
     end: Option<Instant>,
@@ -215,18 +238,108 @@ fn target(from: POINT, body: RECT, area: RECT, dx: i32, dy: i32, edge: bool) -> 
 }
 
 impl Pet {
+    /// The clip used to animate the current wander leg. A user-bound wander
+    /// clip always wins; otherwise enabling the video-walk setting borrows the
+    /// bundled marching clip. With the setting off this is exactly the old
+    /// `bindings.wander` look-up.
+    pub(super) fn wander_clip(&self) -> Option<usize> {
+        if !self.store.settings.video_walk {
+            return self.catalog.bindings.wander;
+        }
+        if let Some(clip) = self.catalog.bindings.wander {
+            return self.catalog.actions[clip].enabled().then_some(clip);
+        }
+        self.catalog
+            .index_by_id(MARCH_CLIP)
+            .filter(|&clip| self.catalog.actions[clip].enabled())
+    }
+
     pub(super) fn cancel_wander(&mut self) {
         if self.wander.moved {
             self.record_position();
             self.changed();
         }
-        self.dirty |= self.wander.leg.is_some();
+        self.dirty |= self.wander.leg.is_some() || self.wander.walk.is_some();
         self.wander = State::default();
+    }
+
+    /// Moves the pet from the planned walk origin to its target strictly by the
+    /// clip's own timestamps: the first `WALK_LEAD` is spent standing, the last
+    /// `WALK_TAIL` holds the target, and the middle is a linear horizontal
+    /// interpolation. Because `pts` is media time, a faster playback rate moves
+    /// the pet proportionally faster without changing this function.
+    pub(super) fn walk_frame(
+        &mut self,
+        clip: usize,
+        pts: i64,
+        total: Option<Duration>,
+    ) -> Result<()> {
+        let Some(mut walk) = self.wander.walk else {
+            return Ok(());
+        };
+        if walk.clip != clip {
+            return Ok(());
+        }
+        if !walk.started {
+            walk.started = true;
+            self.wander.walk = Some(walk);
+            // The first frame arrived, so the startup timeout no longer applies.
+            self.wander.next = None;
+        }
+        // Every decoded clip declares its duration. The bundled marching clip is
+        // the fallback for a custom clip whose container omits one.
+        let total = total.unwrap_or(MARCH_DURATION);
+        // The authored march clip leaves 0.8 s to set off and 1.7 s to settle.
+        // Shorter bound clips keep the same proportions instead of waiting in
+        // place for margins longer than the clip itself.
+        let ratio = (total.as_secs_f64() / MARCH_DURATION.as_secs_f64()).min(1.);
+        let lead = WALK_LEAD.mul_f64(ratio);
+        let tail = WALK_TAIL.mul_f64(ratio);
+        let pts = Duration::from_micros(pts.max(0) as u64);
+        let progress = if pts <= lead || walk.from.x == walk.to.x {
+            0.
+        } else if pts >= total - tail {
+            1.
+        } else {
+            let travel = total - lead - tail;
+            (pts - lead).as_secs_f64() / travel.as_secs_f64()
+        };
+        let x = walk.from.x + ((f64::from(walk.to.x - walk.from.x) * progress).round() as i32);
+        let foot = POINT { x, y: walk.from.y };
+        if foot.x != self.foot.x || foot.y != self.foot.y {
+            self.wander.moved = true;
+            self.move_to(foot)?;
+            self.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Finishes a normally completed walk clip. Interrupted walks have already
+    /// cleared their state, so a late `finish_clip` cannot schedule a second
+    /// pause or move the pet again.
+    pub(super) fn end_video_walk(&mut self, clip: usize) {
+        if !self.wander.walk.is_some_and(|walk| walk.clip == clip) {
+            return;
+        }
+        let now = Instant::now();
+        let Some(run) = self.wander.run else {
+            self.cancel_wander();
+            return;
+        };
+        let pause_end = now + Duration::from_secs(run.profile.pause);
+        let deadline_reached = run.end.is_some_and(|end| now >= end);
+        if !deadline_reached && run.continues(pause_end) {
+            self.cancel_wander();
+            self.wander.run = Some(run);
+            self.wander.next = Some(pause_end);
+        } else {
+            self.finish_wander(now);
+        }
     }
 
     pub(super) fn wander_tick(&mut self, now: Instant) -> Result<()> {
         let clip = self.displayed.as_ref().map(|(clip, _)| *clip);
-        let wander_clip = self.catalog.bindings.wander;
+        let wander_clip = self.wander_clip();
         // Peek hiding is deliberately not a reason to cancel: cancelling resets
         // `next`, which starves the schedule while the pet stays half-hidden, and
         // it would truncate a leg that is already walking. The due time keeps
@@ -236,6 +349,7 @@ impl Pet {
             || self.store.settings.click_through
             || self.store.settings.follow_mouse
             || self.drag.is_some()
+            || self.physics.flying()
             || self.rest.resting()
             || self.focus_pending()
             || self.recycle.pending()
@@ -246,6 +360,41 @@ impl Pet {
             })
         {
             self.cancel_wander();
+            return Ok(());
+        }
+        if let Some(walk) = self.wander.walk {
+            // Disabling video walk, removing or disabling the clip, or switching
+            // the bound clip all cancel the synchronized walk. A clip that never
+            // delivers a frame is cancelled after the startup grace period.
+            let alive = self.store.settings.video_walk
+                && wander_clip == Some(walk.clip)
+                && self.catalog.actions[walk.clip].enabled();
+            let showing = self
+                .displayed
+                .as_ref()
+                .is_some_and(|(shown, _)| *shown == Some(walk.clip))
+                || self
+                    .pending
+                    .is_some_and(|(_, clip)| clip == Some(walk.clip))
+                || self.queued == Some(walk.clip)
+                || self
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.clip == Some(walk.clip));
+            if !alive
+                || (walk.started && !showing)
+                || (!walk.started && now >= walk.start + WALK_START_TIMEOUT)
+            {
+                self.end_video_walk(walk.clip);
+            } else if self
+                .wander
+                .run
+                .as_ref()
+                .and_then(|run| run.end)
+                .is_some_and(|end| now >= end)
+            {
+                self.end_video_walk(walk.clip);
+            }
             return Ok(());
         }
         if wander_clip.is_some_and(|id| clip == Some(Some(id))) && self.wander.leg.is_none() {
@@ -298,16 +447,6 @@ impl Pet {
             self.finish_wander(now);
             return Ok(());
         }
-        if self.store.settings.landed_edge.take().is_some() {
-            self.changed();
-        }
-        if std::mem::take(&mut self.store.settings.bottom_pinned) {
-            self.changed();
-            if let Some(panel) = &self.panel {
-                panel.refresh(&self.store.settings, self.fixed_pixels.is_none());
-            }
-        }
-
         let run = self.wander.run.get_or_insert_with(|| {
             let profile = self.store.settings.wander_profile();
             Run {
@@ -318,10 +457,64 @@ impl Pet {
         });
         let profile = run.profile;
         let next_step = run.next_step(now);
+        // Without a usable clip the synchronized walk has nothing to show.
+        // Cancel before consuming the edge/bottom flags so a missing walk clip
+        // cannot silently unpin the pet. Standing still beats a sliding pose.
+        if self.store.settings.video_walk && wander_clip.is_none() {
+            self.finish_wander(now);
+            return Ok(());
+        }
+        if self.store.settings.landed_edge.take().is_some() {
+            self.changed();
+        }
+        if std::mem::take(&mut self.store.settings.bottom_pinned) {
+            self.changed();
+            if let Some(panel) = &self.panel {
+                panel.refresh(&self.store.settings, self.fixed_pixels.is_none());
+            }
+        }
+
         let (x, y, _) = sample();
         let displacement =
             |unit: f64| ((2. * unit - 1.) * f64::from(profile.distance)).round() as i32;
         let (dx, dy) = (displacement(x), displacement(y));
+        if let Some(clip) = wander_clip.filter(|_| self.store.settings.video_walk) {
+            let mut to = target(
+                self.foot,
+                self.body(Some(clip), None),
+                self.work_area,
+                dx,
+                0,
+                false,
+            );
+            to.y = self.foot.y;
+            if self.store.settings.mirror_on_move && to.x != self.foot.x {
+                self.moving_left = to.x < self.foot.x;
+                self.place_in_work_area()?;
+                to = target(
+                    self.foot,
+                    self.body(Some(clip), None),
+                    self.work_area,
+                    dx,
+                    0,
+                    false,
+                );
+                to.y = self.foot.y;
+                self.dirty = true;
+                self.wander.moved = true;
+            }
+            self.wander.walk = Some(Walk {
+                clip,
+                start: now,
+                from: self.foot,
+                to,
+                started: false,
+            });
+            // Wake at the grace deadline in case no frame ever arrives.
+            self.wander.next = Some(now + WALK_START_TIMEOUT);
+            self.dirty = true;
+            return Ok(());
+        }
         let mut to = target(
             self.foot,
             self.body(clip, None),

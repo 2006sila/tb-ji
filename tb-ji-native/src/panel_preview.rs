@@ -61,9 +61,16 @@ struct ActionLayout {
 }
 
 impl ActionPreview {
+    fn scaled(&self, duration: Duration) -> Duration {
+        motion::playback_duration(duration, self.options().speed_percent)
+    }
+
     fn due(&self, frame: &Frame, now: Instant) -> Instant {
         self.clock.map_or(now, |(started, first_pts)| {
-            started + Duration::from_micros(frame.pts.saturating_sub(first_pts).max(0) as u64)
+            started
+                + self.scaled(Duration::from_micros(
+                    frame.pts.saturating_sub(first_pts).max(0) as u64,
+                ))
         })
     }
 
@@ -82,7 +89,8 @@ impl ActionPreview {
             self.ended = true;
             return None;
         };
-        if self.clock.is_none() || now.saturating_duration_since(due) >= frame.duration {
+        if self.clock.is_none() || now.saturating_duration_since(due) >= self.scaled(frame.duration)
+        {
             self.clock = Some((now, frame.pts));
         }
         Some(
@@ -131,7 +139,7 @@ pub(crate) struct Preview {
 
 impl Preview {
     pub(super) fn set_poster(&mut self, poster: Option<thumbnails::Thumbnail>) {
-        self.poster = poster.filter(|kind| !matches!(kind, thumbnails::Thumbnail::Imported));
+        self.poster = poster;
         self.repaint = true;
     }
 
@@ -149,6 +157,7 @@ impl Preview {
                 foot: options.foot,
                 scale: options.scale,
                 no_mirror: options.no_mirror,
+                speed_percent: options.speed_percent,
                 ..ActionOptions::default()
             },
         };
@@ -269,7 +278,7 @@ impl Preview {
                     action.due(frame, now)
                 } else {
                     let last = action.frame.as_ref().expect("preview EOF follows a frame");
-                    action.due(last, now) + last.duration
+                    action.due(last, now) + action.scaled(last.duration)
                 };
                 action.queued = Some((due, frame));
             }
@@ -282,12 +291,19 @@ impl Preview {
         let action = self.action.as_ref()?;
         let frame = action.frame.as_ref()?;
         let first = action.first_pts?;
-        let elapsed = Duration::from_micros(frame.pts.saturating_sub(first).max(0) as u64);
+        let speed_percent = action.options().speed_percent;
+        let elapsed = motion::playback_duration(
+            Duration::from_micros(frame.pts.saturating_sub(first).max(0) as u64),
+            speed_percent,
+        );
         if action.ended {
-            let end = elapsed + frame.duration;
+            let end = elapsed + motion::playback_duration(frame.duration, speed_percent);
             Some((end, Some(end)))
         } else {
-            Some((elapsed, action.total))
+            let total = action
+                .total
+                .map(|total| motion::playback_duration(total, speed_percent));
+            Some((elapsed, total))
         }
     }
 
@@ -885,6 +901,137 @@ fn paint_guide(draw: &DRAWITEMSTRUCT, foot: POINT) {
 mod tests {
     use super::*;
 
+    fn source() -> Source {
+        Source {
+            path: PathBuf::from("clip"),
+            canvas: [1, 1],
+            foot: [0, 0],
+        }
+    }
+
+    fn preview_clip(speed_percent: u16) -> PreviewClip {
+        PreviewClip {
+            source: source(),
+            options: ActionOptions {
+                speed_percent,
+                ..ActionOptions::default()
+            },
+        }
+    }
+
+    fn action(speeds: &[u16], started: Instant) -> ActionPreview {
+        ActionPreview {
+            id: 0,
+            clips: speeds.iter().map(|speed| preview_clip(*speed)).collect(),
+            current: 0,
+            group: speeds.len() > 1,
+            idle: source(),
+            style: (0, false),
+            playing: true,
+            switching: false,
+            error: None,
+            frame: None,
+            queued: None,
+            clock: Some((started, 0)),
+            first_pts: Some(0),
+            total: None,
+            ended: false,
+            layout: None,
+        }
+    }
+
+    fn frame(pts: i64, millis: u64) -> Frame {
+        Frame {
+            pixels: Vec::new(),
+            canvas: 1,
+            total: None,
+            pts,
+            duration: Duration::from_millis(millis),
+        }
+    }
+
+    #[test]
+    fn preview_deadlines_and_late_rebase_follow_speed() {
+        let started = Instant::now();
+        let mut preview = action(&[200], started);
+        let first = frame(80_000, 100);
+        let due = preview.due(&first, started);
+        assert_eq!(due, started + Duration::from_millis(40));
+        preview.queued = Some((due, Some(first)));
+        assert!(preview.advance(due - Duration::from_millis(1)).is_none());
+        assert!(preview.advance(due).is_some());
+        assert_eq!(preview.clock, Some((started, 0)));
+
+        let late = frame(200_000, 100);
+        let due = preview.due(&late, started);
+        assert_eq!(due, started + Duration::from_millis(100));
+        preview.queued = Some((due, Some(late)));
+        let now = due + Duration::from_millis(50);
+        assert!(preview.advance(now).is_some());
+        assert_eq!(preview.clock, Some((now, 200_000)));
+    }
+
+    #[test]
+    fn preview_eof_holds_the_last_frame_for_the_scaled_duration() {
+        let started = Instant::now();
+        let mut action = action(&[200], started);
+        action.frame = Some(frame(0, 100));
+        let mut preview = Preview {
+            action: Some(action),
+            ..Preview::default()
+        };
+        let (requests, _receiver) = std::sync::mpsc::channel::<Request>();
+
+        assert!(preview.action_finished(0, Ok(None), Some(Duration::from_secs(1)), &requests));
+
+        let (due, frame) = preview.action.as_ref().unwrap().queued.as_ref().unwrap();
+        assert_eq!(*due, started + Duration::from_millis(50));
+        assert!(frame.is_none());
+    }
+
+    #[test]
+    fn preview_progress_reports_scaled_time() {
+        let started = Instant::now();
+        let mut action = action(&[200], started);
+        action.frame = Some(frame(200_000, 100));
+        action.total = Some(Duration::from_secs(1));
+        let mut preview = Preview {
+            action: Some(action),
+            ..Preview::default()
+        };
+        assert_eq!(
+            preview.action_progress(),
+            Some((Duration::from_millis(100), Some(Duration::from_millis(500))))
+        );
+
+        preview.action.as_mut().unwrap().ended = true;
+        assert_eq!(
+            preview.action_progress(),
+            Some((Duration::from_millis(150), Some(Duration::from_millis(150))))
+        );
+    }
+
+    #[test]
+    fn group_preview_applies_each_clips_speed() {
+        let started = Instant::now();
+        let mut preview = action(&[200, 50], started);
+        preview.frame = Some(frame(0, 100));
+        preview.queued = Some((started, None));
+        assert!(preview.advance(started).is_none());
+        assert_eq!(preview.current, 1);
+        assert!(preview.clock.is_none());
+
+        let first = frame(500_000, 100);
+        preview.first_pts = Some(first.pts);
+        preview.queued = Some((started, Some(first)));
+        assert!(preview.advance(started).is_some());
+        assert_eq!(preview.clock, Some((started, 500_000)));
+        assert_eq!(
+            preview.due(&frame(600_000, 100), started),
+            started + Duration::from_millis(200)
+        );
+    }
+
     #[test]
     fn changing_avatar_discards_an_outstanding_preview_result() {
         let mut preview = Preview::default();
@@ -901,6 +1048,7 @@ mod tests {
             2,
             Ok(Frame {
                 pixels: vec![1, 2, 3, 255],
+                total: None,
                 canvas: 1,
                 pts: 0,
                 duration: Duration::ZERO,

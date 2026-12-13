@@ -62,7 +62,9 @@ impl Pet {
         if self.drag.as_ref().is_some_and(|drag| drag.held) {
             return Some(Pose::held(self.store.settings.squash_strength / 100.));
         }
-        self.press.as_ref().map(|press| press.pose)
+        self.physics
+            .pose()
+            .or_else(|| self.press.as_ref().map(|press| press.pose))
     }
 
     pub(super) fn press_tick(&mut self, now: Instant) {

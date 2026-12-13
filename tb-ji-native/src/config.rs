@@ -49,6 +49,51 @@ impl<'de> Deserialize<'de> for AvatarMode {
     }
 }
 
+/// How a plain click on the pet behaves: play a random click action, keep the
+/// legacy squash/wobble press, split evenly between both, stay still, or play
+/// the action and the press together.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClickMode {
+    #[default]
+    Random,
+    Press,
+    Mixed,
+    Off,
+    Together,
+}
+
+impl<'de> Deserialize<'de> for ClickMode {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        // Older files stored the random-click toggle as a boolean: `true`
+        // enabled random click actions and `false` kept only the press effect.
+        // A missing field falls back to the default; any other type is invalid.
+        Ok(match Value::deserialize(deserializer)? {
+            Value::Bool(true) => Self::Random,
+            Value::Bool(false) => Self::Press,
+            Value::String(mode) => match mode.as_str() {
+                "random" => Self::Random,
+                "press" => Self::Press,
+                "mixed" => Self::Mixed,
+                "off" => Self::Off,
+                "together" => Self::Together,
+                other => {
+                    return Err(<D::Error as serde::de::Error>::custom(format!(
+                        "unknown click mode: {other}"
+                    )))
+                }
+            },
+            value => {
+                return Err(<D::Error as serde::de::Error>::custom(format!(
+                    "invalid click mode: {value}"
+                )))
+            }
+        })
+    }
+}
+
 fn press_effect_mode<'de, D>(
     deserializer: D,
 ) -> std::result::Result<Option<crate::press_motion::Mode>, D::Error>
@@ -125,6 +170,9 @@ pub struct Settings {
     pub speech_x: i32,
     pub speech_y: i32,
     pub speech_interval_minutes: f64,
+    /// Speak the built-in dream lines while asleep. Only active together with
+    /// [`Self::speech_enabled`].
+    pub dream_talk: bool,
     pub custom_lines: Vec<String>,
     pub press_squash_lines: Vec<String>,
     pub focus_timer_enabled: bool,
@@ -139,14 +187,41 @@ pub struct Settings {
     pub recycle_drop_enabled: bool,
     pub recycle_drop_skip_confirmation: bool,
     pub wander_enabled: bool,
+    pub autonomy_enabled: bool,
+    pub autonomy_interval_seconds: u16,
+    pub category_weights: [u16; 6],
+    pub video_walk: bool,
+    #[serde(alias = "clickActionsEnabled")]
+    pub click_mode: ClickMode,
+    /// Action bindings shared by every trigger surface: the key is an event
+    /// name or a full custom line and the value is an action ID (`wave` or
+    /// `imported:<stem>`). Missing keys mean "no action".
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) event_actions: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) ambient_actions: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) click_actions: BTreeMap<String, String>,
+    pub idle_actions_enabled: bool,
     pub idle_state_enabled: bool,
     pub idle_delay_seconds: f64,
+    pub idle_interval_seconds: f64,
     pub sleep_delay_seconds: f64,
+    pub random_sleep: bool,
     pub idle_snap_enabled: bool,
     pub idle_wake_on_input: bool,
     pub edge_snap_enabled: bool,
     pub edge_snap_distance: f64,
     pub drag_return_to_edge_enabled: bool,
+    /// Drag physics: elastic follow while the pet is held, an optional throw on
+    /// release, plus that throw's gravity, bounce and impact feedback. The
+    /// three throw details keep their own saved value; only the panel gates
+    /// them on `drag_throw`.
+    pub drag_elastic: bool,
+    pub drag_throw: bool,
+    pub throw_gravity: bool,
+    pub throw_bounce: bool,
+    pub impact_feedback: bool,
     pub bottom_pinned: bool,
     /// The work-area edge the pet last landed on. A missing field in an older
     /// file stays empty so the main flow can infer the edge from the flush
@@ -222,6 +297,7 @@ impl Default for Settings {
             speech_x: 8,
             speech_y: 80,
             speech_interval_minutes: 8.,
+            dream_talk: false,
             custom_lines: Vec::new(),
             press_squash_lines: Vec::new(),
             focus_timer_enabled: true,
@@ -236,14 +312,30 @@ impl Default for Settings {
             recycle_drop_enabled: true,
             recycle_drop_skip_confirmation: false,
             wander_enabled: false,
+            autonomy_enabled: false,
+            autonomy_interval_seconds: 60,
+            category_weights: [40, 20, 10, 20, 5, 5],
+            video_walk: false,
+            click_mode: ClickMode::default(),
+            event_actions: BTreeMap::new(),
+            ambient_actions: BTreeMap::new(),
+            click_actions: BTreeMap::new(),
+            idle_actions_enabled: true,
             idle_state_enabled: false,
             idle_delay_seconds: 120.,
+            idle_interval_seconds: 30.,
             sleep_delay_seconds: 600.,
+            random_sleep: false,
             idle_snap_enabled: false,
             idle_wake_on_input: true,
             edge_snap_enabled: false,
             edge_snap_distance: 24.,
             drag_return_to_edge_enabled: false,
+            drag_elastic: true,
+            drag_throw: false,
+            throw_gravity: true,
+            throw_bounce: true,
+            impact_feedback: true,
             bottom_pinned: true,
             landed_edge: None,
             x: None,
@@ -324,7 +416,12 @@ impl Settings {
         settings.edge_snap_distance = settings.edge_snap_distance.clamp(0., 160.);
         settings.follow_mouse_interval_ms = settings.follow_mouse_interval_ms.clamp(1., 100.);
         settings.idle_delay_seconds = settings.idle_delay_seconds.clamp(30., 1800.);
+        settings.idle_interval_seconds = settings.idle_interval_seconds.clamp(30., 600.);
         settings.sleep_delay_seconds = settings.sleep_delay_seconds.clamp(60., 3600.);
+        settings.autonomy_interval_seconds = settings.autonomy_interval_seconds.clamp(15, 600);
+        for weight in &mut settings.category_weights {
+            *weight = (*weight).min(100);
+        }
         settings.peek_visible_pixels = settings.peek_visible_pixels.clamp(24., 180.);
         settings.peek_trigger_distance = settings.peek_trigger_distance.clamp(8., 240.);
         settings.proximity_reaction_distance =
@@ -452,16 +549,43 @@ impl Store {
         id: &str,
         options: crate::motion::ActionOptions,
     ) -> Result<()> {
-        let previous = self.settings.builtin_actions.insert(id.to_owned(), options);
+        self.commit_builtin_actions(std::iter::once((id.to_owned(), options)))
+    }
+
+    /// Applies every builtin override with a single settings write, so a batch
+    /// cannot leave the file holding only some of the requested values. A
+    /// failed write restores the touched entries and the previous dirty flag.
+    pub(super) fn save_builtin_actions(
+        &mut self,
+        updates: Vec<(String, crate::motion::ActionOptions)>,
+    ) -> Result<()> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        self.commit_builtin_actions(updates)
+    }
+
+    fn commit_builtin_actions(
+        &mut self,
+        updates: impl IntoIterator<Item = (String, crate::motion::ActionOptions)>,
+    ) -> Result<()> {
         let was_dirty = self.dirty;
+        let mut previous = Vec::new();
+        for (id, options) in updates {
+            let replaced = self.settings.builtin_actions.insert(id.clone(), options);
+            previous.push((id, replaced));
+        }
         self.dirty = true;
         if let Err(error) = self.save() {
-            if let Some(previous) = previous {
-                self.settings
-                    .builtin_actions
-                    .insert(id.to_owned(), previous);
-            } else {
-                self.settings.builtin_actions.remove(id);
+            for (id, replaced) in previous.into_iter().rev() {
+                match replaced {
+                    Some(options) => {
+                        self.settings.builtin_actions.insert(id, options);
+                    }
+                    None => {
+                        self.settings.builtin_actions.remove(&id);
+                    }
+                }
             }
             self.dirty = was_dirty;
             return Err(error);
@@ -966,5 +1090,252 @@ mod tests {
         assert_eq!(saved.scale, 0.8);
         assert_eq!(saved.avatar_path, None);
         assert_eq!(saved.speech_font_path, None);
+    }
+
+    #[test]
+    fn maps_the_legacy_click_toggle_and_defaults_a_missing_mode_to_random() {
+        let temp = Temp::new("click-mode");
+        let path = temp.settings();
+        for (file, expected) in [
+            (json!({"clickActionsEnabled": true}), ClickMode::Random),
+            (json!({"clickActionsEnabled": false}), ClickMode::Press),
+            (json!({}), ClickMode::Random),
+            (json!({"clickMode": "random"}), ClickMode::Random),
+            (json!({"clickMode": "press"}), ClickMode::Press),
+            (json!({"clickMode": "mixed"}), ClickMode::Mixed),
+            (json!({"clickMode": "off"}), ClickMode::Off),
+            (json!({"clickMode": "together"}), ClickMode::Together),
+        ] {
+            write(&path, &file);
+            assert_eq!(
+                Settings::read(&path).unwrap().click_mode,
+                expected,
+                "{file}"
+            );
+        }
+        write(&path, &json!({"clickMode": "spin"}));
+        let error = Settings::read(&path).err().unwrap().to_string();
+        assert!(error.contains("unknown click mode"), "{error}");
+        write(&path, &json!({"clickMode": 1}));
+        assert!(Settings::read(&path).is_err());
+
+        write(&path, &json!({"clickActionsEnabled": false}));
+        let saved = serde_json::to_value(Settings::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["clickMode"], json!("press"));
+        assert!(saved.get("clickActionsEnabled").is_none());
+
+        write(&path, &json!({"clickMode": "together"}));
+        let saved = serde_json::to_value(Settings::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["clickMode"], json!("together"));
+    }
+
+    #[test]
+    fn saves_all_builtin_overrides_in_a_single_write() {
+        let temp = Temp::new("builtin-batch");
+        let path = temp.settings();
+        write(
+            &path,
+            &json!({"builtinActions": {"stretch": {"speed_percent": 150}}}),
+        );
+        let mut store = store(&path).unwrap();
+        let mut slower = crate::motion::ActionOptions::default();
+        slower.speed_percent = 50;
+        let mut faster = crate::motion::ActionOptions::default();
+        faster.speed_percent = 200;
+        store
+            .save_builtin_actions(vec![
+                ("stretch".to_owned(), slower),
+                ("wave".to_owned(), faster),
+            ])
+            .unwrap();
+        assert!(!store.dirty);
+
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved["builtinActions"]["stretch"]["speed_percent"],
+            json!(50)
+        );
+        assert_eq!(saved["builtinActions"]["wave"]["speed_percent"], json!(200));
+        // A single write leaves the pre-update file as the backup; a second
+        // write would have moved the intermediate value there instead.
+        let backup: Value =
+            serde_json::from_slice(&fs::read(sibling(&path, ".bak")).unwrap()).unwrap();
+        assert_eq!(
+            backup["builtinActions"]["stretch"]["speed_percent"],
+            json!(150)
+        );
+        assert!(backup["builtinActions"].get("wave").is_none(), "{backup}");
+    }
+
+    #[test]
+    fn an_empty_builtin_batch_leaves_the_settings_untouched() {
+        let temp = Temp::new("builtin-batch-empty");
+        let path = temp.settings();
+        write(
+            &path,
+            &json!({"builtinActions": {"stretch": {"speed_percent": 150}}}),
+        );
+        let mut store = store(&path).unwrap();
+        store.save_builtin_actions(Vec::new()).unwrap();
+        assert!(!store.dirty);
+        assert!(!sibling(&path, ".bak").exists());
+    }
+
+    #[test]
+    fn restores_builtin_overrides_and_dirty_when_a_write_fails() {
+        let temp = Temp::new("builtin-batch-rollback");
+        let path = temp.settings();
+        write(
+            &path,
+            &json!({"builtinActions": {"stretch": {"speed_percent": 150}}}),
+        );
+        let mut store = store(&path).unwrap();
+        // A directory where the atomic write needs its temporary file makes
+        // every save fail before the primary file is touched.
+        fs::create_dir(sibling(&path, ".tmp")).unwrap();
+        let mut options = crate::motion::ActionOptions::default();
+        options.speed_percent = 50;
+
+        assert!(store
+            .save_builtin_actions(vec![
+                ("stretch".to_owned(), options.clone()),
+                ("wave".to_owned(), options.clone()),
+            ])
+            .is_err());
+        assert_eq!(store.settings.builtin_actions.len(), 1);
+        assert_eq!(store.settings.builtin_actions["stretch"].speed_percent, 150);
+        assert!(!store.dirty);
+
+        // The single-item entry point rolls back through the same helper.
+        assert!(store.save_builtin_action("stretch", options).is_err());
+        assert_eq!(store.settings.builtin_actions["stretch"].speed_percent, 150);
+        assert!(!store.dirty);
+
+        fs::remove_dir(sibling(&path, ".tmp")).unwrap();
+        store
+            .save_builtin_action("stretch", crate::motion::ActionOptions::default())
+            .unwrap();
+        assert_eq!(store.settings.builtin_actions["stretch"].speed_percent, 100);
+        assert!(!store.dirty);
+    }
+
+    #[test]
+    fn saving_a_legacy_builtin_override_keeps_its_new_fields_inheritable() {
+        let temp = Temp::new("legacy-builtin-options");
+        let path = temp.settings();
+        fs::write(&path, b"{").unwrap();
+        let backup = sibling(&path, ".bak");
+        write(
+            &backup,
+            &json!({
+                "builtinActions": {
+                    "stretch": {"label": "自定义伸懒腰", "speed_percent": 150}
+                }
+            }),
+        );
+        let store = store(&path).unwrap();
+        assert_eq!(store.settings.builtin_actions["stretch"].speed_percent, 150);
+        // The backup restore and every later save keep the newer fields
+        // absent, so the next catalog load still inherits the manifest's
+        // category, autonomy flag and cooldown.
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let stretch = &saved["builtinActions"]["stretch"];
+        assert!(stretch.get("category").is_none(), "{stretch}");
+        assert!(stretch.get("autonomous").is_none(), "{stretch}");
+        assert!(stretch.get("cooldown_seconds").is_none(), "{stretch}");
+
+        let mut store = store;
+        store.settings.scale = 0.8;
+        store.dirty = true;
+        store.save().unwrap();
+        let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let stretch = &saved["builtinActions"]["stretch"];
+        assert!(stretch.get("category").is_none(), "{stretch}");
+        assert!(stretch.get("autonomous").is_none(), "{stretch}");
+        assert!(stretch.get("cooldown_seconds").is_none(), "{stretch}");
+        assert_eq!(stretch["speed_percent"], 150);
+    }
+
+    #[test]
+    fn defaults_and_clamps_the_autonomy_settings() {
+        let temp = Temp::new("autonomy");
+        let path = temp.settings();
+        write(&path, &json!({}));
+        let legacy = Settings::read(&path).unwrap();
+        assert!(!legacy.autonomy_enabled);
+        assert_eq!(legacy.autonomy_interval_seconds, 60);
+        assert_eq!(legacy.category_weights, [40, 20, 10, 20, 5, 5]);
+        assert!(!legacy.video_walk);
+
+        for (value, expected) in [
+            (0_u16, 15_u16),
+            (14, 15),
+            (15, 15),
+            (420, 420),
+            (600, 600),
+            (601, 600),
+            (u16::MAX, 600),
+        ] {
+            write(
+                &path,
+                &json!({"autonomyEnabled": true, "autonomyIntervalSeconds": value}),
+            );
+            let settings = Settings::read(&path).unwrap();
+            assert_eq!(settings.autonomy_interval_seconds, expected, "{value}");
+            assert!(settings.autonomy_enabled);
+        }
+
+        write(
+            &path,
+            &json!({"categoryWeights": [0, 1, 100, 101, 65535, 50], "videoWalk": true}),
+        );
+        let settings = Settings::read(&path).unwrap();
+        assert_eq!(settings.category_weights, [0, 1, 100, 100, 100, 50]);
+        assert!(settings.video_walk);
+        let saved = serde_json::to_value(&settings).unwrap();
+        assert_eq!(saved["autonomyIntervalSeconds"], json!(60));
+        assert_eq!(saved["categoryWeights"], json!([0, 1, 100, 100, 100, 50]));
+    }
+
+    #[test]
+    fn defaults_the_dream_talk_and_random_sleep_switches() {
+        let temp = Temp::new("dream-switches");
+        let path = temp.settings();
+        write(&path, &json!({}));
+        let defaults = Settings::read(&path).unwrap();
+        assert!(!defaults.dream_talk);
+        assert!(!defaults.random_sleep);
+        let saved = serde_json::to_value(&defaults).unwrap();
+        assert_eq!(saved["dreamTalk"], json!(false));
+        assert_eq!(saved["randomSleep"], json!(false));
+
+        write(&path, &json!({"dreamTalk": true, "randomSleep": true}));
+        let enabled = Settings::read(&path).unwrap();
+        assert!(enabled.dream_talk);
+        assert!(enabled.random_sleep);
+        let saved = serde_json::to_value(&enabled).unwrap();
+        assert_eq!(saved["dreamTalk"], json!(true));
+        assert_eq!(saved["randomSleep"], json!(true));
+    }
+
+    #[test]
+    fn defaults_and_clamps_the_idle_action_interval() {
+        let temp = Temp::new("idle-interval");
+        let path = temp.settings();
+        for (file, expected) in [
+            (json!({}), 30.),
+            (json!({"idleIntervalSeconds": 10}), 30.),
+            (json!({"idleIntervalSeconds": 30}), 30.),
+            (json!({"idleIntervalSeconds": 45.5}), 45.5),
+            (json!({"idleIntervalSeconds": 600}), 600.),
+            (json!({"idleIntervalSeconds": 601}), 600.),
+        ] {
+            write(&path, &file);
+            assert_eq!(
+                Settings::read(&path).unwrap().idle_interval_seconds,
+                expected,
+                "{file}"
+            );
+        }
     }
 }
