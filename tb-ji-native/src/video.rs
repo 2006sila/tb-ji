@@ -4,7 +4,10 @@ use std::{
     os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     ptr::NonNull,
-    sync::mpsc::{self, Receiver, Sender},
+    sync::{
+        mpsc::{self, Receiver, Sender},
+        Arc,
+    },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -221,15 +224,11 @@ fn first_frame(path: &Path) -> Result<ClipThumbnail, String> {
     })
 }
 
-fn probe_action_frame(path: &Path) -> crate::Result<ClipThumbnail> {
+pub(super) fn probe_action(path: &Path) -> crate::Result<ClipThumbnail> {
     first_frame(path).map_err(|error| {
         eprintln!("导入动作 {}：{error}", path.display());
         format!("{error}；请使用可解码的透明 VP9 WebM").into()
     })
-}
-
-pub(super) fn probe_action(path: &Path) -> crate::Result<()> {
-    probe_action_frame(path).map(drop)
 }
 
 /// Copies a user-selected VP9 WebM into the action library. The staged copy is
@@ -257,7 +256,7 @@ fn import_action(source: &Path, directory: &Path) -> Result<(PathBuf, ClipThumbn
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("{}: {error}", sidecar.display())),
     }
-    let (thumb, staged) = config::import_asset(source, directory, "tmp", probe_action_frame)
+    let (thumb, staged) = config::import_asset(source, directory, "tmp", probe_action)
         .map_err(|error| format!("{error}（{}）", name.to_string_lossy()))?;
     if let Err(error) = publish_new(&staged, &target) {
         if let Err(cleanup) = fs::remove_file(&staged) {
@@ -335,13 +334,13 @@ pub enum Response {
     Preview(u64, Result<Frame, String>),
     ActionPreview(u64, Result<Option<Frame>, String>, Option<Duration>),
     ImportedAction(Result<(PathBuf, ClipThumbnail), String>),
-    Thumbnail(PathBuf, Result<ClipThumbnail, String>),
+    Thumbnail(Arc<Path>, Result<ClipThumbnail, String>),
     Next(u64, Result<Option<Frame>, String>),
 }
 
 enum ImportRequest {
     Action(PathBuf, PathBuf),
-    Thumbnail(PathBuf),
+    Thumbnail(Arc<Path>),
     Stop,
 }
 
@@ -628,6 +627,11 @@ impl Worker {
                                 };
                                 diagnostics::decode_failed(kind, code, started.elapsed());
                             }
+                            // The UI owns the displayed frame, including its final hold time.
+                            // Keep a live decoder for failed switches, but never one at EOF.
+                            if !matches!(&result, Ok(Some(_))) {
+                                drop(active.take());
+                            }
                             Response::Next(id, result)
                         }
                         Request::Clear => {
@@ -713,7 +717,7 @@ impl Worker {
             .map_err(|_| "动作导入线程已停止，请重启应用后重试".into())
     }
 
-    pub(super) fn thumbnail(&self, path: PathBuf) -> bool {
+    pub(super) fn thumbnail(&self, path: Arc<Path>) -> bool {
         self.import_requests
             .send(ImportRequest::Thumbnail(path))
             .is_ok()

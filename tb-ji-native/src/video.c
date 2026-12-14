@@ -1,3 +1,4 @@
+#include <emmintrin.h>
 #include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -242,6 +243,32 @@ int tbji_video_seek(Decoder *video, int64_t timestamp_us, char *error, size_t ca
     return 0;
 }
 
+/* SSE2 is baseline on Windows x64. Keep alpha itself by giving it a factor of
+ * 255. For 0 <= x <= 255*255, ((x+128)*257)>>16 equals (x+127)/255. */
+static inline __m128i premultiply_pair(__m128i bgra) {
+    __m128i alpha = _mm_shufflelo_epi16(bgra, _MM_SHUFFLE(3, 3, 3, 3));
+    alpha = _mm_shufflehi_epi16(alpha, _MM_SHUFFLE(3, 3, 3, 3));
+    alpha = _mm_or_si128(alpha, _mm_set_epi16(255, 0, 0, 0, 255, 0, 0, 0));
+    __m128i product = _mm_mullo_epi16(bgra, alpha);
+    return _mm_mulhi_epu16(_mm_add_epi16(product, _mm_set1_epi16(128)), _mm_set1_epi16(257));
+}
+
+static void premultiply_row(uint8_t *pixel, int width) {
+    const __m128i zero = _mm_setzero_si128();
+    for (; width >= 4; width -= 4, pixel += 16) {
+        __m128i bgra = _mm_loadu_si128((const __m128i *)pixel);
+        __m128i lo = premultiply_pair(_mm_unpacklo_epi8(bgra, zero));
+        __m128i hi = premultiply_pair(_mm_unpackhi_epi8(bgra, zero));
+        _mm_storeu_si128((__m128i *)pixel, _mm_packus_epi16(lo, hi));
+    }
+    for (; width > 0; --width, pixel += 4) {
+        unsigned alpha = pixel[3];
+        pixel[0] = (uint8_t)((pixel[0] * alpha + 127) / 255);
+        pixel[1] = (uint8_t)((pixel[1] * alpha + 127) / 255);
+        pixel[2] = (uint8_t)((pixel[2] * alpha + 127) / 255);
+    }
+}
+
 static int scale_frame(Decoder *video, int canvas, uint8_t *pixels, char *error, size_t capacity) {
     AVFrame *frame = video->frame;
     if (frame->width <= 0 || frame->height <= 0 || frame->width > TBJI_MAX_DECODE_SIDE ||
@@ -306,13 +333,7 @@ static int scale_frame(Decoder *video, int canvas, uint8_t *pixels, char *error,
         0, frame->height, planes, strides);
     if (result != height) return fail(error, capacity, "convert BGRA frame", result < 0 ? result : AVERROR_INVALIDDATA);
     for (int row = 0; row < height; ++row) {
-        uint8_t *pixel = top + row * stride;
-        for (int column = 0; column < width; ++column, pixel += 4) {
-            unsigned alpha = pixel[3];
-            pixel[0] = (uint8_t)((pixel[0] * alpha + 127) / 255);
-            pixel[1] = (uint8_t)((pixel[1] * alpha + 127) / 255);
-            pixel[2] = (uint8_t)((pixel[2] * alpha + 127) / 255);
-        }
+        premultiply_row(top + row * stride, width);
     }
     return 1;
 }

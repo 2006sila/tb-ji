@@ -28,6 +28,7 @@ pub(super) struct Controls {
     gear_rect: Option<RECT>,
     decision_rect: Option<RECT>,
     pub hovered: bool,
+    pub hover_armed: bool,
     pub pressed: Option<u32>,
 }
 

@@ -13,6 +13,24 @@ pub(super) struct State {
     pub peek: peek::State,
     pub proximity: proximity::State,
     cursor_unavailable: bool,
+    last_hover: Option<Instant>,
+}
+
+impl State {
+    pub(super) fn acknowledge_hover(&mut self, now: Instant) {
+        if self
+            .last_hover
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_secs(8))
+        {
+            self.last_hover = Some(now);
+            self.next = None;
+        }
+    }
+
+    fn responding(&self, now: Instant) -> bool {
+        self.last_hover
+            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(240))
+    }
 }
 
 pub(super) fn offset_rect(rect: RECT, offset: POINT) -> RECT {
@@ -149,6 +167,14 @@ impl Pet {
                             settings.proximity_reaction_amplitude,
                             settings.proximity_reaction_mode,
                         );
+                        // Ease back toward neutral once, then resume the configured lean.
+                        if self.desktop.responding(now)
+                            && self.controls.hovered
+                            && self.hover_allowed()
+                        {
+                            reaction.angle *= 0.35;
+                            reaction.dx *= 0.35;
+                        }
                         reaction.dx *= f64::from(self.dpi) / 96.;
                         reaction
                     });
@@ -190,6 +216,19 @@ impl Pet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hover_returns_to_rest_and_ignores_immediate_reentry() {
+        let now = Instant::now();
+        let mut state = State::default();
+        state.acknowledge_hover(now);
+        assert!(state.responding(now + Duration::from_millis(180)));
+        assert!(!state.responding(now + Duration::from_millis(240)));
+        state.acknowledge_hover(now + Duration::from_secs(2));
+        assert!(!state.responding(now + Duration::from_secs(2)));
+        state.acknowledge_hover(now + Duration::from_secs(8));
+        assert!(state.responding(now + Duration::from_secs(8)));
+    }
 
     #[test]
     fn mirrored_silhouettes_expose_the_opposite_side() {

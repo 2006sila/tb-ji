@@ -3,7 +3,42 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{panel, scene::Bubble, speech_lines, Pet, Result};
+use crate::{focus, idle, panel, rest_clock::RestClock, scene::Bubble, speech_lines, Pet, Result};
+use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
+
+#[derive(Default)]
+pub(super) struct Companion {
+    away_at: Option<Instant>,
+    clock: RestClock,
+    pub next_sample: Option<Instant>,
+}
+
+impl Companion {
+    pub(super) fn interact(&mut self, now: Instant) {
+        self.away_at = Some(now + Duration::from_secs(30 * 60));
+    }
+
+    fn line(&mut self, now: Instant, custom: &[String]) -> Cow<'static, str> {
+        let (context, general, _) = crate::sample();
+        if custom.is_empty() {
+            let mut local = SYSTEMTIME::default();
+            unsafe { GetLocalTime(&mut local) };
+            let away = self.away_at.is_some_and(|due| now >= due);
+            if let Some(text) = speech_lines::contextual(local.wHour, away, context) {
+                if away {
+                    self.away_at = None;
+                }
+                return Cow::Borrowed(text);
+            }
+        }
+        speech_lines::choose(custom, false, general)
+    }
+
+    pub(super) fn reset_break(&mut self) {
+        self.next_sample = None;
+        self.clock = RestClock::default();
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Priority {
@@ -46,12 +81,53 @@ fn dream_action(now: Instant, due: Option<Instant>) -> (Instant, bool) {
 }
 
 impl Pet {
+    fn break_tick(&mut self, now: Instant) -> Result<()> {
+        if !self.store.settings.break_nudge
+            || self.rest.sleeping()
+            || self.store.settings.focus_session.state != focus::Phase::Idle
+        {
+            if self.companion.next_sample.is_some() {
+                self.companion.reset_break();
+            }
+            return Ok(());
+        }
+        if self.companion.next_sample.is_some_and(|due| now < due) {
+            return Ok(());
+        }
+        let elapsed = match idle::input_elapsed() {
+            Ok(elapsed) => elapsed,
+            Err(error) => {
+                eprintln!("休息提醒无法读取系统空闲时间：{error}");
+                self.companion.next_sample = Some(now + Duration::from_secs(30));
+                return Ok(());
+            }
+        };
+        self.companion.next_sample = Some(now + crate::rest_clock::next_delay(elapsed));
+        let can_display = self.drag.is_none()
+            && !self.physics.flying()
+            && !self.recycle.pending()
+            && self.drop_count == 0
+            && !self.desktop.peek.is_hidden()
+            && !self.floating_speech.dragging()
+            && self.displayed.is_some()
+            && !self.bubble.as_ref().is_some_and(|b| now < b.timer);
+        if self.companion.clock.sample(now, elapsed, can_display) {
+            self.set_bubble(
+                Cow::Borrowed("已经忙了 50 分钟啦，起来走走，看看远处吧。"),
+                now,
+                Priority::Notice,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(super) fn speech_tick(&mut self, now: Instant) -> Result<()> {
         if !self.visible {
             self.speech_at = None;
             self.dream_at = None;
             return Ok(());
         }
+        self.break_tick(now)?;
         if self.rest.sleeping()
             && self.store.settings.speech_enabled
             && self.store.settings.dream_talk
@@ -90,8 +166,8 @@ impl Pet {
             .replace(now + interval(settings.speech_interval_minutes));
         if due.is_some() && self.drag.is_none() && self.displayed.is_some() && !self.focus_pending()
         {
-            let line = speech_lines::choose(&settings.custom_lines, false, crate::sample().0);
             if self.can_say(now, Priority::Ambient) {
+                let line = self.companion.line(now, &settings.custom_lines);
                 if let Err(error) = self.play_ambient_line(&line) {
                     eprintln!("随机台词动作播放失败：{error}");
                 }
@@ -187,6 +263,21 @@ impl Pet {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_lines_keep_priority_and_a_new_interaction_rearms_the_away_line() {
+        let mut companion = Companion::default();
+        let now = Instant::now();
+        companion.interact(now);
+        let due = now + Duration::from_secs(1800);
+        let away = speech_lines::contextual(12, true, 0.).unwrap();
+        assert_ne!(companion.line(due - Duration::from_secs(1), &[]), away);
+        assert_eq!(companion.line(due, &["自己的台词".into()]), "自己的台词");
+        assert_eq!(companion.line(due, &[]), away);
+        assert_ne!(companion.line(due + Duration::from_secs(600), &[]), away);
+        companion.interact(due);
+        assert_eq!(companion.line(due + Duration::from_secs(1800), &[]), away);
+    }
 
     #[test]
     fn dream_schedule_starts_after_thirty_seconds_and_repeats_every_ninety() {

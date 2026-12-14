@@ -41,6 +41,10 @@ pub const ROWS: i32 = 720;
 const COUNT: usize = 6;
 pub const END: i32 = ROWS + COUNT as i32 * 6;
 
+pub(super) fn is_row(id: i32) -> bool {
+    (ROWS..END).contains(&id) || (BATCH_FIRST..BATCH_ROW_END).contains(&id)
+}
+
 pub(super) fn layout(width: i32, height: i32, place: &mut impl FnMut(i32, i32, i32, i32, i32)) {
     let left = 180;
     let right = width - 26;
@@ -148,29 +152,28 @@ impl Panel {
             self.control(instance, "STATIC", title, HEAD + i as i32, SS_CENTER as u32)?;
         }
         self.control(instance, "STATIC", "多选", BATCH_HEAD, SS_CENTER as u32)?;
-        for row in 0..COUNT as i32 {
-            self.control(
-                instance,
-                "BUTTON",
-                "",
-                BATCH_FIRST + row,
-                WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-            )?;
-        }
-        for id in ROWS..END {
+        Ok(())
+    }
+
+    pub(super) fn create_grid_rows(
+        &self,
+        instance: windows_sys::Win32::Foundation::HINSTANCE,
+    ) -> io::Result<()> {
+        let rows = (BATCH_FIRST..BATCH_ROW_END).chain(ROWS..END);
+        for id in rows.clone() {
             let col = (id - ROWS) % 6;
-            let style = if (1..=4).contains(&col) {
-                BS_AUTOCHECKBOX as u32
-            } else {
-                0
-            };
-            self.control(
-                instance,
-                "BUTTON",
-                if col == 5 { "试播" } else { "" },
-                id,
-                WS_TABSTOP | style,
-            )?;
+            let check = id >= BATCH_FIRST || (1..=4).contains(&col);
+            let style = if check { BS_AUTOCHECKBOX as u32 } else { 0 };
+            let label = if !check && col == 5 { "试播" } else { "" };
+            if let Err(error) = self.control(instance, "BUTTON", label, id, WS_TABSTOP | style) {
+                for created in rows.take_while(|&created| created != id).chain([id]) {
+                    let item = self.item(created);
+                    if !item.is_null() {
+                        unsafe { DestroyWindow(item) };
+                    }
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -264,12 +267,7 @@ impl Panel {
                 SendMessageW(self.item(ACTION_TRIGGER), CB_SETCURSEL, selection, 0);
             }
         }
-        if let Some((_, draft)) = self
-            .action_drafts
-            .borrow_mut()
-            .iter_mut()
-            .find(|(id, _)| id == &action.id)
-        {
+        if let Some(draft) = self.action_drafts.borrow_mut().get_mut(&action.id) {
             draft.trigger = Some(selection);
         }
     }
@@ -278,12 +276,7 @@ impl Panel {
         if self.action_editor_id() == id {
             self.set_action_speed(speed);
         }
-        if let Some((_, draft)) = self
-            .action_drafts
-            .borrow_mut()
-            .iter_mut()
-            .find(|(draft_id, _)| draft_id.as_str() == id)
-        {
+        if let Some(draft) = self.action_drafts.borrow_mut().get_mut(id) {
             draft.speed_percent = speed;
         }
     }

@@ -173,6 +173,8 @@ pub struct Settings {
     /// Speak the built-in dream lines while asleep. Only active together with
     /// [`Self::speech_enabled`].
     pub dream_talk: bool,
+    pub break_nudge: bool,
+    pub auto_pairs: bool,
     pub custom_lines: Vec<String>,
     pub press_squash_lines: Vec<String>,
     pub focus_timer_enabled: bool,
@@ -298,6 +300,8 @@ impl Default for Settings {
             speech_y: 80,
             speech_interval_minutes: 8.,
             dream_talk: false,
+            break_nudge: false,
+            auto_pairs: false,
             custom_lines: Vec::new(),
             press_squash_lines: Vec::new(),
             focus_timer_enabled: true,

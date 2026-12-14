@@ -22,7 +22,7 @@ use crate::{
 
 pub(super) const PACK_READY: u32 = WM_APP + 31;
 enum PackOutcome {
-    Imported(Vec<PathBuf>),
+    Imported(action_pack::Imported),
     Exported(usize),
 }
 
@@ -130,11 +130,16 @@ impl Pet {
             }
             grid::PAGE => return self.refresh_grid(0),
             panel::gallery::PAGE => {
-                return panel.fill_gallery(&self.catalog.actions, self.visible_actions(panel), 0)
+                return panel.fill_gallery(&self.catalog.actions, || self.visible_actions(panel), 0)
             }
             panel::ACTION_PAGE => (),
             _ => return,
         }
+        self.refresh_editor_list(preferred, false);
+    }
+
+    fn refresh_editor_list(&mut self, preferred: Option<usize>, filtering: bool) {
+        let panel = self.panel.as_ref().unwrap();
         let previous = self.action_editor_target();
         let visible = self.visible_actions(panel);
         let visible_row = |clip| visible.iter().position(|&index| index == clip);
@@ -173,7 +178,10 @@ impl Pet {
         panel.set_library_clips(visible);
         self.refresh_library_selection();
         panel.action_busy(self.action_ui.pack_busy() || self.media.action_importing);
-        self.refresh_action_successors(previous, preserve_editor);
+        // Filtering changes the list, never the successor graph or its labels.
+        if !filtering || previous != selected {
+            self.refresh_action_successors(previous, preserve_editor);
+        }
     }
 
     /// Selection-only refresh: the rows and their scroll position stay as they
@@ -302,11 +310,10 @@ impl Pet {
     }
 
     pub(super) fn action_preview_deadline(&self) -> Option<Instant> {
-        let panel = self
-            .panel
-            .as_ref()
-            .filter(|panel| panel.showing_actions())?;
-        panel.preview.borrow().action_deadline()
+        let panel = self.panel.as_ref()?;
+        let deadline = panel.preview.borrow().action_deadline()?;
+        // A hidden preview cannot consume the queued frame. Restore wakes the loop.
+        (panel.showing_actions() && panel.preview_visible()).then_some(deadline)
     }
 
     fn stop_action_preview(&mut self) {
@@ -576,7 +583,7 @@ impl Pet {
             if let Some(clip) = panel.gallery_clip(field) {
                 return self.open_library_clip(clip, false);
             }
-            panel.fill_gallery(&self.catalog.actions, self.visible_actions(panel), field);
+            panel.fill_gallery(&self.catalog.actions, || self.visible_actions(panel), field);
             return Ok(());
         }
         if panel.current_page() == grid::PAGE {
@@ -600,10 +607,13 @@ impl Pet {
                 self.stop_action_preview();
                 self.refresh_action_selection();
             }
+            panel::ACTION_QUERY | panel::ACTION_FILTER if !panel.showing_actions() => {
+                self.refresh_actions(None);
+            }
             panel::ACTION_QUERY | panel::ACTION_FILTER => {
                 self.clear_action_removal();
                 self.stop_action_preview();
-                self.refresh_actions(None);
+                self.refresh_editor_list(None, true);
                 self.dirty = true;
             }
             panel::ACTION_FAVORITE => {
@@ -847,8 +857,18 @@ impl Pet {
         let style = panel.action_preview_style();
         let a = &self.catalog.actions[clip];
         let next = if draft.next.is_none() {
-            self.sleep_preview_group(clip)
-                .map_or(self.catalog.idle, |group| group[1])
+            // The bound sleep loop repeats until a wake request, never to idle.
+            if self
+                .catalog
+                .bindings
+                .sleep
+                .is_some_and(|group| group[1] == clip)
+            {
+                clip
+            } else {
+                self.sleep_preview_group(clip)
+                    .map_or(self.catalog.idle, |group| group[1])
+            }
         } else {
             self.next_clip(draft.next.as_deref())
         };
@@ -942,7 +962,12 @@ impl Pet {
         self.stop_action_preview();
         let status = match self.catalog.remove_imported(clip) {
             Ok(()) => {
-                let id = &self.catalog.actions[clip].id;
+                let action = &self.catalog.actions[clip];
+                self.panel
+                    .as_ref()
+                    .unwrap()
+                    .forget_thumbnail(&action.source.path);
+                let id = &action.id;
                 let settings = &mut self.store.settings;
                 for bindings in [
                     &mut settings.ambient_actions,
@@ -993,7 +1018,8 @@ impl Pet {
             .spawn(move || {
                 let result = match import_catalog {
                     Some(catalog) => {
-                        action_pack::import(&path, &directory, catalog).map(PackOutcome::Imported)
+                        action_pack::import(&path, &directory, catalog, panel::gallery::CARD_COUNT)
+                            .map(PackOutcome::Imported)
                     }
                     None => action_pack::export(&path, &files).map(PackOutcome::Exported),
                 };
@@ -1032,10 +1058,15 @@ impl Pet {
         };
         self.action_ui.pack = None;
         let status = match result {
-            Ok(PackOutcome::Imported(paths)) if paths.is_empty() => {
+            Ok(PackOutcome::Imported(batch)) if batch.paths.is_empty() => {
                 "动作已存在，无需重复导入。".into()
             }
-            Ok(PackOutcome::Imported(paths)) => {
+            Ok(PackOutcome::Imported(action_pack::Imported { paths, thumbnails })) => {
+                if let Some(panel) = &self.panel {
+                    for (path, thumb) in paths.iter().zip(thumbnails) {
+                        panel.store_library_thumbnail(path, Ok(thumb));
+                    }
+                }
                 let count = paths.len();
                 let first = self.catalog.actions.len();
                 for path in paths {

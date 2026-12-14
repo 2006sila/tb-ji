@@ -82,7 +82,7 @@ fn sample_timers(
     }
 }
 
-fn input_elapsed() -> io::Result<Duration> {
+pub(super) fn input_elapsed() -> io::Result<Duration> {
     let mut input = LASTINPUTINFO {
         cbSize: mem::size_of::<LASTINPUTINFO>() as u32,
         dwTime: 0,

@@ -10,12 +10,15 @@ impl Panel {
                 return true;
             }
         }
-        self.action_drafts.borrow().iter().any(|(id, draft)| {
-            *id != current
-                && catalog
-                    .index_by_id(id)
-                    .is_some_and(|index| draft_changed(draft, catalog, index))
-        })
+        let drafts = self.action_drafts.borrow();
+        !drafts.is_empty()
+            && catalog.actions.iter().enumerate().any(|(index, action)| {
+                !action.removed
+                    && action.id != current
+                    && drafts
+                        .get(&action.id)
+                        .is_some_and(|draft| draft_changed(draft, catalog, index))
+            })
     }
 
     /// Every action whose editor fields or cached draft differ from the
@@ -25,34 +28,28 @@ impl Panel {
         &self,
         catalog: &crate::motion::Catalog,
     ) -> Vec<(usize, std::result::Result<ActionOptions, String>)> {
-        let mut drafts = self.action_drafts.borrow().clone();
         let editor_id = self.action_editor_id();
-        if !editor_id.is_empty() {
-            let editor = self.editor_draft();
-            match drafts
-                .iter()
-                .position(|entry| entry.0.as_str() == editor_id.as_str())
-            {
-                Some(index) => drafts[index].1 = editor,
-                None => drafts.push((editor_id, editor)),
-            }
-        }
+        let editor = (!editor_id.is_empty()).then(|| self.editor_draft());
+        let drafts = self.action_drafts.borrow();
         let mut pending = Vec::new();
         for (index, action) in catalog.actions.iter().enumerate() {
             if action.removed {
                 continue;
             }
-            let Some(draft) = drafts
-                .iter()
-                .find(|entry| entry.0.as_str() == action.id.as_str())
-                .map(|entry| &entry.1)
-            else {
-                continue;
+            let draft = if action.id == editor_id {
+                editor.as_ref()
+            } else {
+                drafts.get(&action.id)
             };
-            if !draft_changed(draft, catalog, index) {
-                continue;
+            if let Some(draft) = draft {
+                let parsed = draft_options(draft, &action.options);
+                if !parsed
+                    .as_ref()
+                    .is_ok_and(|options| *options == shown_options(catalog, index))
+                {
+                    pending.push((index, parsed));
+                }
             }
-            pending.push((index, draft_options(draft, &action.options)));
         }
         pending
     }

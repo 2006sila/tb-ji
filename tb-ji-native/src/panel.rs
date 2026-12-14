@@ -1,9 +1,13 @@
+#[path = "panel_actions.rs"]
+mod actions;
 #[path = "panel_bindings.rs"]
 pub(super) mod bindings;
 #[path = "panel_chrome.rs"]
 mod chrome;
 #[path = "panel_combo_popup.rs"]
 mod combo_popup;
+#[path = "panel_create.rs"]
+mod create;
 #[path = "panel_drafts.rs"]
 mod drafts;
 #[path = "panel_gallery.rs"]
@@ -23,6 +27,7 @@ mod thumbnails;
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     io, mem, ptr,
     time::Instant,
 };
@@ -212,6 +217,8 @@ pub const RANDOM_SLEEP: i32 = 1150;
 pub const DREAM_TALK: i32 = 1151;
 pub const AUTO_PERIOD: i32 = 1152;
 pub const AUTO_FESTIVAL: i32 = 1153;
+pub const BREAK_NUDGE: i32 = 1154;
+pub const AUTO_PAIRS: i32 = 1155;
 pub const IDLE_ACTIONS: i32 = 132;
 pub const QUIET: i32 = 601;
 pub const HOTKEY_FIELDS: [i32; 4] = [602, 603, 604, 605];
@@ -335,7 +342,9 @@ const MEDIA_BUTTONS: [(i32, &str); 7] = [
     (ACTION_IMPORT, "导入动作视频"),
 ];
 
-const CHECKBOXES: [(i32, &str); 38] = [
+const CHECKBOXES: [(i32, &str); 40] = [
+    (BREAK_NUDGE, "使用电脑满 50 分钟提醒休息"),
+    (AUTO_PAIRS, "自主活动时组合两个动作"),
     (RANDOM_SLEEP, "随机选择睡眠套组"),
     (DREAM_TALK, "睡着后说梦话"),
     (AUTO_ENABLED, "使用电脑时也自主活动"),
@@ -742,7 +751,7 @@ pub struct Panel {
     action_imported: Cell<(bool, bool)>,
     action_editable: Cell<bool>,
     action_successors: RefCell<Vec<Option<String>>>,
-    action_drafts: RefCell<Vec<(String, ActionDraft)>>,
+    action_drafts: RefCell<BTreeMap<String, ActionDraft>>,
     pub(crate) paused_lines: [std::collections::BTreeMap<String, String>; 2],
     action_clips: RefCell<Vec<usize>>,
     preview_playing: Cell<bool>,
@@ -804,1098 +813,6 @@ impl Panel {
         }
     }
 
-    pub fn open(owner: HWND, settings: &Settings, allow_size: bool) -> io::Result<Self> {
-        let instance = unsafe { GetModuleHandleW(ptr::null()) };
-        let class_name = window::wide("TBJiNativeSettings");
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(window_proc),
-            hInstance: instance,
-            lpszClassName: class_name.as_ptr(),
-            hCursor: unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) },
-            hIcon: unsafe { LoadIconW(instance, 1usize as *const u16) },
-            cbWndExtra: chrome::EXTRA,
-            ..Default::default()
-        };
-        if unsafe { RegisterClassW(&class) } == 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() != Some(ERROR_CLASS_ALREADY_EXISTS as i32) {
-                return Err(error);
-            }
-        }
-        let controls = INITCOMMONCONTROLSEX {
-            dwSize: mem::size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC: ICC_BAR_CLASSES,
-        };
-        if unsafe { InitCommonControlsEx(&controls) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let thumbnails = Box::new(
-            thumbnails::Thumbnails::new().map_err(|error| io::Error::other(error.to_string()))?,
-        );
-        let rounded_paint = chrome::RoundedPaint::start()?;
-        let bounds = geometry::initial(owner, settings, STYLE, EX_STYLE, WIDTH, HEIGHT)?;
-        let hwnd = unsafe {
-            CreateWindowExW(
-                EX_STYLE,
-                class_name.as_ptr(),
-                window::wide("TB 姬设置").as_ptr(),
-                STYLE,
-                bounds.left,
-                bounds.top,
-                bounds.right - bounds.left,
-                bounds.bottom - bounds.top,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                instance,
-                ptr::null(),
-            )
-        };
-        if hwnd.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        chrome::round_window(hwnd);
-        let panel = Self {
-            hwnd,
-            preview: Box::default(),
-            thumbnails,
-            action_busy: Cell::default(),
-            grid_offset: Cell::default(),
-            grid_search: RefCell::default(),
-            gallery_offset: Cell::default(),
-            gallery_search: RefCell::default(),
-            batch_selection: RefCell::default(),
-            action_rows: RefCell::default(),
-            action_clips: RefCell::default(),
-            action_imported: Cell::default(),
-            action_editable: Cell::default(),
-            action_successors: RefCell::default(),
-            action_drafts: RefCell::default(),
-            paused_lines: Default::default(),
-            preview_playing: Cell::default(),
-            preview_seconds: Cell::default(),
-            preview_modes: Cell::default(),
-            fonts: RefCell::default(),
-            layout_shape: Cell::default(),
-            _rounded_paint: rounded_paint,
-            focus_display: Cell::default(),
-            close_hint_previous: RefCell::default(),
-        };
-        unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, owner as isize);
-        }
-        for (id, title) in pages::titles() {
-            panel.control(
-                instance,
-                "BUTTON",
-                title,
-                id,
-                WS_TABSTOP | BS_OWNERDRAW as u32,
-            )?;
-        }
-        for (id, title) in pages::LABELS {
-            let style = match id {
-                pages::ACTION_PREVIEW_NAME => SS_RIGHT | SS_ENDELLIPSIS,
-                pages::ACTION_FOOTER => SS_RIGHT,
-                _ => SS_NOPREFIX,
-            };
-            panel.control(instance, "STATIC", title, id, style)?;
-        }
-        for (id, title) in pages::NAV_GROUPS {
-            panel.control(instance, "STATIC", title, id, 0)?;
-        }
-        panel.control(instance, "STATIC", "", FOCUS_STATUS, 0)?;
-        for id in FOCUS_BUTTONS {
-            panel.control(instance, "BUTTON", "", id, WS_TABSTOP)?;
-        }
-        panel.control(
-            instance,
-            "BUTTON",
-            "保存当前时长",
-            FOCUS_SAVE_PRESET,
-            WS_TABSTOP,
-        )?;
-        panel.control(instance, "STATIC", "", FOCUS_PRESET_STATUS, SS_NOPREFIX)?;
-        panel.control(instance, "STATIC", "", SYSTEM_STATUS, 0)?;
-        panel.control(
-            instance,
-            "BUTTON",
-            "登录 Windows 时启动",
-            LAUNCH_AT_LOGIN,
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        )?;
-        panel.control(
-            instance,
-            "BUTTON",
-            "静默模式",
-            QUIET,
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        )?;
-        for (id, title) in [
-            (BACKUP_EXPORT, "备份配置"),
-            (BACKUP_RESTORE, "恢复配置"),
-            (DIAGNOSTICS_EXPORT, "导出诊断"),
-        ] {
-            panel.control(instance, "BUTTON", title, id, WS_TABSTOP)?;
-        }
-        panel.control(instance, "STATIC", "", HOTKEY_STATUS, SS_NOPREFIX)?;
-        for (id, title) in HOTKEY_FIELDS.into_iter().zip(crate::hotkeys::LABELS) {
-            panel.control(instance, "STATIC", title, id + 100, SS_NOPREFIX)?;
-            let combo = panel.control(
-                instance,
-                "COMBOBOX",
-                "",
-                id,
-                WS_TABSTOP
-                    | CBS_DROPDOWNLIST as u32
-                    | CBS_OWNERDRAWFIXED as u32
-                    | CBS_HASSTRINGS as u32
-                    | WS_VSCROLL,
-            )?;
-            add_combo_text(combo, "停用");
-            for key in 1..=11 {
-                add_combo_text(combo, &format!("Ctrl + Alt + F{key}"));
-            }
-        }
-        let view = panel.control(instance, "STATIC", "", pages::PREVIEW, SS_OWNERDRAW)?;
-        unsafe {
-            SetWindowLongPtrW(
-                view,
-                GWLP_USERDATA,
-                (&*panel.preview as *const RefCell<Preview>) as isize,
-            );
-        }
-        panel.control(instance, "STATIC", "", pages::MATERIALS, 0)?;
-        for (id, label, min, max) in SLIDERS
-            .into_iter()
-            .chain(WANDER_SLIDERS)
-            .chain([SPEED_SLIDER, COOL_SLIDER])
-        {
-            panel.control(instance, "STATIC", label, id + 100, 0)?;
-            panel.control(instance, "STATIC", "", id + 200, SS_RIGHT)?;
-            let slider = panel.control(
-                instance,
-                "msctls_trackbar32",
-                "",
-                id,
-                WS_TABSTOP | TBS_NOTICKS | TBS_FIXEDLENGTH,
-            )?;
-            unsafe {
-                SendMessageW(slider, TBM_SETRANGEMIN, 0, min as isize);
-                SendMessageW(slider, TBM_SETRANGEMAX, 1, max as isize);
-            }
-        }
-        for (id, label) in CHECKBOXES.into_iter().chain(WANDER_CHECKS) {
-            panel.control(
-                instance,
-                "BUTTON",
-                label,
-                id,
-                WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-            )?;
-        }
-        for (id, label) in MEDIA_BUTTONS {
-            panel.control(instance, "BUTTON", label, id, WS_TABSTOP)?;
-        }
-        for (id, lines) in [
-            (CUSTOM_LINES, &settings.custom_lines),
-            (CLICK_LINES, &settings.press_squash_lines),
-        ] {
-            panel.control(
-                instance,
-                "EDIT",
-                &lines.join("\r\n"),
-                id,
-                WS_TABSTOP
-                    | WS_VSCROLL
-                    | ES_MULTILINE as u32
-                    | ES_AUTOVSCROLL as u32
-                    | ES_WANTRETURN as u32,
-            )?;
-        }
-        for status in [CUSTOM_LINES_STATUS, CLICK_LINES_STATUS] {
-            panel.control(instance, "STATIC", "", status, 0)?;
-        }
-        for id in [SPEECH_BACKGROUND, SPEECH_TEXT_COLOR] {
-            panel.control(instance, "BUTTON", "", id, WS_TABSTOP)?;
-        }
-        panel.control(instance, "STATIC", "", MEDIA_STATUS, SS_NOPREFIX)?;
-        for (id, label) in WANDER_COMBOS
-            .into_iter()
-            .chain(OTHER_COMBOS)
-            .chain(bindings::combos())
-        {
-            panel.control(instance, "STATIC", label, id + 100, 0)?;
-            let combo = panel.control(
-                instance,
-                "COMBOBOX",
-                "",
-                id,
-                WS_TABSTOP
-                    | CBS_DROPDOWNLIST as u32
-                    | CBS_OWNERDRAWFIXED as u32
-                    | CBS_HASSTRINGS as u32
-                    | WS_VSCROLL,
-            )?;
-            let add = |label: &str| add_combo_text(combo, label);
-            match id {
-                AUTO_PICK => (),
-                _ if (bindings::AMBIENT..bindings::END).contains(&id) => (),
-                AUTO_PERIOD => crate::motion::Period::ALL
-                    .iter()
-                    .for_each(|p| add(p.label())),
-                AUTO_FESTIVAL => crate::motion::Festival::ALL
-                    .iter()
-                    .for_each(|f| add(f.label())),
-                AUTO_CATEGORY => crate::motion::Category::ALL
-                    .iter()
-                    .for_each(|c| add(c.label())),
-                CLICK_MODE => ["随机动作", "按压效果", "随机混合", "关闭动画", "动作＋按压"]
-                    .into_iter()
-                    .for_each(add),
-                PRESS_MODE => ["Q 弹", "不倒翁", "组合", "关闭按压动画"]
-                    .into_iter()
-                    .for_each(add),
-                SPEECH_FONT => SPEECH_FONTS.iter().for_each(|(_, label)| add(label)),
-                WANDER_MODE => MODES.iter().for_each(|(_, label)| add(label)),
-                WANDER_EDGE => ["允许离开边缘", "喜欢贴边"].into_iter().for_each(add),
-                PROXIMITY_MODE => crate::proximity::MODES
-                    .iter()
-                    .for_each(|(_, label)| add(label)),
-                WANDER_DURATION => DURATIONS.iter().for_each(|seconds| {
-                    if *seconds == 0 {
-                        add("一直运行");
-                    } else {
-                        add(&format!("{seconds} 秒"));
-                    }
-                }),
-                FOCUS_PRESET => {}
-                _ => unreachable!(),
-            }
-        }
-        panel.create_action_controls(instance)?;
-        panel.create_grid(instance)?;
-        panel.create_gallery(instance)?;
-        for (id, label) in [
-            (bindings::PAGE, "动作联动"),
-            (bindings::BACK, "返回台词"),
-            (AUTO_PAGE, "自主活动与分类"),
-            (AUTO_GRID, "分类与冷却"),
-            (AUTO_BACK, "返回互动行为"),
-            (AUTO_QUIET, "安静"),
-            (AUTO_NORMAL, "日常"),
-            (AUTO_LIVELY, "活泼"),
-            (THROW_PAGE, "拖拽与甩抛"),
-            (THROW_BACK, "返回互动行为"),
-        ] {
-            panel.control(instance, "BUTTON", label, id, WS_TABSTOP)?;
-        }
-        panel.control(
-            instance,
-            "STATIC",
-            "拖动角色时弹性跟随；松手后可把角色甩出去，并受重力下坠、落地反弹。\n\n\
-             重力、反弹与撞击反馈只在「松手甩出角色」开启时可用。",
-            THROW_NOTE,
-            SS_NOPREFIX,
-        )?;
-        panel.control(
-            instance,
-            "BUTTON",
-            "参与自主活动",
-            AUTO_INCLUDE,
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        )?;
-        for (id, label) in [
-            (AUTO_STATUS, ""),
-            (bindings::TITLE,"台词动作"),
-            (bindings::EVENTS_TITLE,"事件动作"),
-            (bindings::HELP,"先选台词，再选她说这句话时的动作。相同台词共用一个绑定。\n\n点击动作遵循「互动行为」中的点击模式。睡眠或播放其他动作时跳过联动。"),
-            (AUTO_TITLE, "自主活动 · 分类权重"),
-            (
-                AUTO_HELP,
-                "权重越大越常出现，0 表示不自动抽取。只计算有可用动作的分类。",
-            ),
-        ] {
-            panel.control(instance, "STATIC", label, id, SS_NOPREFIX)?;
-        }
-        panel.control(
-            instance,
-            "BUTTON",
-            "保存并关闭",
-            CLOSE,
-            WS_TABSTOP | BS_OWNERDRAW as u32,
-        )?;
-        panel.control(instance, "BUTTON", "", THEME, WS_TABSTOP)?;
-        panel.set_theme(settings.settings_studio)?;
-        panel.refresh(settings, allow_size);
-        panel.populate_focus_presets(settings, "");
-        panel.set_line_count(CUSTOM_LINES, settings.custom_lines.len(), 0);
-        panel.set_line_count(CLICK_LINES, settings.press_squash_lines.len(), 0);
-        pages::show(hwnd, pages::APPEARANCE_PAGE);
-        unsafe {
-            ShowWindow(hwnd, SW_SHOW);
-            SetForegroundWindow(hwnd);
-            SetFocus(panel.item(pages::APPEARANCE_PAGE));
-        }
-        Ok(panel)
-    }
-
-    fn control(
-        &self,
-        instance: windows_sys::Win32::Foundation::HINSTANCE,
-        class: &str,
-        text: &str,
-        id: i32,
-        style: u32,
-    ) -> io::Result<HWND> {
-        let style = if class == "BUTTON" && style & BS_TYPEMASK as u32 == BS_PUSHBUTTON as u32 {
-            style | BS_OWNERDRAW as u32
-        } else {
-            style
-        };
-        let hwnd = unsafe {
-            CreateWindowExW(
-                0,
-                window::wide(class).as_ptr(),
-                window::wide(text).as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
-                0,
-                0,
-                0,
-                0,
-                self.hwnd,
-                id as usize as _,
-                instance,
-                ptr::null(),
-            )
-        };
-        if hwnd.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let combo = class == "COMBOBOX";
-        let kind = style & BS_TYPEMASK as u32;
-        let check = class == "BUTTON"
-            && [BS_AUTOCHECKBOX as u32, BS_AUTORADIOBUTTON as u32].contains(&kind);
-        if combo || class == "BUTTON" || class == "msctls_trackbar32" {
-            if unsafe {
-                SetWindowSubclass(
-                    hwnd,
-                    Some(chrome::control_proc),
-                    id as usize,
-                    if combo {
-                        1
-                    } else if check {
-                        0
-                    } else {
-                        2
-                    },
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-        } else if chrome::is_editor(id)
-            && unsafe { SetWindowSubclass(hwnd, Some(chrome::edit_proc), id as usize, 0) } == 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(hwnd)
-    }
-
-    fn item(&self, id: i32) -> HWND {
-        unsafe { GetDlgItem(self.hwnd, id) }
-    }
-
-    fn create_action_controls(
-        &self,
-        instance: windows_sys::Win32::Foundation::HINSTANCE,
-    ) -> io::Result<()> {
-        let combo_style = WS_TABSTOP
-            | CBS_DROPDOWNLIST as u32
-            | CBS_OWNERDRAWFIXED as u32
-            | CBS_HASSTRINGS as u32
-            | WS_VSCROLL;
-        let list = self.control(
-            instance,
-            "LISTBOX",
-            "动作库",
-            ACTION_SELECT,
-            WS_TABSTOP
-                | LBS_NOTIFY as u32
-                | LBS_OWNERDRAWFIXED as u32
-                | LBS_HASSTRINGS as u32
-                | LBS_NOINTEGRALHEIGHT as u32,
-        )?;
-        let scroll = self.control(
-            instance,
-            "STATIC",
-            "",
-            ACTION_SCROLL,
-            windows_sys::Win32::System::SystemServices::SS_NOTIFY,
-        )?;
-        unsafe {
-            if SetWindowSubclass(
-                list,
-                Some(chrome::list_proc),
-                ACTION_SELECT as usize,
-                scroll as usize,
-            ) == 0
-                || SetWindowSubclass(
-                    scroll,
-                    Some(chrome::scroll_proc),
-                    ACTION_SCROLL as usize,
-                    list as usize,
-                ) == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
-            SetWindowLongPtrW(
-                list,
-                GWLP_USERDATA,
-                (&*self.thumbnails as *const _) as isize,
-            );
-        }
-        self.control(instance, "STATIC", "", ACTION_ID, SS_OWNERDRAW)?;
-        self.control(instance, "STATIC", "", pages::ACTION_PROGRESS, SS_OWNERDRAW)?;
-        self.control(instance, "STATIC", "0:00", pages::ACTION_TIME, SS_RIGHT)?;
-        for id in ACTION_EDITS {
-            let numeric = matches!(
-                id,
-                ACTION_FOOT_X | ACTION_FOOT_Y | ACTION_SCALE | ACTION_WEIGHT
-            );
-            let style = if numeric { ES_NUMBER as u32 } else { 0 };
-            self.control(
-                instance,
-                "EDIT",
-                "",
-                id,
-                WS_TABSTOP | ES_AUTOHSCROLL as u32 | style,
-            )?;
-        }
-        let trigger = self.control(instance, "COMBOBOX", "", ACTION_TRIGGER, combo_style)?;
-        for (_, label) in ACTION_TRIGGERS {
-            add_combo_text(trigger, label);
-        }
-        self.control(instance, "COMBOBOX", "", ACTION_NEXT, combo_style)?;
-        self.control(
-            instance,
-            "STATIC",
-            search_accessibility::NAME,
-            ACTION_QUERY_LABEL,
-            SS_NOPREFIX,
-        )?;
-        self.control(
-            instance,
-            "EDIT",
-            "",
-            ACTION_QUERY,
-            WS_TABSTOP | ES_AUTOHSCROLL as u32,
-        )?;
-        let filter = self.control(instance, "COMBOBOX", "", ACTION_FILTER, combo_style)?;
-        for filter_type in crate::action_library::FILTERS {
-            add_combo_text(filter, filter_type.label());
-        }
-        unsafe { SendMessageW(filter, CB_SETCURSEL, 0, 0) };
-        self.control(
-            instance,
-            "BUTTON",
-            "禁止镜像",
-            ACTION_NO_MIRROR,
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        )?;
-        self.control(
-            instance,
-            "BUTTON",
-            "启用此动作",
-            ACTION_ENABLED,
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        )?;
-        for (id, label) in [
-            (ACTION_PREVIEW, "试播"),
-            (ACTION_APPLY, "应用修改"),
-            (ACTION_REMOVE, "移除动作"),
-            (ACTION_PAGE_IMPORT, "导入视频"),
-            (ACTION_PACK_IN, "导入动作包"),
-            (ACTION_PACK_OUT, "导出动作包"),
-            (ACTION_GROUP, "整组预览"),
-            (ACTION_SEAM, "接缝对比"),
-            (ACTION_SEAM_PREV, "上一帧"),
-            (ACTION_SEAM_NEXT, "下一帧"),
-            (ACTION_FAVORITE, "收藏"),
-        ] {
-            self.control(instance, "BUTTON", label, id, WS_TABSTOP)?;
-        }
-        for (id, label) in ACTION_BACKGROUNDS {
-            let style = BS_AUTORADIOBUTTON as u32
-                | if id == ACTION_BG {
-                    WS_GROUP | WS_TABSTOP
-                } else {
-                    0
-                };
-            let button = self.control(instance, "BUTTON", label, id, style)?;
-            if id == ACTION_BG {
-                unsafe { SendMessageW(button, BM_SETCHECK, 1, 0) };
-            }
-        }
-        self.control(
-            instance,
-            "BUTTON",
-            "待机参考",
-            ACTION_REFERENCE,
-            WS_GROUP | WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        )?;
-        self.action_busy(false);
-        Ok(())
-    }
-
-    pub(super) fn action_query(&self) -> String {
-        self.text(ACTION_QUERY)
-    }
-
-    fn search_changed(&self, previous: &RefCell<(String, usize)>) -> bool {
-        let search = (
-            self.action_query(),
-            self.combo_index(ACTION_FILTER).unwrap(),
-        );
-        let mut saved = previous.borrow_mut();
-        let changed = *saved != search;
-        *saved = search;
-        changed
-    }
-
-    pub(super) fn action_filter(&self) -> crate::action_library::Filter {
-        crate::action_library::Filter::from_index(self.combo_index(ACTION_FILTER).unwrap_or(0))
-    }
-
-    pub(super) fn set_library_clips(&self, clips: Vec<usize>) {
-        let mut old = self.action_clips.borrow_mut();
-        if *old != clips {
-            *old = clips;
-            unsafe { InvalidateRect(self.item(ACTION_SELECT), ptr::null(), 0) };
-        }
-    }
-
-    pub(super) fn action_clip(&self, row: usize) -> Option<usize> {
-        self.action_clips.borrow().get(row).copied()
-    }
-
-    pub(super) fn set_action_favorite(&self, favorite: bool) {
-        let label = if favorite { "取消收藏" } else { "收藏" };
-        let button = self.item(ACTION_FAVORITE);
-        unsafe {
-            SetWindowTextW(button, window::wide(label).as_ptr());
-            InvalidateRect(button, ptr::null(), 0);
-        }
-    }
-
-    pub(super) fn schedule_thumbnails(&self, worker: &crate::video::Worker) {
-        let gallery = self.current_page() == gallery::PAGE;
-        if !(gallery || self.showing_actions()) || unsafe { IsIconic(self.hwnd) } != 0 {
-            return;
-        }
-        let list = self.item(ACTION_SELECT);
-        let range = if gallery {
-            self.gallery_range()
-        } else {
-            unsafe {
-                let count = SendMessageW(list, LB_GETCOUNT, 0, 0).max(0) as usize;
-                let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
-                let height = SendMessageW(list, LB_GETITEMHEIGHT, 0, 0).max(1) as u32;
-                let mut rc = RECT::default();
-                GetClientRect(list, &mut rc);
-                top..count.min(top + (rc.bottom.max(0) as u32).div_ceil(height) as usize)
-            }
-        };
-        for path in self.thumbnails.visible_requests(range, gallery) {
-            if !worker.thumbnail(path.clone()) {
-                eprintln!("缩略图解码线程已停止");
-                self.thumbnails.mark_failed(&path);
-            }
-        }
-    }
-
-    pub(super) fn store_library_thumbnail(
-        &self,
-        path: &std::path::Path,
-        result: Result<crate::video::ClipThumbnail, String>,
-    ) {
-        match result {
-            Ok(thumb)
-                if self.thumbnails.store(
-                    path,
-                    thumb.frame.canvas,
-                    &thumb.frame.pixels,
-                    thumb.size,
-                    thumb.duration,
-                ) =>
-            {
-                if self.current_page() == gallery::PAGE {
-                    for id in gallery::FIRST..gallery::STATUS {
-                        unsafe { InvalidateRect(self.item(id), ptr::null(), 0) };
-                    }
-                } else {
-                    unsafe { InvalidateRect(self.item(ACTION_SELECT), ptr::null(), 0) };
-                }
-            }
-            Ok(_) => self.thumbnails.mark_failed(path),
-            Err(error) => {
-                eprintln!("无法解码动作缩略图：{error}");
-                self.thumbnails.mark_failed(path);
-            }
-        }
-    }
-
-    pub(super) fn set_action_details(&self, action: Option<&crate::motion::Action>) {
-        let details = action.map(|action| {
-            let path = &action.source.path;
-            let duration = self.thumbnails.duration(path);
-            let speed = self.action_speed();
-            if let Some(original) = duration.filter(|_| speed != 100) {
-                return crate::action_library::format_duration(crate::motion::playback_duration(
-                    original, speed,
-                ));
-            }
-            crate::action_library::format_clip(
-                self.thumbnails.size(path).unwrap_or(action.source.canvas),
-                duration,
-            )
-        });
-        unsafe {
-            SetWindowTextW(
-                self.item(pages::ACTION_PREVIEW_NAME),
-                window::wide(details.as_deref().unwrap_or("")).as_ptr(),
-            );
-        }
-    }
-
-    pub(super) fn action_editor_id(&self) -> String {
-        self.text(ACTION_ID)
-    }
-
-    pub fn action_index(&self) -> Option<usize> {
-        usize::try_from(unsafe { SendMessageW(self.item(ACTION_SELECT), LB_GETCURSEL, 0, 0) }).ok()
-    }
-
-    pub fn refresh_actions(
-        &self,
-        actions: &[(&crate::motion::Action, usize)],
-        selected: Option<usize>,
-        preserve_editor: bool,
-        has_imported: bool,
-    ) {
-        let list = self.item(ACTION_SELECT);
-        self.thumbnails.sync_actions(actions);
-        self.sync_action_rows(list, actions, selected);
-        let action = selected.map(|index| actions[index].0);
-        self.show_action(action, has_imported, preserve_editor);
-    }
-
-    /// Moves the action selection and reloads the editor's target without
-    /// touching the list rows or their scroll position.
-    pub(super) fn select_action(
-        &self,
-        action: Option<&crate::motion::Action>,
-        selected: Option<usize>,
-        preserve_editor: bool,
-    ) {
-        select_action_row(self.item(ACTION_SELECT), selected);
-        let (_, has_imported) = self.action_imported.get();
-        self.show_action(action, has_imported, preserve_editor);
-    }
-
-    fn show_action(
-        &self,
-        action: Option<&crate::motion::Action>,
-        has_imported: bool,
-        preserve_editor: bool,
-    ) {
-        self.preview
-            .borrow_mut()
-            .set_poster(action.and_then(thumbnails::bundled_of));
-        self.action_imported
-            .set((action.is_some_and(|action| action.imported), has_imported));
-        self.action_editable
-            .set(action.is_some_and(crate::motion::Action::editable));
-        self.set_action_enabled(action.is_some_and(crate::motion::Action::enabled));
-        let id = action.map(|action| action.id.as_str());
-        let current_id = self.text(ACTION_ID);
-        let same_target = id.is_some_and(|id| current_id == id);
-        if preserve_editor && same_target {
-            self.action_busy(self.action_busy.get());
-            return;
-        }
-        if !current_id.is_empty() && !same_target {
-            self.capture_action_draft(&current_id);
-        }
-        if same_target {
-            if let Some(id) = id {
-                self.action_drafts
-                    .borrow_mut()
-                    .retain(|(draft_id, _)| draft_id.as_str() != id);
-            }
-        }
-        let draft = id.and_then(|id| self.action_draft(id));
-        if let (Some(id), Some(draft)) = (id, draft) {
-            unsafe { SetWindowTextW(self.item(ACTION_ID), window::wide(id).as_ptr()) };
-            self.restore_action_draft(&draft);
-            self.action_busy(self.action_busy.get());
-            return;
-        }
-        let options = action.map(|action| &action.options);
-        let label = action.and_then(|action| {
-            if action.imported {
-                action.options.label.as_deref()
-            } else {
-                Some(action.label.as_str())
-            }
-        });
-        let foot = options.and_then(|options| options.foot);
-        let scale = options.map(|options| options.scale.to_string());
-        let weight = options.map(|options| options.weight.to_string());
-        self.set_action_speed(options.map_or(100, |o| o.speed_percent));
-        let foot_x = foot.map(|[x, _]| x.to_string());
-        let foot_y = foot.map(|[_, y]| y.to_string());
-        let trigger = options.and_then(|options| {
-            ACTION_TRIGGERS
-                .iter()
-                .position(|(trigger, _)| *trigger == options.trigger)
-        });
-        unsafe {
-            for (field, value) in [
-                (ACTION_ID, id),
-                (ACTION_LABEL, label),
-                (ACTION_FOOT_X, foot_x.as_deref()),
-                (ACTION_FOOT_Y, foot_y.as_deref()),
-                (ACTION_SCALE, scale.as_deref()),
-                (ACTION_WEIGHT, weight.as_deref()),
-            ] {
-                SetWindowTextW(self.item(field), window::wide(value.unwrap_or("")).as_ptr());
-            }
-            SendMessageW(
-                self.item(ACTION_TRIGGER),
-                CB_SETCURSEL,
-                trigger.unwrap_or(usize::MAX),
-                0,
-            );
-            SendMessageW(
-                self.item(ACTION_NO_MIRROR),
-                BM_SETCHECK,
-                usize::from(options.is_some_and(|options| options.no_mirror)),
-                0,
-            );
-        }
-        self.action_busy(self.action_busy.get());
-    }
-
-    /// Mirrors the catalog into the owner-draw list box. A pure selection change
-    /// touches no rows; a renamed row is replaced at its index; only a changed
-    /// row count resets the content. The scroll offset survives a rebuild unless
-    /// the selected row would be left off the visible page.
-    fn sync_action_rows(
-        &self,
-        list: HWND,
-        actions: &[(&crate::motion::Action, usize)],
-        selected: Option<usize>,
-    ) {
-        let count = unsafe { SendMessageW(list, LB_GETCOUNT, 0, 0) }.max(0) as usize;
-        let cached_len = self.action_rows.borrow().len();
-        if count == actions.len() && cached_len == actions.len() {
-            let mut cached = self.action_rows.borrow_mut();
-            let mut changed = false;
-            for (index, &(action, segments)) in actions.iter().enumerate() {
-                let old = &cached[index];
-                let relabel = old.label != action.label
-                    || old.imported != action.imported
-                    || old.segments != segments
-                    || old.trigger != action.options.trigger
-                    || old.disabled != action.options.disabled;
-                if !relabel {
-                    continue;
-                }
-                changed = true;
-                replace_action_row(list, index, &action_label(action, segments));
-                let old = &mut cached[index];
-                old.label = action.label.clone();
-                old.imported = action.imported;
-                old.segments = segments;
-                old.trigger = action.options.trigger;
-                old.disabled = action.options.disabled;
-            }
-            drop(cached);
-            if changed {
-                unsafe { InvalidateRect(list, ptr::null(), 0) };
-            }
-            select_action_row(list, selected);
-            return;
-        }
-        unsafe {
-            let top = SendMessageW(list, LB_GETTOPINDEX, 0, 0).max(0) as usize;
-            SendMessageW(list, LB_RESETCONTENT, 0, 0);
-            for &(action, segments) in actions {
-                let label = window::wide(&action_label(action, segments));
-                SendMessageW(list, LB_ADDSTRING, 0, label.as_ptr() as isize);
-            }
-            SendMessageW(list, LB_SETCURSEL, selected.unwrap_or(usize::MAX), 0);
-            let mut area = RECT::default();
-            GetClientRect(list, &mut area);
-            let height = SendMessageW(list, LB_GETITEMHEIGHT, 0, 0).max(1) as i32;
-            let visible = ((area.bottom - area.top) / height).max(1) as usize;
-            SendMessageW(
-                list,
-                LB_SETTOPINDEX,
-                restored_top(top, selected, actions.len(), visible),
-                0,
-            );
-        }
-        *self.action_rows.borrow_mut() = actions
-            .iter()
-            .map(|&(action, segments)| ActionRow {
-                label: action.label.clone(),
-                imported: action.imported,
-                segments,
-                trigger: action.options.trigger,
-                disabled: action.options.disabled,
-            })
-            .collect();
-    }
-
-    pub(super) fn set_action_successors(
-        &self,
-        choices: &[(Option<String>, String)],
-        selected: Option<&str>,
-    ) {
-        let combo = self.item(ACTION_NEXT);
-        let mut ids = self.action_successors.borrow_mut();
-        ids.clear();
-        unsafe { SendMessageW(combo, CB_RESETCONTENT, 0, 0) };
-        for (id, label) in choices {
-            add_combo_text(combo, label);
-            ids.push(id.clone());
-        }
-        let row = ids
-            .iter()
-            .position(|id| id.as_deref() == selected)
-            .unwrap_or(0);
-        unsafe { SendMessageW(combo, CB_SETCURSEL, row, 0) };
-    }
-
-    pub(super) fn action_successor(&self) -> Option<String> {
-        let row = self.combo_index(ACTION_NEXT)?;
-        self.action_successors.borrow()[row].clone()
-    }
-
-    fn action_draft(&self, id: &str) -> Option<ActionDraft> {
-        self.action_drafts
-            .borrow()
-            .iter()
-            .find(|entry| entry.0.as_str() == id)
-            .map(|(_, draft)| draft.clone())
-    }
-
-    fn editor_draft(&self) -> ActionDraft {
-        ActionDraft {
-            label: self.text(ACTION_LABEL),
-            foot_x: self.text(ACTION_FOOT_X),
-            foot_y: self.text(ACTION_FOOT_Y),
-            scale: self.text(ACTION_SCALE),
-            weight: self.text(ACTION_WEIGHT),
-            speed_percent: self.action_speed(),
-            trigger: self.combo_index(ACTION_TRIGGER),
-            no_mirror: unsafe { SendMessageW(self.item(ACTION_NO_MIRROR), BM_GETCHECK, 0, 0) != 0 },
-            successor: self.action_successor(),
-        }
-    }
-
-    fn capture_action_draft(&self, id: &str) {
-        let draft = self.editor_draft();
-        let mut drafts = self.action_drafts.borrow_mut();
-        if let Some(index) = drafts.iter().position(|entry| entry.0.as_str() == id) {
-            drafts[index].1 = draft;
-        } else {
-            drafts.push((id.to_owned(), draft));
-        }
-    }
-
-    /// Restores a captured draft. The successor picker still holds the previous
-    /// action's choices, so its row is only advisory; the owner rebuilds it.
-    fn restore_action_draft(&self, draft: &ActionDraft) {
-        self.set_action_speed(draft.speed_percent);
-        unsafe {
-            for (field, value) in [
-                (ACTION_LABEL, draft.label.as_str()),
-                (ACTION_FOOT_X, draft.foot_x.as_str()),
-                (ACTION_FOOT_Y, draft.foot_y.as_str()),
-                (ACTION_SCALE, draft.scale.as_str()),
-                (ACTION_WEIGHT, draft.weight.as_str()),
-            ] {
-                SetWindowTextW(self.item(field), window::wide(value).as_ptr());
-            }
-            SendMessageW(
-                self.item(ACTION_TRIGGER),
-                CB_SETCURSEL,
-                draft.trigger.unwrap_or(usize::MAX),
-                0,
-            );
-            SendMessageW(
-                self.item(ACTION_NO_MIRROR),
-                BM_SETCHECK,
-                usize::from(draft.no_mirror),
-                0,
-            );
-        }
-        let row = self
-            .action_successors
-            .borrow()
-            .iter()
-            .position(|next| next.as_deref() == draft.successor.as_deref());
-        unsafe {
-            SendMessageW(
-                self.item(ACTION_NEXT),
-                CB_SETCURSEL,
-                row.unwrap_or(usize::MAX),
-                0,
-            );
-        }
-    }
-
-    pub fn discard_action_draft(&self, id: &str) {
-        self.action_drafts
-            .borrow_mut()
-            .retain(|(draft_id, _)| draft_id.as_str() != id);
-    }
-
-    pub fn draft_action_successor(&self, id: &str) -> Option<Option<String>> {
-        self.action_drafts
-            .borrow()
-            .iter()
-            .find(|entry| entry.0.as_str() == id)
-            .map(|(_, draft)| draft.successor.clone())
-    }
-
-    pub(super) fn refresh_seam_nav(&self) {
-        self.apply_seam_navigation();
-    }
-
-    fn apply_seam_navigation(&self) {
-        let ready = self.preview.borrow().seam_ready();
-        let enabled = ready && !self.action_busy.get() && self.action_index().is_some();
-        for id in [ACTION_SEAM_PREV, ACTION_SEAM_NEXT] {
-            unsafe { EnableWindow(self.item(id), i32::from(enabled)) };
-        }
-    }
-
-    pub fn action_options(&self, saved: &ActionOptions) -> Result<ActionOptions, String> {
-        if self.action_index().is_none() {
-            return Err("请选择要编辑的动作。".into());
-        }
-        drafts::draft_options(&self.editor_draft(), saved)
-    }
-
-    fn set_action_speed(&self, value: u16) {
-        unsafe {
-            SendMessageW(self.item(ACTION_SPEED), TBM_SETPOS, 1, value as isize);
-        }
-        speed_label(self.hwnd, value as isize);
-    }
-
-    fn action_speed(&self) -> u16 {
-        unsafe { SendMessageW(self.item(ACTION_SPEED), TBM_GETPOS, 0, 0) as u16 }
-    }
-
-    pub(super) fn action_enabled(&self) -> bool {
-        unsafe { SendMessageW(self.item(ACTION_ENABLED), BM_GETCHECK, 0, 0) != 0 }
-    }
-
-    pub(super) fn set_action_enabled(&self, enabled: bool) {
-        unsafe {
-            SendMessageW(
-                self.item(ACTION_ENABLED),
-                BM_SETCHECK,
-                usize::from(enabled),
-                0,
-            )
-        };
-    }
-
-    pub fn action_preview_style(&self) -> (u8, bool) {
-        let bg = ACTION_BACKGROUNDS
-            .iter()
-            .position(|(id, _)| unsafe { SendMessageW(self.item(*id), BM_GETCHECK, 0, 0) != 0 })
-            .expect("one preview background is selected") as u8;
-        let reference =
-            unsafe { SendMessageW(self.item(ACTION_REFERENCE), BM_GETCHECK, 0, 0) != 0 };
-        (bg, reference)
-    }
-
-    pub(super) fn select_action_background(&self, selected: i32) {
-        for (id, _) in ACTION_BACKGROUNDS {
-            unsafe { SendMessageW(self.item(id), BM_SETCHECK, usize::from(id == selected), 0) };
-        }
-    }
-
-    pub fn showing_actions(&self) -> bool {
-        unsafe { GetWindowLongPtrW(self.hwnd, 0) == ACTION_PAGE as isize }
-    }
-
-    pub(super) fn action_preview_target(&self) -> (HWND, u32) {
-        (self.item(pages::PREVIEW), layout_dpi(self.hwnd))
-    }
-
-    pub(super) fn confirm_action_removal(&self, pending: bool) {
-        for (id, label) in if pending {
-            [(ACTION_REMOVE, "取消移除"), (ACTION_APPLY, "确认移除")]
-        } else {
-            [(ACTION_REMOVE, "移除动作"), (ACTION_APPLY, "应用修改")]
-        } {
-            let button = self.item(id);
-            unsafe {
-                SetWindowTextW(button, window::wide(label).as_ptr());
-                InvalidateRect(button, ptr::null(), 0);
-            }
-        }
-    }
-
-    pub fn action_busy(&self, busy: bool) {
-        self.action_busy.set(busy);
-        let list = self.item(ACTION_SELECT);
-        let has_actions = unsafe { SendMessageW(list, LB_GETCOUNT, 0, 0) > 0 };
-        let selected = !busy && self.action_index().is_some();
-        let editable = selected && self.action_editable.get();
-        let (selected_imported, has_imported) = self.action_imported.get();
-        unsafe {
-            for id in [ACTION_IMPORT, ACTION_PAGE_IMPORT, ACTION_PACK_IN] {
-                EnableWindow(self.item(id), i32::from(!busy));
-            }
-            EnableWindow(self.item(ACTION_SELECT), i32::from(!busy && has_actions));
-            EnableWindow(self.item(ACTION_SCROLL), i32::from(!busy && has_actions));
-            for id in [ACTION_QUERY, ACTION_FILTER] {
-                EnableWindow(self.item(id), i32::from(!busy));
-            }
-            EnableWindow(self.item(ACTION_FAVORITE), i32::from(selected));
-            EnableWindow(self.item(ACTION_PACK_OUT), i32::from(!busy && has_imported));
-            EnableWindow(
-                self.item(ACTION_REMOVE),
-                i32::from(editable && selected_imported),
-            );
-            for id in ACTION_FIELDS {
-                let enabled =
-                    if [ACTION_PREVIEW, ACTION_GROUP, ACTION_SEAM, ACTION_APPLY].contains(&id) {
-                        selected
-                    } else {
-                        editable
-                    };
-                EnableWindow(self.item(id), i32::from(enabled));
-            }
-            for id in ACTION_BACKGROUNDS.map(|(id, _)| id).into_iter().chain([
-                ACTION_REFERENCE,
-                ACTION_ENABLED,
-                ACTION_SPEED,
-            ]) {
-                EnableWindow(self.item(id), i32::from(selected));
-            }
-        }
-        self.apply_seam_navigation();
-    }
-
     fn combo_index(&self, id: i32) -> Option<usize> {
         usize::try_from(unsafe { SendMessageW(self.item(id), CB_GETCURSEL, 0, 0) }).ok()
     }
@@ -1919,6 +836,14 @@ impl Panel {
         if unsafe { GetWindowLongPtrW(self.hwnd, 0) } == id as isize {
             return Ok(false);
         }
+        if matches!(id, ACTION_PAGE | gallery::PAGE) {
+            self.thumbnails
+                .load_covers()
+                .map_err(|error| io::Error::other(error.to_string()))?;
+        }
+        if id == grid::PAGE && self.item(grid::ROWS).is_null() {
+            self.create_grid_rows(unsafe { GetModuleHandleW(ptr::null()) })?;
+        }
         let was_actions = self.showing_actions();
         unsafe { SendMessageW(self.hwnd, WM_SETREDRAW, 0, 0) };
         if id == ACTION_PAGE {
@@ -1940,6 +865,7 @@ impl Panel {
                 }
             }
         }
+        self.thumbnails.viewport_changed.set(true);
         pages::show(self.hwnd, id);
         let layout = self.layout_controls();
         unsafe { SendMessageW(self.hwnd, WM_SETREDRAW, 1, 0) };
@@ -1960,6 +886,7 @@ impl Panel {
     }
 
     pub fn layout(&self) -> io::Result<()> {
+        self.thumbnails.viewport_changed.set(true);
         if self.layout_controls()? {
             self.redraw();
         }
@@ -1972,8 +899,7 @@ impl Panel {
         let studio = chrome::studio(self.hwnd);
         let actions = self.showing_actions();
         let layout_page = match self.current_page() {
-            id @ (ACTION_PAGE | gallery::PAGE) => id,
-            grid::PAGE | bindings::PAGE => grid::PAGE,
+            id @ (ACTION_PAGE | gallery::PAGE | grid::PAGE | bindings::PAGE) => id,
             _ => 0,
         };
         let shape = (dpi, width, height, studio, layout_page);
@@ -2001,6 +927,9 @@ impl Panel {
             height,
             self.current_page(),
             |id, x, y, width, height| unsafe {
+                if grid::is_row(id) && layout_page != grid::PAGE {
+                    return;
+                }
                 let item = self.item(id);
                 let (x, y, width, height) = if chrome::is_editor(id) {
                     (
@@ -2169,7 +1098,14 @@ impl Panel {
         }
     }
 
+    pub(super) fn preview_visible(&self) -> bool {
+        unsafe { IsIconic(self.hwnd) == 0 && IsWindowVisible(self.item(pages::PREVIEW)) != 0 }
+    }
+
     pub(super) fn render_preview(&self, pet: &crate::Pet, now: Instant) {
+        if !self.preview_visible() {
+            return;
+        }
         let (view, dpi) = self.action_preview_target();
         let mut preview = self.preview.borrow_mut();
         preview.update(view, dpi, pet, now, self.showing_actions());
@@ -3027,6 +1963,8 @@ fn checkbox_value(settings: &Settings, id: i32) -> bool {
         IDLE_WAKE => settings.idle_wake_on_input,
         RANDOM_SLEEP => settings.random_sleep,
         DREAM_TALK => settings.dream_talk,
+        BREAK_NUDGE => settings.break_nudge,
+        AUTO_PAIRS => settings.auto_pairs,
         PRESS_HOLD => settings.press_squash_hold,
         PRESS_RANDOM => settings.press_random_enabled,
         PRESS_RANDOM_COUNT => settings.press_random_count_enabled,

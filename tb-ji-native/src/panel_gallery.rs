@@ -93,17 +93,32 @@ impl Panel {
     /// Draws one page of the filtered action list. `visible` is the same clip
     /// list the six-column page and the library list use, so a card, a list row
     /// and the editor all resolve through `action_clips`.
-    pub(crate) fn fill_gallery(&self, actions: &[Action], visible: Vec<usize>, field: i32) {
+    pub(crate) fn fill_gallery(
+        &self,
+        actions: &[Action],
+        filter: impl FnOnce() -> Vec<usize>,
+        field: i32,
+    ) {
+        let changed = self.search_changed(&self.gallery_search);
+        // Page navigation reuses the filtered order and thumbnail mapping.
+        if changed || !matches!(field, PREV | NEXT) {
+            let clips = filter();
+            self.thumbnails
+                .sync_actions(clips.iter().map(|&clip| &actions[clip]));
+            self.set_library_clips(clips);
+        }
+        let visible = self.action_clips.borrow();
         let count = visible.len();
         let last = count.saturating_sub(1) / CARD_COUNT * CARD_COUNT;
         let offset = match field {
-            _ if self.search_changed(&self.gallery_search) => 0,
+            _ if changed => 0,
             PREV => self.gallery_offset.get().saturating_sub(CARD_COUNT),
             NEXT => self.gallery_offset.get() + CARD_COUNT,
             _ => self.gallery_offset.get(),
         }
         .min(last);
         self.gallery_offset.set(offset);
+        self.thumbnails.viewport_changed.set(true);
         self.gallery_text(
             STATUS,
             &if count == 0 {
@@ -138,9 +153,6 @@ impl Panel {
                 InvalidateRect(card, ptr::null(), 0);
             }
         }
-        let rows: Vec<(&Action, usize)> = visible.iter().map(|&clip| (&actions[clip], 0)).collect();
-        self.thumbnails.sync_actions(&rows);
-        self.set_library_clips(visible);
     }
 
     pub(crate) fn gallery_clip(&self, field: i32) -> Option<usize> {

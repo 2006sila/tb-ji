@@ -281,6 +281,7 @@ const PAGES: [(&str, &[Placement]); 10] = [
             control(FOCUS_BUTTONS[0], 185, 366, 88, 30),
             control(FOCUS_BUTTONS[1], 282, 366, 92, 30),
             control(FOCUS_BUTTONS[2], 383, 366, 88, 30),
+            control(BREAK_NUDGE, 185, 413, 286, 28),
         ],
     ),
     (
@@ -438,7 +439,7 @@ impl Placement {
 
 pub(super) fn show(hwnd: HWND, selected: i32) {
     unsafe {
-        SetWindowLongPtrW(hwnd, 0, selected as isize);
+        let previous = SetWindowLongPtrW(hwnd, 0, selected as isize) as i32;
         let show = |id, visible| {
             let control = GetDlgItem(hwnd, id);
             let shown = GetWindowLongPtrW(control, GWL_STYLE) as u32 & WS_VISIBLE != 0;
@@ -527,11 +528,10 @@ pub(super) fn show(hwnd: HWND, selected: i32) {
             );
         }
         show(ACTION_NOTE, actions && !back);
-        for id in grid::FIRST..grid::END {
-            show(id, table);
-        }
-        for id in grid::BATCH_FIRST..grid::BATCH_END {
-            show(id, table);
+        for id in (grid::FIRST..grid::END).chain(grid::BATCH_FIRST..grid::BATCH_END) {
+            if table || previous == grid::PAGE || !grid::is_row(id) {
+                show(id, table);
+            }
         }
         for id in gallery::FIRST..gallery::END {
             show(id, gallery && id >= gallery::STATUS);
@@ -976,11 +976,14 @@ fn activity_controls(width: i32, mut place: impl FnMut(i32, i32, i32, i32, i32))
         control(AUTO_STATUS, 185, 421, 286, 42),
         control(AUTO_TITLE, x, 98, w, 24),
         control(AUTO_HELP, x, 122, w, 46),
+        control(AUTO_PAIRS, x, 436, w, 26),
     ] {
         item.parts(&mut place);
     }
     for i in 0..6 {
-        slider(GROUP_FIRST + i, x, 168 + i * 45, w).parts(&mut place);
+        let mut group = slider(GROUP_FIRST + i, x, 168 + i * 44, w);
+        group.height = 22;
+        group.parts(&mut place);
     }
 }
 
@@ -1641,6 +1644,24 @@ mod tests {
             let (_, media_y, _, media_height) = media_status.unwrap();
             assert_eq!(media_y, cards.settings.bottom - PAGE_MEDIA_BOTTOM);
             assert_eq!(media_height, PAGE_MEDIA_HEIGHT);
+        }
+    }
+
+    #[test]
+    fn category_tracks_leave_room_for_the_next_label_and_pair_switch() {
+        let mut track_bottom = [0; 6];
+        let mut next_top = [0; 6];
+        activity_controls(MIN_LAYOUT_WIDTH, |id, _, y, _, h| {
+            if (GROUP_FIRST..=GROUP_LAST).contains(&id) {
+                track_bottom[(id - GROUP_FIRST) as usize] = y + h;
+            } else if (GROUP_FIRST + 101..=GROUP_LAST + 100).contains(&id) {
+                next_top[(id - GROUP_FIRST - 101) as usize] = y;
+            } else if id == AUTO_PAIRS {
+                next_top[5] = y;
+            }
+        });
+        for (bottom, top) in track_bottom.into_iter().zip(next_top) {
+            assert!(bottom > 0 && bottom <= top);
         }
     }
 

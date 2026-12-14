@@ -44,6 +44,18 @@ const BUILT_IN_DREAM_LINES: [&str; 8] = [
     "呼噜……别叫我，梦里在放假。",
 ];
 
+/// A gentle line for the first idle moment after a long quiet spell.
+const AWAY_LINE: &str = "好久没聊啦，我一直在这儿陪你。";
+
+/// Morning (5..11) companionship lines.
+const BUILT_IN_MORNING_LINES: [&str; 2] = ["早上好，今天也慢慢来。", "早安，先伸个懒腰吧。"];
+
+/// Evening (18..23) companionship lines.
+const BUILT_IN_EVENING_LINES: [&str; 2] = ["晚上好，忙完就歇一会儿吧。", "晚风起来了，别太累哦。"];
+
+/// Late night (23..24 and 0..5) companionship lines.
+const BUILT_IN_LATE_NIGHT_LINES: [&str; 2] = ["夜深了，我陪你安静待会儿。", "还没睡吗？我在呢。"];
+
 /// Parses the legacy strict `#rrggbb` colour into `0xRRGGBB`.
 ///
 /// Mirrors `colorOr`'s `/^#[0-9a-f]{6}$/i` test exactly: seven bytes, a
@@ -132,6 +144,55 @@ pub(super) fn choose(lines: &[String], click: bool, sample: f64) -> Cow<'static,
     }
 }
 
+/// While a click bubble is still visible, skip every copy of its text.
+pub(super) fn click_reply(
+    lines: &[String],
+    previous: Option<&str>,
+    sample: f64,
+) -> Cow<'static, str> {
+    if let Some(previous) = previous {
+        let alternatives = || {
+            choices(lines, true)
+                .enumerate()
+                .filter(|(_, text)| *text != previous)
+        };
+        let count = alternatives().count();
+        if count != 0 {
+            let (index, _) = alternatives().nth(pick_index(count, sample)).unwrap();
+            return if lines.is_empty() {
+                Cow::Borrowed(BUILT_IN_PRESS_LINES[index])
+            } else {
+                Cow::Owned(lines[index].clone())
+            };
+        }
+    }
+    choose(lines, true, sample)
+}
+
+/// Picks a time-of-day companionship line for the default idle pool.
+///
+/// `away` (30 minutes since the last interaction and no reply yet) takes
+/// priority and always yields the same gentle line, whatever the hour or
+/// `roll`. Otherwise only the first third of `roll` may trigger a line,
+/// split evenly between the two entries of the matching period: morning is
+/// `5..11`, evening `18..23`, late night `23..24` and `0..5`. Daytime and
+/// the remaining draws return `None`, leaving the original idle pool in use.
+pub(super) fn contextual(hour: u16, away: bool, roll: f64) -> Option<&'static str> {
+    if away {
+        return Some(AWAY_LINE);
+    }
+    if !(0.0..1.0 / 3.0).contains(&roll) {
+        return None;
+    }
+    let lines = match hour {
+        5..=10 => &BUILT_IN_MORNING_LINES,
+        18..=22 => &BUILT_IN_EVENING_LINES,
+        23 | 0..=4 => &BUILT_IN_LATE_NIGHT_LINES,
+        _ => return None,
+    };
+    Some(lines[usize::from(roll >= 1.0 / 6.0)])
+}
+
 /// Picks a built-in dream line; `sample` follows the same `0..=1` draw as
 /// [`choose`] and always returns a borrowed line.
 pub(super) fn dream(sample: f64) -> Cow<'static, str> {
@@ -146,6 +207,14 @@ fn pick_index(len: usize, sample: f64) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_clicks_avoid_duplicate_text_but_keep_single_line_bindings() {
+        let lines = ["你好".to_owned(), "你好".to_owned(), "再见".to_owned()];
+        assert_eq!(click_reply(&lines, Some("你好"), 0.), "再见");
+        assert_eq!(click_reply(&lines[..2], Some("你好"), 1.), "你好");
+        assert_ne!(click_reply(&[], Some("呀？"), 0.), "呀？");
+    }
 
     #[test]
     fn undo_restores_a_binding_but_explicit_unbinding_sticks() {
@@ -286,6 +355,82 @@ mod tests {
             assert!(!line.is_empty());
             assert!(!BUILT_IN_LINES.contains(&line), "{line:?}");
             assert!(!BUILT_IN_PRESS_LINES.contains(&line), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn away_line_takes_priority_over_hour_and_roll() {
+        for hour in [0, 4, 5, 10, 11, 17, 18, 22, 23, 24] {
+            for roll in [0.0, 0.1, 1.0 / 6.0, 0.32, 1.0 / 3.0, 0.5, 1.0] {
+                assert_eq!(contextual(hour, true, roll), Some(AWAY_LINE));
+            }
+        }
+    }
+
+    #[test]
+    fn each_period_offers_two_lines_in_the_first_third_of_roll() {
+        let just_below_sixth = f64::from_bits((1.0 / 6.0f64).to_bits() - 1);
+        let just_below_third = f64::from_bits((1.0 / 3.0f64).to_bits() - 1);
+        let periods: [(&[u16], [&str; 2]); 3] = [
+            (&[5, 7, 10], BUILT_IN_MORNING_LINES),
+            (&[18, 20, 22], BUILT_IN_EVENING_LINES),
+            (&[23, 0, 4], BUILT_IN_LATE_NIGHT_LINES),
+        ];
+        for (hours, lines) in periods {
+            for &hour in hours {
+                for roll in [0.0, 0.1, just_below_sixth] {
+                    assert_eq!(
+                        contextual(hour, false, roll),
+                        Some(lines[0]),
+                        "{hour}: {roll}"
+                    );
+                }
+                for roll in [1.0 / 6.0, 0.25, just_below_third] {
+                    assert_eq!(
+                        contextual(hour, false, roll),
+                        Some(lines[1]),
+                        "{hour}: {roll}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn period_boundaries_and_remaining_roll_fall_back_to_none() {
+        let just_below_third = f64::from_bits((1.0 / 3.0f64).to_bits() - 1);
+        let periods: [(u16, Option<[&str; 2]>); 11] = [
+            (0, Some(BUILT_IN_LATE_NIGHT_LINES)),
+            (4, Some(BUILT_IN_LATE_NIGHT_LINES)),
+            (5, Some(BUILT_IN_MORNING_LINES)),
+            (10, Some(BUILT_IN_MORNING_LINES)),
+            (11, None),
+            (17, None),
+            (18, Some(BUILT_IN_EVENING_LINES)),
+            (22, Some(BUILT_IN_EVENING_LINES)),
+            (23, Some(BUILT_IN_LATE_NIGHT_LINES)),
+            (24, None),
+            (u16::MAX, None),
+        ];
+        for (hour, expected) in periods {
+            assert_eq!(
+                contextual(hour, false, 0.0),
+                expected.map(|lines| lines[0]),
+                "{hour}"
+            );
+            assert_eq!(
+                contextual(hour, false, 0.3),
+                expected.map(|lines| lines[1]),
+                "{hour}"
+            );
+            assert_eq!(
+                contextual(hour, false, just_below_third),
+                expected.map(|lines| lines[1]),
+                "{hour}"
+            );
+            assert_eq!(contextual(hour, false, 1.0 / 3.0), None, "{hour}");
+            assert_eq!(contextual(hour, false, 0.5), None, "{hour}");
+            assert_eq!(contextual(hour, false, 1.0), None, "{hour}");
         }
     }
 

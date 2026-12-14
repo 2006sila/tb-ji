@@ -79,6 +79,7 @@ pub(super) struct State {
     activity_since: Option<Instant>,
     last_played: Vec<Option<Instant>>,
     ambient: Option<usize>,
+    pair_start: Option<usize>,
     press_on_start: Option<usize>,
     sleep: Option<[usize; 3]>,
     held: Option<usize>,
@@ -196,9 +197,64 @@ impl State {
                 })
     }
 
-    // Only replace the background clip that entering the decision phase would cancel.
-    fn focus_can_replace(&self, current: Option<usize>, queued: Option<usize>) -> bool {
+    // A click or focus deadline can only replace the current background request.
+    fn can_replace_ambient(&self, current: Option<usize>, queued: Option<usize>) -> bool {
         self.ambient.is_some() && self.ambient == current && queued.is_none()
+    }
+}
+
+fn autonomous(action: &crate::motion::Action, weights: &[u16; 6]) -> bool {
+    action.editable()
+        && action.options.autonomous
+        && !action.options.trigger.is_sleep()
+        && weights[action.options.category as usize] != 0
+}
+
+fn in_schedule(options: &crate::motion::ActionOptions, local: SYSTEMTIME) -> bool {
+    options.period.matches(local.wHour) && options.festival.matches(local.wMonth, local.wDay)
+}
+
+fn local_time() -> SYSTEMTIME {
+    let mut local = SYSTEMTIME::default();
+    unsafe { GetLocalTime(&mut local) };
+    local
+}
+
+impl State {
+    fn paired_clip(
+        &self,
+        catalog: &Catalog,
+        start: usize,
+        weights: &[u16; 6],
+        now: Instant,
+    ) -> Option<usize> {
+        let first = &catalog.actions[start];
+        if self.pair_start != Some(start)
+            || self.ambient != Some(start)
+            || first.imported
+            || first.options.next.is_some()
+            || !first.enabled()
+            || !autonomous(first, weights)
+        {
+            return None;
+        }
+        let follow = match first.id.as_str() {
+            "look_around" => "nod",
+            "daydream" => "blink_smile",
+            "nap" => "stretch",
+            "stretch" => "march",
+            _ => return None,
+        };
+        let index = catalog.index_by_id(follow)?;
+        let action = &catalog.actions[index];
+        (!action.imported
+            && action.enabled()
+            && autonomous(action, weights)
+            && action.options.weight != 0
+            && action.options.next.is_none()
+            && self.cooled_down(catalog, index, now)
+            && in_schedule(&action.options, local_time()))
+        .then_some(index)
     }
 }
 
@@ -225,35 +281,50 @@ fn pick_action(
                 }
                 let eligible = match trigger {
                     Some(kind) => options.trigger.includes(kind),
-                    None => {
-                        action.editable()
-                            && options.autonomous
-                            && !options.trigger.is_sleep()
-                            && weights[options.category as usize] != 0
-                    }
+                    None => autonomous(action, weights),
                 };
                 eligible
-                    && (trigger == Some(Trigger::Click)
-                        || (options.period.matches(local.wHour)
-                            && options.festival.matches(local.wMonth, local.wDay)))
+                    && (trigger == Some(Trigger::Click) || in_schedule(options, local))
                     && state.cooled_down(catalog, *index, now)
             })
     };
     let skip = state
         .last_auto
         .filter(|&last| candidates().any(|(i, _)| i != last));
-    let available = || candidates().filter(|(i, _)| Some(*i) != skip);
+    // Give fresh clips four tickets per unit. A recently played clip remains
+    // eligible when the rest are cooling down. Clicks keep their exact weights.
+    let available = || {
+        candidates()
+            .filter(|(i, _)| Some(*i) != skip)
+            .map(|(i, action)| {
+                let recent = trigger != Some(Trigger::Click)
+                    && state
+                        .last_played
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .is_some_and(|last| {
+                            now.saturating_duration_since(last) < Duration::from_secs(90)
+                        });
+                let factor = if recent { 1u64 } else { 4 };
+                (
+                    i,
+                    action.options.category,
+                    u64::from(action.options.weight) * factor,
+                    factor,
+                )
+            })
+    };
     let mut totals = [0u64; 6];
-    for (_, action) in available() {
-        totals[action.options.category as usize] += u64::from(action.options.weight);
+    let mut freshness = [0u64; 6];
+    for (_, category, weight, factor) in available() {
+        let index = category as usize;
+        totals[index] += weight;
+        freshness[index] = freshness[index].max(factor);
     }
     let category = if trigger.is_none() {
-        let mut chances = [0u64; 6];
-        for (i, total) in totals.iter().enumerate() {
-            if *total > 0 {
-                chances[i] = weights[i].into();
-            }
-        }
+        // Penalize a category only when all its eligible clips are recent.
+        let chances = std::array::from_fn::<_, 6, _>(|i| u64::from(weights[i]) * freshness[i]);
         let mut draw = ticket(chances.iter().sum(), rolls.0)?;
         Some(
             Category::ALL
@@ -268,9 +339,8 @@ fn pick_action(
         None => totals.iter().sum(),
     };
     let mut draw = ticket(total, rolls.1)?;
-    available().find_map(|(i, a)| {
-        (category.is_none_or(|c| c == a.options.category) && draw.take(a.options.weight.into()))
-            .then_some(i)
+    available().find_map(|(i, group, weight, _)| {
+        (category.is_none_or(|c| c == group) && draw.take(weight)).then_some(i)
     })
 }
 
@@ -345,6 +415,7 @@ impl Pet {
         self.actions.successor = None;
         self.actions.held = None;
         self.actions.ambient = None;
+        self.actions.pair_start = None;
         self.actions.press_on_start = None;
         if let Some(row) = self.actions.receipts.back_mut().filter(|row| row.pending()) {
             row.state = Stage::Cancelled;
@@ -379,6 +450,7 @@ impl Pet {
         }
         if self.actions.ambient == Some(clip) {
             self.actions.ambient = None;
+            self.actions.pair_start = None;
         }
         if self.actions.press_on_start == Some(clip) {
             self.actions.press_on_start = None;
@@ -491,7 +563,7 @@ impl Pet {
         })
     }
 
-    fn ready_for_binding(&self, focus_end: bool) -> bool {
+    fn ready_for_binding(&self, replace_ambient: bool) -> bool {
         if !self.auto_interaction_allowed()
             || self.rest.sleeping()
             || self.actions.sleep.is_some()
@@ -501,10 +573,11 @@ impl Pet {
         }
         let active = self.active.as_ref().and_then(|a| a.clip);
         (self.pending.is_none() && active == Some(self.catalog.idle))
-            || (focus_end
-                && self
-                    .actions
-                    .focus_can_replace(self.pending.map_or(active, |(_, clip)| clip), self.queued))
+            || (replace_ambient
+                && self.actions.can_replace_ambient(
+                    self.pending.map_or(active, |(_, clip)| clip),
+                    self.queued,
+                ))
     }
 
     pub(super) fn play_bound_event(&mut self, event: &str) -> Result<()> {
@@ -567,6 +640,14 @@ impl Pet {
                 .is_some_and(|active| active.clip == Some(self.catalog.idle))
     }
 
+    pub(super) fn hover_allowed(&self) -> bool {
+        self.store.settings.proximity_reaction_enabled
+            && self.store.settings.proximity_reaction_amplitude > 0.
+            && !self.store.settings.click_through
+            && self.controls.pressed.is_none()
+            && self.ready_for_binding(false)
+    }
+
     pub(super) fn play_impact(&mut self) -> Result<()> {
         if let Some(clip) = self.catalog.bindings.impact {
             if self.can_play_action()
@@ -602,10 +683,11 @@ impl Pet {
 
     fn choose_auto(&self, trigger: Option<Trigger>, now: Instant) -> Option<usize> {
         let (group, action, _) = crate::sample();
-        let mut local = SYSTEMTIME::default();
-        if trigger != Some(Trigger::Click) {
-            unsafe { GetLocalTime(&mut local) };
-        }
+        let local = if trigger == Some(Trigger::Click) {
+            SYSTEMTIME::default()
+        } else {
+            local_time()
+        };
         pick_action(
             &self.catalog,
             trigger,
@@ -623,20 +705,18 @@ impl Pet {
 
     pub(super) fn play_click_action(&mut self, line: Option<&str>) -> Result<bool> {
         let mode = self.store.settings.click_mode;
-        if mode == ClickMode::Off {
-            return Ok(true);
-        }
-        if !self.idle_for_auto() || self.rest.sleeping() || self.actions.sleep.is_some() {
-            return Ok(false);
-        }
-        if !click_action_wins(mode, crate::sample().1) {
-            return Ok(false);
+        // A click may replace a background request directly, even while its
+        // first frame is decoding. Never queue an idle frame in between.
+        if !self.ready_for_binding(true) || !click_action_wins(mode, crate::sample().1) {
+            self.interrupt_ambient()?;
+            return Ok(mode == ClickMode::Off);
         }
         let now = Instant::now();
         let bound = line
             .and_then(|line| self.store.settings.click_actions.get(line))
             .and_then(|id| self.line_clip(id, now));
         let Some(clip) = bound.or_else(|| self.choose_auto(Some(Trigger::Click), now)) else {
+            self.interrupt_ambient()?;
             return Ok(false);
         };
         self.actions.last_auto = Some(clip);
@@ -703,11 +783,11 @@ impl Pet {
             || self.focus_pending()
             || self.recycle.pending()
             || self.drop_count != 0
-            || self.drag.is_some()
             || self.physics.flying()
             || self.store.settings.follow_mouse
             || self.desktop.peek.is_hidden();
         if blocked
+            || self.drag.is_some()
             || self.rest.resting()
             || self.rest.action_idle
             || !self.store.settings.autonomy_enabled
@@ -726,11 +806,19 @@ impl Pet {
                 if let Some(clip) = self.choose_auto(None, now) {
                     self.request_action(clip)?;
                     self.actions.ambient = Some(clip);
+                    self.actions.pair_start = self.store.settings.auto_pairs.then_some(clip);
                     self.actions.last_auto = Some(clip);
                 }
             }
         }
-        if blocked {
+        // A stationary button-down is still a potential click. Holding or
+        // moving hands control to the drag interaction instead.
+        if blocked
+            || self
+                .drag
+                .as_ref()
+                .is_some_and(|drag| drag.moved || drag.held || drag.caught)
+        {
             self.interrupt_ambient()?;
         }
         if self.rest.sleeping() {
@@ -845,6 +933,24 @@ impl Pet {
                 self.catalog.idle
             };
         }
+        let settings = &self.store.settings;
+        if self.actions.pair_start == Some(clip)
+            && settings.auto_pairs
+            && settings.autonomy_enabled
+            && !self.rest.resting()
+            && !self.rest.action_idle
+            && self.auto_interaction_allowed()
+            && self.wander.motion_start().is_none()
+        {
+            if let Some(next) = self.actions.paired_clip(
+                &self.catalog,
+                clip,
+                &settings.category_weights,
+                Instant::now(),
+            ) {
+                return next;
+            }
+        }
         let next = self.catalog.after(clip);
         if self.catalog.actions[next].enabled() {
             next
@@ -883,6 +989,12 @@ impl Pet {
         let next = self.next_action(clip);
         if self.actions.ambient == Some(clip) {
             self.actions.ambient = (next != self.catalog.idle).then_some(next);
+            if self.actions.pair_start.take() == Some(clip)
+                && next != self.catalog.idle
+                && self.catalog.actions[clip].options.next.is_none()
+            {
+                self.actions.last_auto = Some(next);
+            }
         }
         if self.actions.held == Some(clip)
             && self.wander_clip() == Some(clip)
@@ -897,7 +1009,25 @@ impl Pet {
             .take()
             .filter(|item| item.clip == next)
         {
-            if let Some(first) = successor.first {
+            if let Some(mut first) = successor.first {
+                // Only a ready, natural handoff has a known final frame. Manual
+                // requests, avatars and late decodes keep their original path.
+                if self.soft_seams && self.queued.is_none() && self.press.is_none() {
+                    if let (Some((Some(shown), tail)), Ok(head)) = (&self.displayed, &mut first) {
+                        let a = &self.catalog.actions[clip];
+                        let b = &self.catalog.actions[next];
+                        if *shown == clip
+                            && crate::seam::aligned(
+                                (&a.source, &a.options),
+                                (&b.source, &b.options),
+                                self.mirrored(),
+                                self.size(),
+                            )
+                        {
+                            crate::seam::soften(tail, head);
+                        }
+                    }
+                }
                 return self.prepared(successor.id, Some(next), first);
             }
             self.pending = Some((successor.id, Some(next)));
@@ -1246,12 +1376,12 @@ mod tests {
     #[test]
     fn focus_end_can_only_replace_the_background_clip_without_a_waiting_request() {
         let mut state = State::default();
-        assert!(!state.focus_can_replace(None, None));
-        assert!(!state.focus_can_replace(Some(2), None));
+        assert!(!state.can_replace_ambient(None, None));
+        assert!(!state.can_replace_ambient(Some(2), None));
         state.ambient = Some(2);
-        assert!(state.focus_can_replace(Some(2), None));
-        assert!(!state.focus_can_replace(Some(2), Some(3)));
-        assert!(!state.focus_can_replace(Some(3), None));
+        assert!(state.can_replace_ambient(Some(2), None));
+        assert!(!state.can_replace_ambient(Some(2), Some(3)));
+        assert!(!state.can_replace_ambient(Some(3), None));
     }
 
     #[test]
@@ -1376,6 +1506,84 @@ mod tests {
             pick_action(&catalog, Trigger::Click, Some(click), 0.),
             Some(click)
         );
+    }
+
+    #[test]
+    fn automatic_pair_stops_at_two_and_yields_to_explicit_chains_and_cooldown() {
+        let temp = Temp::new("pair");
+        let mut catalog = load(
+            &temp,
+            &["nap", "stretch", "march"].map(|id| action(id, "once", None)),
+        );
+        let [a, b, c] = ["nap", "stretch", "march"].map(|id| catalog.index_by_id(id).unwrap());
+        for index in [a, b, c] {
+            catalog.actions[index].hidden = false;
+            catalog.actions[index].options.autonomous = true;
+        }
+        let now = Instant::now();
+        let mut state = State {
+            pair_start: Some(a),
+            ambient: Some(a),
+            ..Default::default()
+        };
+        let pick = |s: &State, catalog: &Catalog| s.paired_clip(catalog, a, &[1; 6], now);
+        assert_eq!(pick(&state, &catalog), Some(b));
+        assert_eq!(state.paired_clip(&catalog, b, &[1; 6], now), None);
+        assert_eq!(state.paired_clip(&catalog, a, &[0; 6], now), None);
+        catalog.actions[a].options.next = Some("march".into());
+        assert_eq!(pick(&state, &catalog), None);
+        catalog.actions[a].options.next = None;
+        catalog.actions[b].options.disabled = true;
+        assert_eq!(pick(&state, &catalog), None);
+        catalog.actions[b].options.disabled = false;
+        catalog.actions[b].options.cooldown_seconds = 10;
+        state.last_played.resize(catalog.actions.len(), None);
+        state.last_played[b] = Some(now);
+        assert_eq!(pick(&state, &catalog), None);
+        assert_eq!(
+            state.paired_clip(&catalog, a, &[1; 6], now + Duration::from_secs(10)),
+            Some(b)
+        );
+    }
+
+    #[test]
+    fn recent_playback_bias_expires_and_never_overrides_click_weights() {
+        let temp = Temp::new("recent-selection");
+        let mut catalog = load(
+            &temp,
+            &[action("first", "once", None), action("other", "once", None)],
+        );
+        let [a, b] = ["first", "other"].map(|id| catalog.index_by_id(id).unwrap());
+        for i in [a, b] {
+            let clip = &mut catalog.actions[i];
+            clip.hidden = false;
+            clip.options.trigger = Trigger::ClickIdle;
+            clip.options.autonomous = true;
+            clip.options.weight = 1;
+        }
+        let now = Instant::now();
+        let mut state = State::default();
+        state.last_played.resize(catalog.actions.len(), None);
+        state.last_played[a] = Some(now);
+        let pick = |catalog: &Catalog, trigger, secs| {
+            pick_action(
+                catalog,
+                trigger,
+                &state,
+                &[1; 6],
+                now + Duration::from_secs(secs),
+                (0.3, 0.3),
+                SYSTEMTIME::default(),
+            )
+        };
+        assert_eq!(pick(&catalog, Some(Trigger::Idle), 89), Some(b));
+        assert_eq!(pick(&catalog, Some(Trigger::Click), 1), Some(a));
+        assert_eq!(pick(&catalog, None, 89), Some(b));
+        catalog.actions[b].options.category = Category::Play;
+        assert_eq!(pick(&catalog, None, 89), Some(b));
+        assert_eq!(pick(&catalog, None, 90), Some(a));
+        catalog.actions[b].options.disabled = true;
+        assert_eq!(pick(&catalog, None, 1), Some(a));
     }
 
     #[test]

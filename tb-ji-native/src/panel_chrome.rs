@@ -1100,6 +1100,8 @@ fn checkbox(control: HWND, dc: HDC) {
                 | IMPACT_FEEDBACK
                 | RANDOM_SLEEP
                 | DREAM_TALK
+                | BREAK_NUDGE
+                | AUTO_PAIRS
         );
     let width = px(if switch { 30 } else { 16 });
     let height = px(16);
@@ -1339,6 +1341,10 @@ pub(super) unsafe extern "system" fn list_proc(
             | WM_SIZE
     ) || msg == WM_MOUSEMOVE && GetCapture() == list
     {
+        let thumbs = GetWindowLongPtrW(list, GWLP_USERDATA) as *const thumbnails::Thumbnails;
+        if let Some(thumbs) = thumbs.as_ref() {
+            thumbs.viewport_changed.set(true);
+        }
         InvalidateRect(scroll as HWND, ptr::null(), 0);
     }
     result

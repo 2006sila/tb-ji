@@ -81,6 +81,7 @@ pub(crate) struct Seam {
     trace_a: Option<Bitmap>,
     trace_b: Option<Bitmap>,
     traces: bool,
+    advice: &'static str,
     dirty: bool,
 }
 
@@ -109,6 +110,7 @@ impl Seam {
             trace_a: None,
             trace_b: None,
             traces: false,
+            advice: "",
             dirty: true,
         })
     }
@@ -247,24 +249,12 @@ impl Seam {
                     return None;
                 }
                 let index = self.selection.min(total - 1);
-                Some(if index < tail {
-                    format!(
-                        "接缝 {}/{} · 起始动作末帧 {}/{}",
-                        index + 1,
-                        total,
-                        index + 1,
-                        tail
-                    )
+                let (side, position, count) = if index < tail {
+                    ("前", index + 1, tail)
                 } else {
-                    let head = index - tail;
-                    format!(
-                        "接缝 {}/{} · 后续动作首帧 {}/{}",
-                        index + 1,
-                        total,
-                        head + 1,
-                        self.head.len()
-                    )
-                })
+                    ("后", index - tail + 1, self.head.len())
+                };
+                Some(format!("{side} {position}/{count} · {}", self.advice))
             }
         }
     }
@@ -329,28 +319,31 @@ impl Seam {
         let mirror_b = mirrored && !self.b.options.no_mirror;
         let size_a = (base * u32::from(self.a.options.scale) + 50) / 100;
         let size_b = (base * u32::from(self.b.options.scale) + 50) / 100;
-        let anchor_base_a = self.a.options.anchor(&self.a.source, base);
-        let anchor_base_b = self.b.options.anchor(&self.b.source, base);
+        // A desktop handoff keeps one fixed foot point, including custom anchors.
         let foot_a = POINT {
-            x: pane_a.left
-                + (pane_width - base as i32) / 2
-                + if mirror_a {
-                    base as i32 - anchor_base_a.x
-                } else {
-                    anchor_base_a.x
-                },
+            x: pane_a.left + pane_width / 2,
             y: ground,
         };
         let foot_b = POINT {
-            x: pane_b.left
-                + (pane_width - base as i32) / 2
-                + if mirror_b {
-                    base as i32 - anchor_base_b.x
-                } else {
-                    anchor_base_b.x
-                },
+            x: pane_b.left + pane_width / 2,
             y: ground,
         };
+        if self
+            .layout
+            .as_ref()
+            .is_none_or(|layout| layout.mirrored != mirrored)
+        {
+            self.advice = if crate::seam::aligned(
+                (&self.a.source, &self.a.options),
+                (&self.b.source, &self.b.options),
+                mirrored,
+                1024,
+            ) {
+                crate::seam::compare(self.tail.last().unwrap(), &self.head[0]).label()
+            } else {
+                "检查位置与比例"
+            };
+        }
         let anchor_a = self.a.options.anchor(&self.a.source, size_a);
         let anchor_b = self.b.options.anchor(&self.b.source, size_b);
         let body_a = scene::body_rect(foot_a, size_a as i32, anchor_a, mirror_a, None);

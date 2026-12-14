@@ -97,7 +97,10 @@ impl FloatingSpeech {
                 self.cancel_drag();
             }
         }
-        if !self.repaint && self.origin == origin {
+        if !self.repaint && self.origin.is_some() {
+            if self.origin != origin {
+                self.move_to(rect.left, rect.top)?;
+            }
             return Ok(());
         }
         bubble.present(self.hwnd, rect)?;
@@ -106,6 +109,26 @@ impl FloatingSpeech {
         }
         self.origin = origin;
         self.repaint = false;
+        Ok(())
+    }
+
+    // The layered window retains its pixels until the bubble content changes.
+    fn move_to(&mut self, x: i32, y: i32) -> io::Result<()> {
+        if unsafe {
+            SetWindowPos(
+                self.hwnd,
+                ptr::null_mut(),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER,
+            )
+        } == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        self.origin = Some((x, y));
         Ok(())
     }
 
@@ -160,6 +183,9 @@ impl FloatingSpeech {
                 }
                 let next = (rect.left, rect.top);
                 let changed = (settings.speech_x, settings.speech_y) != next;
+                if self.origin != Some(next) {
+                    self.move_to(rect.left, rect.top)?;
+                }
                 (settings.speech_x, settings.speech_y) = next;
                 return Ok(changed);
             }

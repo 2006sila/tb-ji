@@ -1,7 +1,8 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, OnceCell, RefCell},
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
@@ -15,12 +16,9 @@ use crate::{motion::Action, window::Bitmap, Result};
 /// Longest edge of a generated row tile. The list draws tiles at 16–27 logical
 /// pixels, so 96 stays sharp through 300% DPI while costing 36 KiB each.
 pub(super) const TILE_EDGE: u32 = 96;
-/// Only one first-frame decode is in flight at a time; scrolling while it runs
-/// cannot pile requests up, and the next visible row is asked for afterwards.
-const PENDING_LIMIT: usize = 1;
 /// Hard bound on decoded tiles (64 × 36 KiB ≈ 2.3 MiB).
 const CACHE_TILES: usize = 64;
-const CACHE_BYTES: usize = 3 * 1024 * 1024;
+const _: () = assert!(CACHE_TILES * TILE_EDGE as usize * TILE_EDGE as usize * 4 <= 3 * 1024 * 1024);
 const FAILED_PATHS: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -77,13 +75,15 @@ pub(super) fn bundled_of(action: &Action) -> Option<Thumbnail> {
 
 pub(super) struct Thumbnails {
     glyph: Bitmap,
-    covers: Bitmap,
+    covers: OnceCell<Bitmap>,
     cache: RefCell<Cache>,
+    pub(super) viewport_changed: Cell<bool>,
 }
 
 struct Tile {
     path: PathBuf,
-    bitmap: Bitmap,
+    // Bundled covers already live in the atlas. Only their metadata is needed.
+    bitmap: Option<Bitmap>,
     /// Native media dimensions reported by the decoder, not the tile canvas.
     size: [u32; 2],
     /// Total clip length reported by the decoder, when it is known.
@@ -94,42 +94,57 @@ struct Tile {
 struct Cache {
     rows: Vec<RowArt>,
     tiles: Vec<Tile>,
-    /// Decode requests already dispatched but not answered yet.
-    pending: Vec<PathBuf>,
+    // At most one decode in flight. Recheck the current viewport on completion.
+    pending: Option<Arc<Path>>,
     failed: Vec<PathBuf>,
-    bytes: usize,
 }
 
 impl Thumbnails {
     pub(super) fn new() -> Result<Self> {
         Ok(Self {
             glyph: video_glyph()?,
-            covers: load(include_bytes!("../assets/action-covers.png"))?,
+            covers: OnceCell::new(),
             cache: RefCell::default(),
+            viewport_changed: Cell::new(true),
         })
     }
 
+    // Decode before showing either owner-drawn view, never inside WM_DRAWITEM.
+    pub(super) fn load_covers(&self) -> Result<()> {
+        if self.covers.get().is_none() {
+            let covers = load(include_bytes!("../assets/action-covers.png"))?;
+            self.covers.get_or_init(|| covers);
+        }
+        Ok(())
+    }
+
     pub(super) fn paint_poster(&self, dc: HDC, rectangle: RECT, kind: Thumbnail) {
-        paint_bitmap(dc, rectangle, &self.covers, kind.0 as i32);
+        let covers = self
+            .covers
+            .get()
+            .expect("action page loads its covers before paint");
+        paint_bitmap(dc, rectangle, covers, kind.0 as i32);
     }
 
     /// Mirrors the visible library rows. The owned paths are only rebuilt when
     /// the row set or an imported source actually changes.
-    pub(super) fn sync_actions(&self, actions: &[(&Action, usize)]) {
+    pub(super) fn sync_actions<'a>(
+        &self,
+        actions: impl ExactSizeIterator<Item = &'a Action> + Clone,
+    ) {
         let mut cache = self.cache.borrow_mut();
         if cache.rows.len() == actions.len()
             && cache
                 .rows
                 .iter()
-                .zip(actions)
-                .all(|(row, (action, _))| row.matches(action))
+                .zip(actions.clone())
+                .all(|(row, action)| row.matches(action))
         {
             return;
         }
+        self.viewport_changed.set(true);
         cache.rows.clear();
-        cache
-            .rows
-            .extend(actions.iter().map(|(action, _)| RowArt::of(action)));
+        cache.rows.extend(actions.map(RowArt::of));
     }
 
     /// Draws row `index`. Built-ins keep their bundled art; imported rows use a
@@ -145,7 +160,8 @@ impl Thumbnails {
                     .tiles
                     .iter()
                     .find(|tile| tile.path == row.path)
-                    .map_or(glyph, |tile| &tile.bitmap),
+                    .and_then(|tile| tile.bitmap.as_ref())
+                    .unwrap_or(glyph),
             },
             None => glyph,
         };
@@ -155,31 +171,29 @@ impl Thumbnails {
     /// Media still missing for the rows currently on screen, one at a time so
     /// scrolling cannot accumulate work. Built-in rows are included so their
     /// duration is probed even though they keep the bundled art.
-    pub(super) fn visible_requests(&self, range: Range<usize>, gallery: bool) -> Vec<PathBuf> {
+    pub(super) fn next_request(&self, range: Range<usize>, gallery: bool) -> Option<Arc<Path>> {
         let mut cache = self.cache.borrow_mut();
-        if cache.pending.len() >= PENDING_LIMIT {
-            return Vec::new();
+        if cache.pending.is_some() {
+            return None;
         }
-        let mut requests = Vec::new();
-        for index in range {
-            let Some(row) = cache.rows.get(index) else {
-                continue;
-            };
-            if (gallery && row.bundled.is_some())
-                || cache.tiles.iter().any(|tile| tile.path == row.path)
-                || cache.pending.contains(&row.path)
-                || cache.failed.contains(&row.path)
-            {
-                continue;
-            }
-            let path = row.path.clone();
-            cache.pending.push(path.clone());
-            requests.push(path);
-            if cache.pending.len() >= PENDING_LIMIT {
-                break;
-            }
-        }
-        requests
+        let row = range
+            .filter_map(|index| cache.rows.get(index))
+            .find(|row| {
+                !(gallery && row.bundled.is_some())
+                    && !cache.tiles.iter().any(|tile| tile.path == row.path)
+                    && !cache.failed.contains(&row.path)
+            })?;
+        let path = Arc::<Path>::from(row.path.as_path());
+        cache.pending = Some(Arc::clone(&path));
+        Some(path)
+    }
+
+    pub(super) fn needs_tile(&self, index: usize, path: &Path) -> bool {
+        self.cache
+            .borrow()
+            .rows
+            .get(index)
+            .is_some_and(|row| row.bundled.is_none() && row.path == path)
     }
 
     /// Stores a decoded first frame and the media's native dimensions. The
@@ -195,15 +209,21 @@ impl Thumbnails {
         duration: Option<Duration>,
     ) -> bool {
         let mut cache = self.cache.borrow_mut();
-        cache.pending.retain(|kept| kept != path);
-        let Some(bitmap) = still_bitmap(canvas, pixels) else {
-            if !cache.failed.iter().any(|failed| failed == path) {
-                cache.failed.push(path.to_path_buf());
-                if cache.failed.len() > FAILED_PATHS {
-                    cache.failed.remove(0);
-                }
-            }
-            return false;
+        if cache.pending.as_deref() == Some(path) {
+            cache.pending = None;
+        }
+        self.viewport_changed.set(true);
+        let bitmap = if cache
+            .rows
+            .iter()
+            .any(|row| row.bundled.is_some() && row.path == path)
+        {
+            None
+        } else {
+            let Some(bitmap) = still_bitmap(canvas, pixels) else {
+                return false;
+            };
+            Some(bitmap)
         };
         cache.failed.retain(|failed| failed != path);
         let previous = cache.tiles.iter().find(|tile| tile.path == path);
@@ -213,20 +233,15 @@ impl Thumbnails {
             previous.map_or([0; 2], |tile| tile.size)
         };
         let duration = duration.or_else(|| previous.and_then(|tile| tile.duration));
-        if let Some(index) = cache.tiles.iter().position(|tile| tile.path == path) {
-            let old = cache.tiles.remove(index);
-            cache.bytes = cache.bytes.saturating_sub(tile_bytes(&old.bitmap));
-        }
-        cache.bytes += tile_bytes(&bitmap);
+        cache.tiles.retain(|tile| tile.path != path);
         cache.tiles.push(Tile {
             path: path.to_path_buf(),
             bitmap,
             size: known,
             duration,
         });
-        while cache.tiles.len() > CACHE_TILES || cache.bytes > CACHE_BYTES {
-            let old = cache.tiles.remove(0);
-            cache.bytes = cache.bytes.saturating_sub(tile_bytes(&old.bitmap));
+        if cache.tiles.len() > CACHE_TILES {
+            cache.tiles.remove(0);
         }
         true
     }
@@ -253,10 +268,32 @@ impl Thumbnails {
             .and_then(|tile| tile.duration)
     }
 
+    pub(super) fn forget(&self, path: &Path) {
+        let mut cache = self.cache.borrow_mut();
+        cache.tiles.retain(|tile| tile.path != path);
+        cache.failed.retain(|failed| failed != path);
+        if cache.pending.as_deref() == Some(path) {
+            cache.pending = None;
+        }
+        self.viewport_changed.set(true);
+    }
+
+    pub(super) fn pending(&self, path: &Arc<Path>) -> bool {
+        // Removing and reimporting the same filename must not accept a stale frame.
+        self.cache
+            .borrow()
+            .pending
+            .as_ref()
+            .is_some_and(|p| Arc::ptr_eq(p, path))
+    }
+
     /// Remembers a failed decode so scrolling does not retry it every pass.
     pub(super) fn mark_failed(&self, path: &Path) {
         let mut cache = self.cache.borrow_mut();
-        cache.pending.retain(|kept| kept != path);
+        if cache.pending.as_deref() == Some(path) {
+            cache.pending = None;
+        }
+        self.viewport_changed.set(true);
         if cache.failed.iter().any(|failed| failed == path) {
             return;
         }
@@ -265,10 +302,6 @@ impl Thumbnails {
             cache.failed.remove(0);
         }
     }
-}
-
-fn tile_bytes(bitmap: &Bitmap) -> usize {
-    (bitmap.width * bitmap.height).max(0) as usize * 4
 }
 
 fn still_bitmap(canvas: u32, pixels: &[u8]) -> Option<Bitmap> {
@@ -380,7 +413,34 @@ fn video_glyph() -> Result<Bitmap> {
 
 #[cfg(test)]
 mod tests {
-    use super::still_bitmap;
+    use super::*;
+
+    #[test]
+    fn reimporting_same_name_discards_old_art_and_late_responses() {
+        let thumbnails = Thumbnails::new().unwrap();
+        let path = Path::new("dance.webm");
+        thumbnails.cache.borrow_mut().rows.push(RowArt {
+            path: path.into(),
+            bundled: None,
+        });
+        let stale = thumbnails.next_request(0..1, true).unwrap();
+        thumbnails.forget(path);
+        let current = thumbnails.next_request(0..1, true).unwrap();
+        assert!(!thumbnails.pending(&stale));
+        assert!(thumbnails.pending(&current));
+        assert!(thumbnails.store(
+            path,
+            1,
+            &[0, 1, 2, 255],
+            [320, 320],
+            Some(Duration::from_secs(2))
+        ));
+        assert!(thumbnails.next_request(0..1, true).is_none());
+        thumbnails.forget(path);
+        assert_eq!(thumbnails.duration(path), None);
+        assert_eq!(thumbnails.size(path), None);
+        assert_eq!(thumbnails.next_request(0..1, true).as_deref(), Some(path));
+    }
 
     #[test]
     fn first_frame_tiles_downscale_to_the_longest_edge() {

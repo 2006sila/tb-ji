@@ -37,7 +37,7 @@ def extract_checked(archive_path, directory):
     return len(expected)
 
 
-def wait_for(process, check, description, timeout=20):
+def wait_for(process, check, description, timeout=20, poll=0.05):
     deadline = monotonic() + timeout
     while monotonic() < deadline:
         if process.poll() is not None:
@@ -45,11 +45,11 @@ def wait_for(process, check, description, timeout=20):
         result = check()
         if result:
             return result
-        sleep(0.05)
+        sleep(poll)
     raise TimeoutError(f'Timed out waiting for {description}')
 
 
-def smoke(directory):
+def require_trial_closed():
     kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel32.OpenMutexW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
     kernel32.OpenMutexW.restype = wintypes.HANDLE
@@ -60,6 +60,10 @@ def smoke(directory):
         raise RuntimeError('Exit the running trial instance before starting the package smoke test')
     if ctypes.get_last_error() != 2:
         raise ctypes.WinError(ctypes.get_last_error())
+
+
+def smoke(directory):
+    require_trial_closed()
     user32 = ctypes.WinDLL('user32', use_last_error=True)
     user32.FindWindowExW.argtypes = (wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
     user32.FindWindowExW.restype = wintypes.HWND

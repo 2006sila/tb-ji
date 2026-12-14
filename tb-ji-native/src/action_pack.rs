@@ -22,7 +22,7 @@ use windows_sys::Win32::{
 use crate::{
     config::MAX_ASSET_BYTES,
     motion::{clip_options_path, ActionOptions, Catalog},
-    video::{probe_action, publish_new},
+    video::{probe_action, publish_new, ClipThumbnail},
     Result,
 };
 
@@ -416,7 +416,19 @@ fn select_volumes(path: &Path) -> Result<Batch> {
     })
 }
 
-pub(super) fn import(path: &Path, directory: &Path, catalog: Catalog) -> Result<Vec<PathBuf>> {
+#[derive(Debug)]
+pub(super) struct Imported {
+    pub paths: Vec<PathBuf>,
+    /// First frames for a bounded prefix of `paths`, in publication order.
+    pub thumbnails: Vec<ClipThumbnail>,
+}
+
+pub(super) fn import(
+    path: &Path,
+    directory: &Path,
+    catalog: Catalog,
+    thumbnail_limit: usize,
+) -> Result<Imported> {
     let batch = select_volumes(path)?;
     fs::create_dir_all(directory)?;
     let staging = Staging::new(directory)?;
@@ -492,11 +504,17 @@ pub(super) fn import(path: &Path, directory: &Path, catalog: Catalog) -> Result<
     if batch.id.is_some() {
         keep_unpublished(&staging.0, directory, &mut entries)?;
     }
+    let mut thumbnails = Vec::with_capacity(entries.len().min(thumbnail_limit));
     for (name, _) in &entries {
-        probe_action(&staging.0.join(name)).map_err(|error| format!("{name}：{error}"))?;
+        let frame =
+            probe_action(&staging.0.join(name)).map_err(|error| format!("{name}：{error}"))?;
+        if thumbnails.len() < thumbnail_limit {
+            thumbnails.push(frame);
+        }
     }
     catalog.validate_imports(entries.iter().map(|(name, _)| staging.0.join(name)))?;
-    publish(&staging.0, directory, &entries)
+    let paths = publish(&staging.0, directory, &entries)?;
+    Ok(Imported { paths, thumbnails })
 }
 
 fn keep_unpublished(
@@ -1110,7 +1128,7 @@ mod tests {
     }
 
     fn import(path: &Path, directory: &Path) -> Result<Vec<PathBuf>> {
-        super::import(path, directory, bundled_catalog())
+        Ok(super::import(path, directory, bundled_catalog(), 0)?.paths)
     }
 
     fn bundled_catalog() -> Catalog {
@@ -1130,7 +1148,14 @@ mod tests {
         assert_eq!(export(&pack, &[dance, rest]).unwrap(), 1);
 
         let library = temp.0.join("library");
-        let imported = import(&pack, &library).unwrap();
+        let batch = super::import(&pack, &library, bundled_catalog(), 1).unwrap();
+        let imported = batch.paths;
+        assert_eq!(batch.thumbnails.len(), 1);
+        assert_eq!(batch.thumbnails[0].size, [640, 640]);
+        assert_eq!(
+            batch.thumbnails[0].frame.pixels,
+            probe_action(&imported[0]).unwrap().frame.pixels
+        );
         assert_eq!(
             imported,
             [library.join("跳舞.WEBM"), library.join("Rest.webm")]
@@ -1206,7 +1231,9 @@ mod tests {
         let missing = library.join("Second.webm");
         let second_volume = temp.0.join("Resume-002.tbjactions");
         assert_eq!(
-            super::import(&second_volume, &library, catalog).unwrap(),
+            super::import(&second_volume, &library, catalog, 1)
+                .unwrap()
+                .paths,
             [missing.clone()]
         );
         assert_eq!(fs::read(&missing).unwrap(), fs::read(idle()).unwrap());
@@ -1432,7 +1459,7 @@ mod tests {
         )]);
         catalog.load_builtin_options(&overrides).unwrap();
 
-        let error = super::import(&pack, &library, catalog).unwrap_err();
+        let error = super::import(&pack, &library, catalog, 1).unwrap_err();
         assert!(error.to_string().contains("循环"), "{error}");
         assert_eq!(fs::read_dir(&library).unwrap().count(), 0);
 
