@@ -54,6 +54,7 @@ impl ActionPreview {
 
 struct ActionLayout {
     dpi: u32,
+    size: (i32, i32),
     idle_mirror: bool,
     body: RECT,
     guide: POINT,
@@ -318,14 +319,7 @@ impl Preview {
     /// Stops an action group and any seam comparison. The worker accepts one
     /// stop marker either way, so both are released through the same request.
     pub(crate) fn stop_previews(&mut self, requests: &Sender<Request>) -> bool {
-        let mut stopped = false;
-        if let Some(mut action) = self.action.take() {
-            action.stop(requests);
-            stopped = true;
-        }
-        if self.seam.take().is_some() {
-            stopped = true;
-        }
+        let stopped = self.action.take().is_some() | self.seam.take().is_some();
         if stopped {
             if let Err(error) = requests.send(Request::ActionPreviewStop) {
                 eprintln!("停止动作预览：{error}");
@@ -487,7 +481,6 @@ impl Preview {
     ) -> crate::Result<()> {
         let action = self.action.as_mut().unwrap();
         let idle_mirror = pet.store.settings.mirrored;
-        let mirror = idle_mirror && !action.options().no_mirror;
         if action.style.1 && self.idle_reference.is_none() {
             let id = NEXT_STILL.fetch_add(1, Ordering::Relaxed);
             pet.worker.requests.send(Request::Preview(id, None))?;
@@ -503,16 +496,18 @@ impl Preview {
                 .requests
                 .send(Request::ActionPreview(action.id, source))?;
         }
-        let layout_changed = action
-            .layout
-            .as_ref()
-            .is_none_or(|layout| layout.dpi != dpi || layout.idle_mirror != idle_mirror);
+        let mirror = idle_mirror && !action.options().no_mirror;
+        let mut area = RECT::default();
+        unsafe { GetClientRect(view, &mut area) };
+        let width = area.right - area.left;
+        let height = area.bottom - area.top;
+        let layout_changed = action.layout.as_ref().is_none_or(|layout| {
+            layout.dpi != dpi || layout.size != (width, height) || layout.idle_mirror != idle_mirror
+        });
         if layout_changed {
-            let mut area = RECT::default();
-            unsafe { GetClientRect(view, &mut area) };
-            let width = area.right - area.left;
-            let height = area.bottom - area.top;
-            let base = (width.min(height) * 4 / 5).max(1) as u32;
+            // Reserve space for the full 150% scale while keeping a common
+            // 100% reference across clips and across separate previews.
+            let base = (width.min(height) * 2 / 3).max(1) as u32;
             let size = (base * u32::from(action.options().scale) + 50) / 100;
             let anchor = action.options().anchor(&action.clip().source, size);
             let idle_anchor = action.idle.anchor(base);
@@ -543,6 +538,7 @@ impl Preview {
             }
             action.layout = Some(ActionLayout {
                 dpi,
+                size: (width, height),
                 idle_mirror,
                 body: scene::body_rect(guide, size as i32, anchor, mirror, None),
                 guide,

@@ -195,9 +195,8 @@ impl Run {
         self.profile.continuous && self.end.is_none_or(|end| next < end)
     }
 
-    fn next_step(&self, now: Instant) -> Instant {
-        let next = now + STEP;
-        self.end.map_or(next, |end| next.min(end))
+    fn wake_by(&self, deadline: Instant) -> Instant {
+        self.end.map_or(deadline, |end| deadline.min(end))
     }
 }
 
@@ -283,8 +282,9 @@ impl Pet {
         if !walk.started {
             walk.started = true;
             self.wander.walk = Some(walk);
-            // The first frame arrived, so the startup timeout no longer applies.
-            self.wander.next = None;
+            // The first frame clears the startup timeout. A continuous run
+            // still needs its own wakeup, even when the decoder has no frame due.
+            self.wander.next = self.wander.run.as_ref().unwrap().end;
         }
         // Every decoded clip declares its duration. The bundled marching clip is
         // the fallback for a custom clip whose container omits one.
@@ -381,26 +381,34 @@ impl Pet {
                     .active
                     .as_ref()
                     .is_some_and(|active| active.clip == Some(walk.clip));
-            if !alive
-                || (walk.started && !showing)
-                || (!walk.started && now >= walk.start + WALK_START_TIMEOUT)
-            {
-                self.end_video_walk(walk.clip);
-            } else if self
+            let run_ended = self
                 .wander
                 .run
                 .as_ref()
-                .and_then(|run| run.end)
-                .is_some_and(|end| now >= end)
+                .unwrap()
+                .end
+                .is_some_and(|end| now >= end);
+            if !alive
+                || (walk.started && !showing)
+                || (!walk.started && now >= walk.start + WALK_START_TIMEOUT)
+                || run_ended
             {
                 self.end_video_walk(walk.clip);
             }
             return Ok(());
         }
         if wander_clip.is_some_and(|id| clip == Some(Some(id))) && self.wander.leg.is_none() {
+            // Wait for the action handoff instead of waking in a tight loop on
+            // a pause deadline that has already passed.
+            self.wander.next = self.wander.next.filter(|&deadline| now < deadline);
             return Ok(());
         }
-        if now < *self.wander.next.get_or_insert(now + FIRST_DELAY) {
+        let first_step = if self.wander.run.is_some() {
+            now
+        } else {
+            now + FIRST_DELAY
+        };
+        if now < *self.wander.next.get_or_insert(first_step) {
             return Ok(());
         }
 
@@ -420,7 +428,7 @@ impl Pet {
             let pause_end = now + Duration::from_secs(run.profile.pause);
             let continues = run.continues(pause_end);
             let deadline_reached = run.end.is_some_and(|end| now >= end);
-            let next_step = run.next_step(now);
+            let next_step = run.wake_by(now + STEP);
             self.wander.moved |= foot.x != self.foot.x || foot.y != self.foot.y;
             self.move_to(foot)?;
             self.dirty = true;
@@ -456,11 +464,10 @@ impl Pet {
             }
         });
         let profile = run.profile;
-        let next_step = run.next_step(now);
-        // Without a usable clip the synchronized walk has nothing to show.
-        // Cancel before consuming the edge/bottom flags so a missing walk clip
-        // cannot silently unpin the pet. Standing still beats a sliding pose.
-        if self.store.settings.video_walk && wander_clip.is_none() {
+        let next_step = run.wake_by(now + STEP);
+        let walk_start_deadline = run.wake_by(now + WALK_START_TIMEOUT);
+        // Keep the edge and bottom pins until the synchronized walk can play.
+        if self.store.settings.video_walk && (wander_clip.is_none() || !self.can_play_action()) {
             self.finish_wander(now);
             return Ok(());
         }
@@ -510,8 +517,7 @@ impl Pet {
                 to,
                 started: false,
             });
-            // Wake at the grace deadline in case no frame ever arrives.
-            self.wander.next = Some(now + WALK_START_TIMEOUT);
+            self.wander.next = Some(walk_start_deadline);
             self.dirty = true;
             return Ok(());
         }
@@ -679,5 +685,11 @@ mod tests {
         run.end = Some(now + Duration::from_secs(5));
         assert!(run.continues(now + Duration::from_secs(4)));
         assert!(!run.continues(now + Duration::from_secs(5)));
+        let last_second = now + Duration::from_secs(4);
+        assert_eq!(run.wake_by(last_second + STEP), last_second + STEP);
+        assert_eq!(
+            run.wake_by(last_second + WALK_START_TIMEOUT),
+            now + Duration::from_secs(5)
+        );
     }
 }

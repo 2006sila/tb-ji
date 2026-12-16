@@ -50,7 +50,7 @@ impl RowArt {
 
 pub(super) fn bundled_of(action: &Action) -> Option<Thumbnail> {
     // Horizontal square cells in action-covers.png, independent of catalog order.
-    const IDS: [&str; 18] = [
+    const IDS: [&str; 28] = [
         "wave",
         "eat_in",
         "eat",
@@ -69,6 +69,16 @@ pub(super) fn bundled_of(action: &Action) -> Option<Thumbnail> {
         "sleep_in",
         "sleep_loop",
         "sleep_out",
+        "pout",
+        "bubbles",
+        "turn",
+        "star_jump",
+        "crouch",
+        "knock",
+        "cube",
+        "drag_in",
+        "drag_loop",
+        "drag_out",
     ];
     IDS.iter().position(|id| *id == action.id).map(Thumbnail)
 }
@@ -180,7 +190,9 @@ impl Thumbnails {
             .filter_map(|index| cache.rows.get(index))
             .find(|row| {
                 !(gallery && row.bundled.is_some())
-                    && !cache.tiles.iter().any(|tile| tile.path == row.path)
+                    && !cache.tiles.iter().any(|tile| {
+                        tile.path == row.path && (row.bundled.is_some() || tile.bitmap.is_some())
+                    })
                     && !cache.failed.contains(&row.path)
             })?;
         let path = Arc::<Path>::from(row.path.as_path());
@@ -213,11 +225,10 @@ impl Thumbnails {
             cache.pending = None;
         }
         self.viewport_changed.set(true);
-        let bitmap = if cache
-            .rows
-            .iter()
-            .any(|row| row.bundled.is_some() && row.path == path)
-        {
+        let mut rows = cache.rows.iter().filter(|row| row.path == path);
+        let only_bundled = rows.next().is_some_and(|row| row.bundled.is_some())
+            && rows.all(|row| row.bundled.is_some());
+        let bitmap = if only_bundled {
             None
         } else {
             let Some(bitmap) = still_bitmap(canvas, pixels) else {
@@ -440,6 +451,27 @@ mod tests {
         assert_eq!(thumbnails.duration(path), None);
         assert_eq!(thumbnails.size(path), None);
         assert_eq!(thumbnails.next_request(0..1, true).as_deref(), Some(path));
+    }
+
+    #[test]
+    fn gallery_requests_art_after_the_editor_cached_only_metadata_for_the_same_media() {
+        let thumbnails = Thumbnails::new().unwrap();
+        let path = Path::new("shared.webm");
+        thumbnails.cache.borrow_mut().rows.push(RowArt {
+            path: path.into(),
+            bundled: Some(Thumbnail(0)),
+        });
+        let editor_request = thumbnails.next_request(0..1, false).unwrap();
+        assert!(thumbnails.store(&editor_request, 1, &[0, 1, 2, 255], [1, 1], None));
+        thumbnails.cache.borrow_mut().rows.push(RowArt {
+            path: path.into(),
+            bundled: None,
+        });
+
+        let gallery_request = thumbnails.next_request(1..2, true).unwrap();
+        assert_eq!(gallery_request.as_ref(), path);
+        assert!(thumbnails.store(&gallery_request, 1, &[0, 1, 2, 255], [1, 1], None));
+        assert!(thumbnails.next_request(1..2, true).is_none());
     }
 
     #[test]

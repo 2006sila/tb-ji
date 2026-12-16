@@ -49,6 +49,74 @@ enum Phase {
     Failed,
 }
 
+// Reserve the union of both canvases in each pane, including the opposite outline.
+fn fit_pair(
+    a: &PreviewClip,
+    b: &PreviewClip,
+    mirrored: bool,
+    width: i32,
+    height: i32,
+) -> (u32, POINT) {
+    let bounds = |clip: &PreviewClip| {
+        let size = u32::from(clip.options.scale) * 10;
+        let anchor = clip.options.anchor(&clip.source, size);
+        scene::body_rect(
+            POINT::default(),
+            size as i32,
+            anchor,
+            mirrored && !clip.options.no_mirror,
+            None,
+        )
+    };
+    let (a, b) = (bounds(a), bounds(b));
+    let left = a.left.min(b.left);
+    let right = a.right.max(b.right);
+    let top = a.top.min(b.top);
+    let bottom = a.bottom.max(b.bottom);
+    let base = ((width - 6) * 1000 / (right - left))
+        .min((height - 6) * 1000 / (bottom - top))
+        .min(width * 4 / 5)
+        .max(1);
+    let foot = POINT {
+        x: (width - (right + left) * base / 1000) / 2,
+        y: height - 3 - bottom * base / 1000,
+    };
+    (base as u32, foot)
+}
+
+#[test]
+fn scaled_and_mirrored_seams_fit_both_panes_with_offset_feet() {
+    let clip = |scale, foot, no_mirror| PreviewClip {
+        source: Source {
+            path: "clip.webm".into(),
+            canvas: [640, 640],
+            foot: [320, 616],
+        },
+        options: ActionOptions {
+            scale,
+            foot: Some(foot),
+            no_mirror,
+            ..Default::default()
+        },
+    };
+    let a = clip(150, [0, 1024], false);
+    let b = clip(125, [1024, 100], true);
+    for mirrored in [false, true] {
+        let (base, foot) = fit_pair(&a, &b, mirrored, 162, 210);
+        for item in [&a, &b] {
+            let size = (base * u32::from(item.options.scale) + 50) / 100;
+            let anchor = item.options.anchor(&item.source, size);
+            let rect = scene::body_rect(
+                foot,
+                size as i32,
+                anchor,
+                mirrored && !item.options.no_mirror,
+                None,
+            );
+            assert!(rect.left >= 0 && rect.right <= 162 && rect.top >= 0 && rect.bottom <= 210);
+        }
+    }
+}
 struct SeamLayout {
     width: i32,
     height: i32,
@@ -300,8 +368,9 @@ impl Seam {
         let height = area.bottom - area.top;
         let gap = scene::physical(10, dpi).max(2);
         let pane_width = ((width - gap) / 2).max(1);
-        let base = (pane_width.min(height) * 4 / 5).max(1) as u32;
-        let ground = area.bottom - scene::physical(26, dpi);
+        let caption = 22;
+        let (base, foot) = fit_pair(&self.a, &self.b, mirrored, pane_width, height - caption);
+        let ground = area.top + caption + foot.y;
         let pane_a = RECT {
             left: area.left,
             top: area.top,
@@ -321,11 +390,11 @@ impl Seam {
         let size_b = (base * u32::from(self.b.options.scale) + 50) / 100;
         // A desktop handoff keeps one fixed foot point, including custom anchors.
         let foot_a = POINT {
-            x: pane_a.left + pane_width / 2,
+            x: pane_a.left + foot.x,
             y: ground,
         };
         let foot_b = POINT {
-            x: pane_b.left + pane_width / 2,
+            x: pane_b.left + foot.x,
             y: ground,
         };
         if self

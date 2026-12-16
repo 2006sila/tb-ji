@@ -220,10 +220,124 @@
         { "size": 3508261, "sha256": "02c9b6795e7d5feb8847229522fc7e75ea9e00d403fc17f59a95891f89e7ba65" },
         { "size": 4067961, "sha256": "9544d534856b7905fcc377a88724db58d83b169eb51b5f3b807464f5463da784" }
       ]
+    },
+    {
+      "id": "pout",
+      "label": "傲娇生气",
+      "path": "pout.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "trigger": "click",
+      "category": "play",
+      "autonomous": false
+    },
+    {
+      "id": "bubbles",
+      "label": "吐泡泡",
+      "path": "bubbles.webm",
+      "canvas": [720, 720],
+      "foot": [405, 693],
+      "scale": 112,
+      "playback": "once",
+      "trigger": "idle",
+      "category": "play",
+      "autonomous": true
+    },
+    {
+      "id": "turn",
+      "label": "转身展示",
+      "path": "turn.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "trigger": "idle",
+      "category": "daily",
+      "autonomous": true
+    },
+    {
+      "id": "star_jump",
+      "label": "跳跃抓星",
+      "path": "star_jump.webm",
+      "canvas": [800, 800],
+      "foot": [400, 770],
+      "scale": 125,
+      "playback": "once",
+      "trigger": "click",
+      "category": "play",
+      "autonomous": false
+    },
+    {
+      "id": "crouch",
+      "label": "蹲下蓄力",
+      "path": "crouch.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "trigger": "idle",
+      "category": "mood",
+      "autonomous": true
+    },
+    {
+      "id": "knock",
+      "label": "敲击桌面",
+      "path": "knock.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "trigger": "click",
+      "category": "play",
+      "autonomous": false
+    },
+    {
+      "id": "cube",
+      "label": "专心玩魔方",
+      "path": "cube.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "trigger": "idle",
+      "category": "play",
+      "autonomous": true
+    },
+    {
+      "id": "drag_in",
+      "label": "拖拽提起",
+      "path": "drag_in.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "hidden": true,
+      "category": "daily",
+      "autonomous": false
+    },
+    {
+      "id": "drag_loop",
+      "label": "拖拽悬空",
+      "path": "drag_loop.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "loop",
+      "hidden": true,
+      "category": "daily",
+      "autonomous": false
+    },
+    {
+      "id": "drag_out",
+      "label": "拖拽落地",
+      "path": "drag_out.webm",
+      "canvas": [640, 640],
+      "foot": [320, 616],
+      "playback": "once",
+      "hidden": true,
+      "category": "daily",
+      "autonomous": false
     }
   ],
   "bindings": {
     "sleep": { "start": "sleep_in", "loop": "sleep_loop", "end": "sleep_out" },
+    "drag": "drag_loop",
+    "drag_transition": { "start": "drag_in", "end": "drag_out" },
     "work_done": "work_done_wave"
   }
 }

@@ -217,6 +217,17 @@ fn default_speed(value: &u16) -> bool {
     *value == 100
 }
 
+fn default_scale() -> u16 {
+    100
+}
+
+fn validate_scale(scale: u16) -> Result<(), String> {
+    if !(50..=150).contains(&scale) {
+        return Err("动作缩放必须在 50% 到 150% 之间".into());
+    }
+    Ok(())
+}
+
 /// Upper bound of `ActionOptions::cooldown_seconds`.
 const COOLDOWN_MAX: u16 = 3600;
 
@@ -252,6 +263,9 @@ pub struct ActionOptions {
     /// profile restored from an older backup).
     #[doc(hidden)]
     pub(crate) legacy_fields: [bool; 3],
+    /// Whether the persisted override omitted `scale`, allowing the manifest default.
+    #[doc(hidden)]
+    pub(crate) legacy_scale: bool,
 }
 
 impl Default for ActionOptions {
@@ -259,7 +273,7 @@ impl Default for ActionOptions {
         Self {
             label: None,
             foot: None,
-            scale: 100,
+            scale: default_scale(),
             no_mirror: false,
             trigger: Trigger::Manual,
             weight: 1,
@@ -272,19 +286,26 @@ impl Default for ActionOptions {
             period: Period::Any,
             festival: Festival::Any,
             legacy_fields: [false; 3],
+            legacy_scale: false,
         }
     }
 }
 
-// A separate wire shape keeps the absence of the three newer fields visible.
-// A zero-valued present field and an absent field both decode to the same
-// `ActionOptions` value, but only the absent one inherits a manifest default.
+// An omitted scale can inherit the manifest default, but null is not a scale.
+fn deserialize_scale<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u16>, D::Error> {
+    u16::deserialize(deserializer).map(Some)
+}
+
+// A separate wire shape records which manifest-backed fields were omitted.
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ActionOptionsWire {
     label: Option<String>,
     foot: Option<[u16; 2]>,
-    scale: u16,
+    #[serde(deserialize_with = "deserialize_scale")]
+    scale: Option<u16>,
     no_mirror: bool,
     trigger: Trigger,
     weight: u16,
@@ -303,7 +324,7 @@ impl Default for ActionOptionsWire {
         Self {
             label: None,
             foot: None,
-            scale: 100,
+            scale: None,
             no_mirror: false,
             trigger: Trigger::Manual,
             weight: 1,
@@ -332,7 +353,7 @@ impl<'de> Deserialize<'de> for ActionOptions {
         Ok(Self {
             label: wire.label,
             foot: wire.foot,
-            scale: wire.scale,
+            scale: wire.scale.unwrap_or_else(default_scale),
             no_mirror: wire.no_mirror,
             trigger: wire.trigger,
             weight: wire.weight,
@@ -345,18 +366,18 @@ impl<'de> Deserialize<'de> for ActionOptions {
             period: wire.period,
             festival: wire.festival,
             legacy_fields,
+            legacy_scale: wire.scale.is_none(),
         })
     }
 }
 
-// Serialization keeps the absence of the three newer fields. An override
-// written before they existed stays writable without pinning today's defaults
-// into the file; once merged (or built by the UI) all three are explicit.
+// Keep omitted manifest defaults omitted when saving an unmerged override.
 #[derive(Serialize)]
 struct ActionOptionsOut<'a> {
     label: &'a Option<String>,
     foot: &'a Option<[u16; 2]>,
-    scale: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scale: Option<u16>,
     no_mirror: bool,
     trigger: &'a Trigger,
     weight: u16,
@@ -383,7 +404,7 @@ impl Serialize for ActionOptions {
         ActionOptionsOut {
             label: &self.label,
             foot: &self.foot,
-            scale: self.scale,
+            scale: (!self.legacy_scale).then_some(self.scale),
             no_mirror: self.no_mirror,
             trigger: &self.trigger,
             weight: self.weight,
@@ -436,9 +457,7 @@ impl ActionOptions {
         {
             return Err("脚点坐标必须在 0 到 1024 之间".into());
         }
-        if !(50..=150).contains(&self.scale) {
-            return Err("动作缩放必须在 50% 到 150% 之间".into());
-        }
+        validate_scale(self.scale)?;
         if !(1..=100).contains(&self.weight) {
             return Err("动作权重必须在 1 到 100 之间".into());
         }
@@ -467,6 +486,10 @@ impl ActionOptions {
             self.cooldown_seconds = defaults.cooldown_seconds;
         }
         self.legacy_fields = [false; 3];
+        if self.legacy_scale {
+            self.scale = defaults.scale;
+            self.legacy_scale = false;
+        }
     }
 
     pub fn anchor(&self, source: &Source, size: u32) -> POINT {
@@ -505,6 +528,7 @@ struct ManifestBindings {
     sleep: Option<SleepBinding>,
     wander: Option<String>,
     drag: Option<String>,
+    drag_transition: Option<DragTransitionBinding>,
     work_done: Option<String>,
     impact: Option<String>,
 }
@@ -514,6 +538,13 @@ struct ManifestBindings {
 struct SleepBinding {
     start: String,
     r#loop: String,
+    end: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DragTransitionBinding {
+    start: String,
     end: String,
 }
 
@@ -539,6 +570,8 @@ struct Entry {
     autonomous: bool,
     #[serde(default)]
     cooldown_seconds: u16,
+    #[serde(default = "default_scale")]
+    scale: u16,
     #[serde(default)]
     previous_video: Vec<PreviousVideo>,
 }
@@ -844,8 +877,18 @@ pub(super) struct Bindings {
     pub(super) sleep: Option<[usize; 3]>,
     pub(super) wander: Option<usize>,
     pub(super) drag: Option<usize>,
+    pub(super) drag_transition: Option<[usize; 2]>,
     pub(super) work_done: Option<usize>,
     pub(super) impact: Option<usize>,
+}
+
+impl Bindings {
+    fn is_drag_clip(&self, index: usize) -> bool {
+        self.drag == Some(index)
+            || self
+                .drag_transition
+                .is_some_and(|transition| transition.contains(&index))
+    }
 }
 
 impl ManifestBindings {
@@ -855,7 +898,7 @@ impl ManifestBindings {
         indexes: &HashMap<&str, usize>,
         idle: usize,
     ) -> Result<Bindings, String> {
-        let mut assigned = [(idle, ""); 7];
+        let mut assigned = [(idle, ""); 9];
         let mut assigned_count = 0;
         let mut resolve = |role: &'static str, id: &str, playback, require_hidden| {
             let &index = indexes
@@ -908,6 +951,23 @@ impl ManifestBindings {
             .as_deref()
             .map(|id| resolve("drag", id, Playback::Loop, true))
             .transpose()?;
+        let drag_transition = match &self.drag_transition {
+            Some(transition) => {
+                if drag.is_none() {
+                    return Err("bindings.drag_transition requires bindings.drag".into());
+                }
+                Some([
+                    resolve(
+                        "drag_transition.start",
+                        &transition.start,
+                        Playback::Once,
+                        true,
+                    )?,
+                    resolve("drag_transition.end", &transition.end, Playback::Once, true)?,
+                ])
+            }
+            None => None,
+        };
         let work_done = self
             .work_done
             .as_deref()
@@ -922,6 +982,7 @@ impl ManifestBindings {
             sleep,
             wander,
             drag,
+            drag_transition,
             work_done,
             impact,
         })
@@ -957,6 +1018,7 @@ impl Catalog {
                     entry.id
                 ));
             }
+            validate_scale(entry.scale).map_err(|error| format!("{}: {error}", entry.id))?;
         }
         let idle = *indexes
             .get(manifest.idle.as_str())
@@ -1031,6 +1093,7 @@ impl Catalog {
                     category: entry.category,
                     autonomous: entry.autonomous,
                     cooldown_seconds: entry.cooldown_seconds,
+                    scale: entry.scale,
                     ..ActionOptions::default()
                 },
                 imported: false,
@@ -1305,6 +1368,14 @@ impl Catalog {
             .map(|&(index, options)| {
                 let mut merged = options.clone();
                 merged.inherit_missing(&self.actions[index].options);
+                // A previously unresolved ID can now belong to the drag sequence.
+                // Keep the rest of the saved override, as with imported sidecars.
+                if let Some(target) = merged.next.as_deref().and_then(|id| self.index_by_id(id)) {
+                    if let Err(error) = self.validate_successor_target(target) {
+                        eprintln!("{}: {error}", self.actions[index].id);
+                        merged.next = None;
+                    }
+                }
                 std::mem::replace(&mut self.actions[index].options, merged)
             })
             .collect();
@@ -1581,6 +1652,16 @@ impl Catalog {
             .position(|action| !action.removed && action.id == id)
     }
 
+    fn validate_successor_target(&self, target: usize) -> Result<(), String> {
+        if self.bindings.is_drag_clip(target) {
+            return Err(format!(
+                "拖拽动作不能作为后续动作：{}",
+                self.actions[target].id
+            ));
+        }
+        Ok(())
+    }
+
     fn validate_chain<'a>(
         &'a self,
         index: usize,
@@ -1593,7 +1674,7 @@ impl Catalog {
                 .sleep
                 .is_some_and(|sleep| sleep.contains(&index))
                 || self.bindings.wander == Some(index)
-                || self.bindings.drag == Some(index)
+                || self.bindings.is_drag_clip(index)
                 || self.bindings.work_done == Some(index)
                 || self.bindings.impact == Some(index))
         {
@@ -1618,6 +1699,7 @@ impl Catalog {
                     Err(format!("找不到后续动作 {id}"))
                 };
             };
+            self.validate_successor_target(target)?;
             proposed = false;
             if target == index {
                 return Err(format!("后续动作形成循环：{id}"));

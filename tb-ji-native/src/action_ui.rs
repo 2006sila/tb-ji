@@ -265,6 +265,9 @@ impl Pet {
         if bindings.sleep.is_some_and(|sleep| sleep.contains(&clip))
             || bindings.wander == Some(clip)
             || bindings.drag == Some(clip)
+            || bindings
+                .drag_transition
+                .is_some_and(|pair| pair.contains(&clip))
             || bindings.work_done == Some(clip)
             || bindings.impact == Some(clip)
         {
@@ -275,6 +278,10 @@ impl Pet {
                 || action.removed
                 || (action.imported && action.hidden && selected != Some(action.id.as_str()))
                 || bindings.sleep.is_some_and(|sleep| sleep.contains(&index))
+                || bindings.drag == Some(index)
+                || bindings
+                    .drag_transition
+                    .is_some_and(|pair| pair.contains(&index))
                 || self.chain_reaches(index, clip)
             {
                 continue;
@@ -560,14 +567,6 @@ impl Pet {
     }
 
     pub(super) fn action_field(&mut self, field: i32) -> Result<()> {
-        if field == panel::ACTION_APPLY
-            && self
-                .panel
-                .as_ref()
-                .is_some_and(|panel| panel.preview.borrow().seam_active())
-        {
-            self.stop_action_preview();
-        }
         let panel = self
             .panel
             .as_ref()
@@ -579,24 +578,38 @@ impl Pet {
             self.dirty = true;
             return Ok(());
         }
-        if panel.current_page() == panel::gallery::PAGE {
-            if let Some(clip) = panel.gallery_clip(field) {
-                return self.open_library_clip(clip, false);
+        let search = matches!(field, panel::ACTION_QUERY | panel::ACTION_FILTER);
+        let gallery_field = (panel::gallery::FIRST..panel::gallery::END).contains(&field);
+        let grid_field = (grid::FIRST..grid::END).contains(&field);
+        let batch_field = (grid::BATCH_FIRST..grid::BATCH_END).contains(&field);
+        match panel.current_page() {
+            panel::gallery::PAGE => {
+                if let Some(clip) = panel.gallery_clip(field) {
+                    return self.open_library_clip(clip, false);
+                }
+                if search || matches!(field, panel::gallery::PREV | panel::gallery::NEXT) {
+                    panel.fill_gallery(
+                        &self.catalog.actions,
+                        || self.visible_actions(panel),
+                        field,
+                    );
+                }
+                return Ok(());
             }
-            panel.fill_gallery(&self.catalog.actions, || self.visible_actions(panel), field);
-            return Ok(());
-        }
-        if panel.current_page() == grid::PAGE {
-            if (grid::BATCH_FIRST..grid::BATCH_END).contains(&field) {
-                return self.batch_field(field);
+            grid::PAGE => {
+                if batch_field {
+                    return self.batch_field(field);
+                }
+                if field == grid::DETAILS {
+                    return self.media_field(panel::ACTION_IMPORT, 0);
+                }
+                if search || grid_field {
+                    return self.grid_field(field);
+                }
+                return Ok(());
             }
-            if field == grid::DETAILS {
-                return self.media_field(panel::ACTION_IMPORT, 0);
-            }
-            return self.grid_field(field);
-        }
-        if !panel.showing_actions() {
-            return Ok(());
+            panel::ACTION_PAGE if !(gallery_field || grid_field || batch_field) => (),
+            _ => return Ok(()),
         }
         match field {
             panel::ACTION_SPEED => {
@@ -606,9 +619,6 @@ impl Pet {
                 self.clear_action_removal();
                 self.stop_action_preview();
                 self.refresh_action_selection();
-            }
-            panel::ACTION_QUERY | panel::ACTION_FILTER if !panel.showing_actions() => {
-                self.refresh_actions(None);
             }
             panel::ACTION_QUERY | panel::ACTION_FILTER => {
                 self.clear_action_removal();
@@ -696,6 +706,7 @@ impl Pet {
                         .and_then(|options| self.save_action_options(clip, options));
                     match result {
                         Ok(()) => {
+                            self.stop_action_preview();
                             self.clear_successor();
                             if self
                                 .displayed
@@ -747,8 +758,13 @@ impl Pet {
 
     fn preview_chain(&self, start: usize, draft_next: Option<&str>) -> Vec<usize> {
         if draft_next.is_none() {
-            if let Some(group) = self.sleep_preview_group(start) {
+            if let Some(group) = self.bound_preview_group(start) {
                 return group.to_vec();
+            }
+            if let Some([_, looping, land]) = self.drag_preview_group() {
+                if start == looping {
+                    return vec![looping, land];
+                }
             }
         }
         let mut chain = vec![start];
@@ -774,12 +790,17 @@ impl Pet {
         chain
     }
 
-    fn sleep_preview_group(&self, start: usize) -> Option<[usize; 3]> {
-        configured_sleep_clips(&self.catalog, |group| group[0] == start).or(self
-            .catalog
-            .bindings
-            .sleep
-            .filter(|group| group[0] == start))
+    fn drag_preview_group(&self) -> Option<[usize; 3]> {
+        let bindings = &self.catalog.bindings;
+        let [lift, land] = bindings.drag_transition?;
+        Some([lift, bindings.drag?, land])
+    }
+
+    fn bound_preview_group(&self, start: usize) -> Option<[usize; 3]> {
+        let bindings = &self.catalog.bindings;
+        configured_sleep_clips(&self.catalog, |group| group[0] == start)
+            .or_else(|| bindings.sleep.filter(|group| group[0] == start))
+            .or_else(|| self.drag_preview_group().filter(|group| group[0] == start))
     }
 
     fn group_preview_data(
@@ -866,8 +887,13 @@ impl Pet {
             {
                 clip
             } else {
-                self.sleep_preview_group(clip)
-                    .map_or(self.catalog.idle, |group| group[1])
+                self.bound_preview_group(clip)
+                    .map(|group| group[1])
+                    .or_else(|| {
+                        let [_, looping, land] = self.drag_preview_group()?;
+                        (looping == clip).then_some(land)
+                    })
+                    .unwrap_or(self.catalog.idle)
             }
         } else {
             self.next_clip(draft.next.as_deref())

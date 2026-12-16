@@ -192,6 +192,7 @@ impl Pet {
     pub(super) fn can_say(&self, now: Instant, priority: Priority) -> bool {
         self.visible
             && (priority >= Priority::Click || self.store.settings.speech_enabled)
+            && (priority > Priority::Ambient || !self.floating_speech.dragging())
             && !self.focus_pending()
             && !self
                 .bubble

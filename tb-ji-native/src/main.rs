@@ -276,6 +276,7 @@ struct Drag {
     caught: bool,
     dpi: u32,
     moved: bool,
+    clip_failed: bool,
     origin_edge: work_edge::Edge,
     hold_at: Option<Instant>,
     held: bool,
@@ -301,6 +302,7 @@ impl Drag {
             caught,
             dpi,
             moved: false,
+            clip_failed: false,
             origin_edge,
             hold_at,
             held: false,
@@ -649,7 +651,13 @@ impl Pet {
                 eprintln!("prepare {}: {error}", self.catalog.actions[clip].id);
                 self.action_failed(clip, &error, true);
                 self.sleep_clip_failed(clip);
-                if self.active.as_ref().is_none_or(|active| active.ended) {
+                if self
+                    .catalog
+                    .bindings
+                    .drag_transition
+                    .is_some_and(|[_, end]| end == clip)
+                    || self.active.as_ref().is_none_or(|active| active.ended)
+                {
                     self.active = None;
                     return self.prepare((clip != self.catalog.idle).then_some(self.catalog.idle));
                 }
@@ -1039,6 +1047,7 @@ impl Pet {
             return Ok(());
         };
         let held = drag.held;
+        let first_move = !drag.moved;
         if let Some(foot) = drag.position(cursor) {
             let now = Instant::now();
             if self.store.settings.drag_throw {
@@ -1048,6 +1057,10 @@ impl Pet {
                 self.physics.swing(foot.x - self.foot.x, self.size(), now);
             }
             self.interrupt_ambient()?;
+            if first_move {
+                // Button-up can arrive before the next animation tick.
+                self.sync_motion_action()?;
+            }
             self.move_to(foot)?;
             self.dirty |= held;
         }

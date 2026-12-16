@@ -18,32 +18,37 @@ pub(super) fn next_delay(idle: Duration) -> Duration {
 ///
 /// The caller samples every 30 seconds. A gap of five minutes between samples,
 /// or five minutes without input, ends the current period. A sample taken
-/// after at least a minute without input adds nothing, so a short break pauses
-/// the counter without clearing it. Once fifty minutes of counted time have
-/// accumulated, `sample` returns `true` once and the period restarts.
+/// after at least a minute without input pauses the counter at that boundary
+/// without clearing it. Once fifty minutes of counted time have accumulated,
+/// `sample` returns `true` when the user is active and the reminder can appear.
 #[derive(Default)]
 pub(super) struct RestClock {
-    last: Option<Instant>,
+    last: Option<(Instant, bool)>,
     active: Duration,
 }
 
 impl RestClock {
     pub(super) fn sample(&mut self, now: Instant, idle: Duration, can_display: bool) -> bool {
-        let Some(last) = self.last else {
-            self.last = Some(now);
+        let paused = idle >= IDLE_PAUSE;
+        let Some((last, was_paused)) = self.last.replace((now, paused)) else {
             return false;
         };
         let interval = now.saturating_duration_since(last);
-        self.last = Some(now);
         if interval >= SAMPLE_GAP_LIMIT || idle >= IDLE_RESET {
             self.active = Duration::ZERO;
             return false;
         }
-        if idle >= IDLE_PAUSE {
-            return false;
-        }
-        self.active += interval;
-        if self.active < REST_AFTER || !can_display {
+        self.active += if was_paused {
+            // A new input during this interval resumes the counter.
+            if idle <= interval {
+                idle.min(IDLE_PAUSE)
+            } else {
+                Duration::ZERO
+            }
+        } else {
+            interval.saturating_sub(idle.saturating_sub(IDLE_PAUSE))
+        };
+        if paused || self.active < REST_AFTER || !can_display {
             return false;
         }
         self.active = Duration::ZERO;
@@ -91,7 +96,7 @@ mod tests {
         let pause = next_delay(Duration::from_secs(58));
         assert_eq!(pause, Duration::from_secs(2));
         assert!(!drive.at(pause, PAUSE));
-        assert_eq!(drive.clock.active, Duration::from_secs(60));
+        assert_eq!(drive.clock.active, Duration::from_secs(62));
         assert_eq!(next_delay(PAUSE), STEP);
         let reset = next_delay(Duration::from_secs(298));
         assert_eq!(reset, Duration::from_secs(2));
@@ -139,7 +144,8 @@ mod tests {
         }
         assert!(!drive.sample(AWAY));
 
-        for _ in 0..99 {
+        assert!(!drive.sample(STEP));
+        for _ in 0..98 {
             assert!(!drive.sample(ACTIVE));
         }
         assert!(drive.sample(ACTIVE));
@@ -148,17 +154,18 @@ mod tests {
     #[test]
     fn a_pause_below_five_minutes_only_stops_the_accumulation() {
         let mut drive = Drive::new();
-        for _ in 0..60 {
+        for _ in 0..59 {
             assert!(!drive.sample(ACTIVE));
         }
-        for _ in 0..10 {
-            assert!(!drive.sample(PAUSE));
+        assert!(!drive.sample(STEP));
+        for tick in 0..8 {
+            assert!(!drive.sample(PAUSE + STEP * tick));
         }
-
-        for _ in 0..39 {
+        assert!(!drive.sample(Duration::from_secs(5)));
+        for _ in 0..38 {
             assert!(!drive.sample(ACTIVE));
         }
-        assert!(drive.sample(ACTIVE));
+        assert!(drive.at(Duration::from_secs(25), ACTIVE));
     }
 
     #[test]
@@ -171,11 +178,12 @@ mod tests {
     }
 
     #[test]
-    fn a_full_minute_without_input_is_not_counted() {
+    fn reaching_fifty_minutes_at_the_pause_defers_the_reminder() {
         let mut drive = Drive::new();
-        for _ in 0..99 {
+        for _ in 0..98 {
             assert!(!drive.sample(ACTIVE));
         }
+        assert!(!drive.sample(STEP));
         assert!(!drive.sample(PAUSE));
         assert!(drive.sample(ACTIVE));
     }

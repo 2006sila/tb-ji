@@ -344,6 +344,16 @@ fn pick_action(
     })
 }
 
+fn after_lift(catalog: &Catalog, looping: usize, end: usize, held: bool) -> usize {
+    if held && catalog.actions[looping].enabled() {
+        looping
+    } else if catalog.actions[end].enabled() {
+        end
+    } else {
+        catalog.idle
+    }
+}
+
 struct Ticket(u64);
 fn ticket(total: u64, roll: f64) -> Option<Ticket> {
     (total > 0).then(|| Ticket(((roll * total as f64) as u64).min(total - 1)))
@@ -445,6 +455,17 @@ impl Pet {
 
     pub(super) fn action_failed(&mut self, clip: usize, error: &str, opening: bool) {
         if self.actions.held == Some(clip) {
+            if self.catalog.bindings.drag == Some(clip)
+                || self
+                    .catalog
+                    .bindings
+                    .drag_transition
+                    .is_some_and(|[start, _]| start == clip)
+            {
+                if let Some(drag) = &mut self.drag {
+                    drag.clip_failed = true;
+                }
+            }
             self.cancel_wander();
             self.actions.held = None;
         }
@@ -648,20 +669,23 @@ impl Pet {
             && self.ready_for_binding(false)
     }
 
-    pub(super) fn play_impact(&mut self) -> Result<()> {
+    pub(super) fn play_impact(&mut self) -> Result<bool> {
         if let Some(clip) = self.catalog.bindings.impact {
             if self.can_play_action()
                 && self.catalog.actions[clip].enabled()
                 && self.pending.is_none()
-                && self
-                    .active
-                    .as_ref()
-                    .is_some_and(|a| a.clip == Some(self.catalog.idle))
+                && self.active.as_ref().is_some_and(|a| {
+                    a.clip == Some(self.catalog.idle)
+                        || (a.clip.is_some()
+                            && a.clip == self.actions.held
+                            && self.physics.flying())
+                })
             {
                 self.request_action(clip)?;
+                return Ok(true);
             }
         }
-        Ok(())
+        Ok(false)
     }
 
     pub(super) fn press_first_frame(&mut self, clip: usize, now: Instant) {
@@ -737,20 +761,30 @@ impl Pet {
         if bindings.drag.is_none() && walk.is_none() && self.actions.held.is_none() {
             return Ok(());
         }
-        let desired = if !self.can_play_action()
+        let blocked = !self.can_play_action()
             || self.rest.sleeping()
             || self.focus_pending()
             || self.recycle.pending()
-            || self.drop_count != 0
-        {
+            || self.drop_count != 0;
+        let transition = bindings.drag_transition;
+        let lifting = transition.is_some_and(|[start, _]| self.actions.held == Some(start));
+        let dragging = lifting || (bindings.drag.is_some() && self.actions.held == bindings.drag);
+        let desired = if blocked {
             None
         } else if let Some(drag) = &self.drag {
-            bindings.drag.filter(|_| drag.moved)
+            bindings
+                .drag
+                .filter(|_| !drag.clip_failed && (drag.moved || (drag.caught && dragging)))
+        } else if self.physics.flying() {
+            bindings.drag.filter(|_| dragging)
         } else {
             self.wander.motion_start().and(walk)
         };
         let desired = desired.filter(|&clip| self.catalog.actions[clip].enabled());
         if self.actions.held == desired {
+            return Ok(());
+        }
+        if lifting && desired == bindings.drag {
             return Ok(());
         }
         if let Some(previous) = self.actions.held.take() {
@@ -761,16 +795,59 @@ impl Pet {
                     .is_some_and(|active| active.clip == Some(previous))
             {
                 self.clear_successor();
+                if let Some([start, end]) = transition {
+                    if self.drag.is_none() && !blocked && !self.physics.flying() {
+                        if previous == start {
+                            // Release mid-lift: finish the lift before landing.
+                            return Ok(());
+                        }
+                        if self.catalog.bindings.drag == Some(previous)
+                            && self.catalog.actions[end].enabled()
+                        {
+                            return self.select(end);
+                        }
+                    }
+                }
                 return self.select(self.catalog.idle);
             }
         }
-        if let Some(clip) = desired.filter(|_| {
-            self.pending.is_none()
-                && self
-                    .active
-                    .as_ref()
-                    .is_some_and(|active| active.clip == Some(self.catalog.idle))
-        }) {
+        if let (Some(looping), Some([start, end])) = (bindings.drag, transition) {
+            if desired == Some(looping)
+                && self.queued.is_none()
+                && self.pending.is_some_and(|(_, clip)| clip == Some(end))
+            {
+                // Suppress the pending landing frame when the user grabs again.
+                let clip = if self.catalog.actions[start].enabled() {
+                    start
+                } else {
+                    looping
+                };
+                self.actions.held = Some(clip);
+                return self.select(clip);
+            }
+        }
+        if let Some(clip) = desired.filter(|_| self.pending.is_none()) {
+            let current = self.active.as_ref().and_then(|active| active.clip);
+            let clip =
+                if let Some([start, end]) = transition.filter(|_| bindings.drag == Some(clip)) {
+                    if current == Some(start) {
+                        // A second drag caught the lift before it could land.
+                        self.actions.held = Some(start);
+                        return Ok(());
+                    }
+                    if current != Some(self.catalog.idle) && current != Some(end) {
+                        return Ok(());
+                    }
+                    if self.catalog.actions[start].enabled() {
+                        start
+                    } else {
+                        clip
+                    }
+                } else if current == Some(self.catalog.idle) {
+                    clip
+                } else {
+                    return Ok(());
+                };
             self.clear_successor();
             self.actions.held = Some(clip);
             self.select(clip)?;
@@ -907,6 +984,17 @@ impl Pet {
     }
 
     fn next_action(&self, clip: usize) -> usize {
+        let bindings = &self.catalog.bindings;
+        if let (Some(looping), Some([start, end])) = (bindings.drag, bindings.drag_transition) {
+            if clip == start {
+                return after_lift(
+                    &self.catalog,
+                    looping,
+                    end,
+                    self.held_clip_active(start) || self.physics.flying(),
+                );
+            }
+        }
         if let Some([start, looping, _]) = self.actions.sleep {
             if clip == start || clip == looping {
                 return looping;
@@ -987,6 +1075,11 @@ impl Pet {
     pub(super) fn finish_clip(&mut self, clip: usize) -> Result<()> {
         self.action_ended(clip);
         let next = self.next_action(clip);
+        if self.catalog.bindings.drag == Some(next)
+            && (self.actions.held == Some(clip) || self.physics.flying())
+        {
+            self.actions.held = Some(next);
+        }
         if self.actions.ambient == Some(clip) {
             self.actions.ambient = (next != self.catalog.idle).then_some(next);
             if self.actions.pair_start.take() == Some(clip)
@@ -1154,6 +1247,22 @@ mod tests {
         })
     }
 
+    #[test]
+    fn release_during_lift_skips_the_loop_and_respects_disabled_landing() {
+        let temp = Temp::new("drag-release");
+        let mut catalog = load(
+            &temp,
+            &[action("hang", "loop", None), action("land", "once", None)],
+        );
+        let hang = catalog.index_by_id("hang").unwrap();
+        let land = catalog.index_by_id("land").unwrap();
+        assert_eq!(after_lift(&catalog, hang, land, false), land);
+        catalog.actions[land].options.disabled = true;
+        assert_eq!(after_lift(&catalog, hang, land, false), catalog.idle);
+        assert_eq!(after_lift(&catalog, hang, land, true), hang);
+        catalog.actions[hang].options.disabled = true;
+        assert_eq!(after_lift(&catalog, hang, land, true), catalog.idle);
+    }
     fn write_sleep_group(directory: &Path, prefix: &str) {
         for (part, trigger, next) in [
             (

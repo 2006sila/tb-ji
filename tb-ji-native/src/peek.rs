@@ -54,6 +54,13 @@ impl Edge {
     /// its pixels exposed. The silhouette, not the window rect, decides how much
     /// shows, because every frame draws different transparent margins.
     fn hide(self, silhouette: RECT, work: RECT, visible: i32) -> POINT {
+        let extent = match self {
+            Self::Left | Self::Right => silhouette.right - silhouette.left,
+            Self::Top | Self::Bottom => silhouette.bottom - silhouette.top,
+        };
+        if visible >= extent {
+            return POINT::default();
+        }
         match self {
             Self::Left => POINT {
                 x: (work.left + visible - silhouette.right).min(0),
@@ -626,7 +633,11 @@ mod tests {
         assert_eq!(state.offset().x, -60);
         // The frame shrank to a sliver narrower than the exposed strip, so nothing
         // would stay hidden and the pet returns to its natural position.
-        let sliver = RECT { right: 20, ..body };
+        let sliver = RECT {
+            left: 55,
+            right: 85,
+            ..body
+        };
         assert!(state.refit(now, || sliver, work, 40));
         assert!(!state.is_hidden());
         assert_eq!(state.offset().x, 0);

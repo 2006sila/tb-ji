@@ -289,7 +289,7 @@ dependencies = [
 
 [[package]]
 name = "tb-ji-native"
-version = "0.5.8"
+version = "0.5.9"
 dependencies = [
  "cc",
  "image",

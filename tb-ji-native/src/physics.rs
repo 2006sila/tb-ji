@@ -68,12 +68,19 @@ impl Flight {
         gravity: bool,
         bounce: bool,
     ) -> Contact {
-        let x = f64::from(foot.x + area.left - body.left);
-        let y = f64::from(foot.y + area.top - body.top);
+        // Either edge can hold an oversized body. Integrate between those
+        // alignments so a throw starts from the actual snapped position.
         let limits = [
-            (x, f64::from(foot.x + area.right - body.right).max(x)),
-            (y, f64::from(foot.y + area.bottom - body.bottom).max(y)),
-        ];
+            (
+                foot.x + area.left - body.left,
+                foot.x + area.right - body.right,
+            ),
+            (
+                foot.y + area.top - body.top,
+                foot.y + area.bottom - body.bottom,
+            ),
+        ]
+        .map(|(start, end)| (f64::from(start.min(end)), f64::from(start.max(end))));
         let mut contact = Contact::default();
         let mut remaining = dt;
         while remaining > 0. {
@@ -265,9 +272,8 @@ impl Pet {
             };
             let feedback = settings.impact_feedback && self.physics.hit(now, &contact);
             self.move_to(foot)?;
-            if feedback && !self.physics.flight.as_ref().unwrap().played {
+            if feedback && !self.physics.flight.as_ref().unwrap().played && self.play_impact()? {
                 self.physics.flight.as_mut().unwrap().played = true;
-                self.play_impact()?;
             }
             if contact.stopped {
                 let origin = self.physics.flight.take().unwrap().origin;
@@ -370,6 +376,19 @@ mod tests {
             assert_eq!(f.pos[0] < -100., bounce);
         }
     }
+    #[test]
+    fn oversized_body_can_be_thrown_from_its_right_edge() {
+        let body = RECT {
+            left: -1300,
+            right: AREA.right,
+            ..BODY
+        };
+        let mut f = flight([800., 0.]);
+        let contact = f.step(0.016, FOOT, body, AREA, false, false);
+        assert!(f.pos[0] > -500. && f.pos[0] < -480.);
+        assert_eq!(contact.speed, 0.);
+    }
+
     #[test]
     fn light_taps_and_rapid_contacts_do_not_restart_the_squash() {
         let mut s = State::default();

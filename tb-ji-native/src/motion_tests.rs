@@ -632,6 +632,89 @@ fn manifest_can_chain_through_hidden_actions() {
 }
 
 #[test]
+fn drag_clips_are_rejected_in_authored_and_user_edited_chains() {
+    let temp = Temp::new("drag-successors");
+    let mut manifest = manifest_with_bindings();
+    manifest["actions"].as_array_mut().unwrap().extend([
+        serde_json::json!({
+            "id": "entry", "label": "Entry", "path": "entry.webm", "canvas": [100, 100],
+            "foot": [50, 100], "playback": "once", "next": "leg"
+        }),
+        serde_json::json!({
+            "id": "leg", "label": "Leg", "path": "leg.webm", "canvas": [100, 100],
+            "foot": [50, 100], "playback": "once", "hidden": true
+        }),
+    ]);
+    let mut catalog =
+        Catalog::resolve(serde_json::from_value(manifest.clone()).unwrap(), &temp.0).unwrap();
+    let entry = catalog.index_by_id("entry").unwrap();
+    let leg = catalog.index_by_id("leg").unwrap();
+    let mut store = Store::open(temp.0.join("settings.json"), None).unwrap();
+    let imported = write_clip(&temp, "imported.webm");
+    catalog.add_imported(imported.clone());
+    let imported_index = catalog.index_by_id("imported:imported").unwrap();
+    for id in ["drag_in", "drag", "drag_out"] {
+        let message = format!("拖拽动作不能作为后续动作：{id}");
+        manifest["actions"][leg]["next"] = serde_json::json!(id);
+        let authored = serde_json::from_value(manifest.clone()).unwrap();
+        assert_eq!(Catalog::resolve(authored, &temp.0).err().unwrap(), message);
+
+        let options = ActionOptions {
+            label: Some("Edited".into()),
+            next: Some(id.into()),
+            ..ActionOptions::default()
+        };
+        let error = catalog
+            .update_builtin(entry, options.clone(), &mut store)
+            .unwrap_err();
+        assert!(error.to_string().contains(&message));
+        let error = catalog
+            .save_drafts(vec![(imported_index, options)], &mut store)
+            .unwrap_err();
+        assert!(error.to_string().contains(&message));
+    }
+    assert_eq!(catalog.after(entry), leg);
+    assert!(store.settings.builtin_actions.is_empty());
+    assert!(!clip_options_path(&imported).exists());
+}
+
+#[test]
+fn legacy_drag_successors_are_dropped_without_losing_other_saved_options() {
+    let temp = Temp::new("legacy-drag-successors");
+    let mut manifest = manifest_with_bindings();
+    manifest["actions"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "wave", "label": "Wave", "path": "wave.webm", "canvas": [100, 100],
+            "foot": [50, 100], "playback": "once", "scale": 125
+        }));
+    let mut catalog = Catalog::resolve(serde_json::from_value(manifest).unwrap(), &temp.0).unwrap();
+    let settings = BTreeMap::from([(
+        "wave".into(),
+        serde_json::from_str(r#"{"label":"Saved wave","next":"drag_in"}"#).unwrap(),
+    )]);
+    catalog.load_builtin_options(&settings).unwrap();
+    let wave = catalog.index_by_id("wave").unwrap();
+    assert_eq!(catalog.after(wave), catalog.idle);
+    assert_eq!(catalog.actions[wave].label, "Saved wave");
+    assert_eq!(catalog.actions[wave].options.scale, 125);
+
+    let clip = write_clip(&temp, "old.webm");
+    let sidecar = clip_options_path(&clip);
+    let bytes = br#"{"label":"Saved clip","scale":120,"next":"drag_out"}"#;
+    fs::write(&sidecar, bytes).unwrap();
+    let error = catalog.clone().validate_imports([clip]).unwrap_err();
+    assert!(error.contains("拖拽动作不能作为后续动作：drag_out"));
+    catalog.load_imported(&temp.0).unwrap();
+    let imported = catalog.index_by_id("imported:old").unwrap();
+    assert_eq!(catalog.after(imported), catalog.idle);
+    assert_eq!(catalog.actions[imported].label, "Saved clip");
+    assert_eq!(catalog.actions[imported].options.scale, 120);
+    assert_eq!(fs::read(&sidecar).unwrap(), bytes);
+}
+
+#[test]
 fn resolves_animation_bindings_to_action_indices() {
     let temp = Temp::new("bindings");
     let manifest = serde_json::from_value(manifest_with_bindings()).unwrap();
@@ -642,12 +725,36 @@ fn resolves_animation_bindings_to_action_indices() {
             sleep: Some([1, 2, 3]),
             wander: Some(4),
             drag: Some(5),
+            drag_transition: Some([8, 9]),
             work_done: Some(6),
             impact: Some(7),
         }
     );
     assert!(!catalog.actions[6].hidden);
     assert!(!catalog.actions[7].hidden);
+}
+
+#[test]
+fn legacy_drag_binding_does_not_need_transitions() {
+    let temp = Temp::new("legacy-drag");
+    let mut manifest = manifest_with_bindings();
+    manifest["bindings"]
+        .as_object_mut()
+        .unwrap()
+        .remove("drag_transition");
+    manifest["actions"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": "wave", "label": "Wave", "path": "wave.webm", "canvas": [100, 100],
+            "foot": [50, 100], "playback": "once", "next": "drag_in"
+        }));
+    let catalog = Catalog::resolve(serde_json::from_value(manifest).unwrap(), &temp.0).unwrap();
+    assert_eq!(catalog.bindings.drag, Some(5));
+    assert_eq!(catalog.bindings.drag_transition, None);
+    let wave = catalog.index_by_id("wave").unwrap();
+    let unbound = catalog.index_by_id("drag_in").unwrap();
+    assert_eq!(catalog.after(wave), unbound);
 }
 
 #[test]
@@ -709,6 +816,41 @@ fn rejects_invalid_animation_binding_targets() {
             serde_json::json!("done"),
             "bindings.impact: done is already bound to work_done",
         ),
+        (
+            "/bindings/drag",
+            serde_json::Value::Null,
+            "bindings.drag_transition requires bindings.drag",
+        ),
+        (
+            "/bindings/drag_transition/start",
+            serde_json::json!("missing"),
+            "bindings.drag_transition.start: unknown action ID missing",
+        ),
+        (
+            "/actions/8/playback",
+            serde_json::json!("loop"),
+            "bindings.drag_transition.start: drag_in must use playback once",
+        ),
+        (
+            "/actions/9/hidden",
+            serde_json::json!(false),
+            "bindings.drag_transition.end: drag_out requires hidden: true",
+        ),
+        (
+            "/bindings/drag_transition/end",
+            serde_json::json!("drag_in"),
+            "bindings.drag_transition.end: drag_in is already bound to drag_transition.start",
+        ),
+        (
+            "/bindings/drag_transition/start",
+            serde_json::json!("start"),
+            "bindings.drag_transition.start: start is already bound to sleep.start",
+        ),
+        (
+            "/bindings/impact",
+            serde_json::json!("drag_out"),
+            "bindings.impact: drag_out is already bound to drag_transition.end",
+        ),
     ] {
         let mut manifest = valid.clone();
         *manifest.pointer_mut(pointer).unwrap() = value;
@@ -716,25 +858,19 @@ fn rejects_invalid_animation_binding_targets() {
         assert_eq!(Catalog::resolve(manifest, &temp.0).err().unwrap(), expected);
     }
 
-    let mut manifest = valid.clone();
-    manifest["actions"][6]["next"] = serde_json::json!("idle");
-    let manifest = serde_json::from_value(manifest).unwrap();
-    assert_eq!(
-        Catalog::resolve(manifest, &temp.0).err().unwrap(),
-        "done: a bound action cannot define next"
-    );
-
-    let mut manifest = valid;
-    manifest["actions"][7]["next"] = serde_json::json!("idle");
-    let manifest = serde_json::from_value(manifest).unwrap();
-    assert_eq!(
-        Catalog::resolve(manifest, &temp.0).err().unwrap(),
-        "hit: a bound action cannot define next"
-    );
+    for (index, id) in [(6, "done"), (7, "hit"), (8, "drag_in"), (9, "drag_out")] {
+        let mut manifest = valid.clone();
+        manifest["actions"][index]["next"] = serde_json::json!("idle");
+        let manifest = serde_json::from_value(manifest).unwrap();
+        assert_eq!(
+            Catalog::resolve(manifest, &temp.0).err().unwrap(),
+            format!("{id}: a bound action cannot define next")
+        );
+    }
 }
 
 #[test]
-fn rejects_unknown_binding_keys_and_incomplete_sleep() {
+fn rejects_unknown_binding_keys_and_incomplete_transitions() {
     let valid = manifest_with_bindings();
     let mut manifest = valid.clone();
     manifest["bindings"]["walk"] = serde_json::json!("wander");
@@ -744,12 +880,18 @@ fn rejects_unknown_binding_keys_and_incomplete_sleep() {
     manifest["bindings"]["sleep"]["hold"] = serde_json::json!("hold");
     assert!(serde_json::from_value::<Manifest>(manifest).is_err());
 
-    let mut manifest = valid;
-    manifest["bindings"]["sleep"]
-        .as_object_mut()
-        .unwrap()
-        .remove("end");
+    let mut manifest = valid.clone();
+    manifest["bindings"]["drag_transition"]["loop"] = serde_json::json!("drag");
     assert!(serde_json::from_value::<Manifest>(manifest).is_err());
+
+    for binding in ["sleep", "drag_transition"] {
+        let mut manifest = valid.clone();
+        manifest["bindings"][binding]
+            .as_object_mut()
+            .unwrap()
+            .remove("end");
+        assert!(serde_json::from_value::<Manifest>(manifest).is_err());
+    }
 }
 
 #[test]
@@ -882,6 +1024,26 @@ fn rejects_illegal_manifest_trigger_defaults() {
         let manifest = serde_json::from_value(manifest).unwrap();
         let error = Catalog::resolve(manifest, &temp.0).err().unwrap();
         assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn manifest_scale_defaults_to_a_hundred_and_validates_explicit_values() {
+    let temp = Temp::new("manifest-scale");
+    let mut manifest = serde_json::from_str::<serde_json::Value>(MANIFEST).unwrap();
+    assert_eq!(catalog(&temp).actions[0].options.scale, 100);
+    for scale in [50, 150] {
+        manifest["actions"][0]["scale"] = serde_json::json!(scale);
+        let catalog =
+            Catalog::resolve(serde_json::from_value(manifest.clone()).unwrap(), &temp.0).unwrap();
+        assert_eq!(catalog.actions[0].options.scale, scale);
+    }
+    for scale in [49, 151] {
+        manifest["actions"][0]["scale"] = serde_json::json!(scale);
+        let error = Catalog::resolve(serde_json::from_value(manifest.clone()).unwrap(), &temp.0)
+            .err()
+            .unwrap();
+        assert_eq!(error, "idle: 动作缩放必须在 50% 到 150% 之间");
     }
 }
 
@@ -1237,7 +1399,9 @@ fn legacy_action_options_default_the_new_fields_while_new_saves_write_them() {
     assert_eq!(saved["category"], "daily");
     assert_eq!(saved["autonomous"], false);
     assert_eq!(saved["cooldown_seconds"], 0);
+    assert_eq!(saved["scale"], 100);
     assert!(saved.get("legacy_fields").is_none());
+    assert!(serde_json::from_str::<ActionOptions>(r#"{"scale":null}"#).is_err());
 
     let mut merged = legacy;
     merged.inherit_missing(&ActionOptions {
@@ -1299,11 +1463,33 @@ fn manifest_defaults_only_the_listed_actions_to_autonomous() {
         ("sleep_in", Category::Daily),
         ("sleep_loop", Category::Daily),
         ("sleep_out", Category::Daily),
+        ("pout", Category::Play),
+        ("bubbles", Category::Play),
+        ("turn", Category::Daily),
+        ("star_jump", Category::Play),
+        ("crouch", Category::Mood),
+        ("knock", Category::Play),
+        ("cube", Category::Play),
+        ("drag_in", Category::Daily),
+        ("drag_loop", Category::Daily),
+        ("drag_out", Category::Daily),
     ];
     for (id, category) in categories {
         let index = catalog.index_by_id(id).unwrap();
         assert_eq!(catalog.actions[index].options.category, category, "{id}");
     }
+    for (id, scale) in [("bubbles", 112), ("star_jump", 125)] {
+        let index = catalog.index_by_id(id).unwrap();
+        assert_eq!(catalog.actions[index].options.scale, scale, "{id}");
+    }
+    assert_eq!(catalog.bindings.drag, catalog.index_by_id("drag_loop"));
+    assert_eq!(
+        catalog.bindings.drag_transition,
+        Some([
+            catalog.index_by_id("drag_in").unwrap(),
+            catalog.index_by_id("drag_out").unwrap(),
+        ])
+    );
     let autonomous: Vec<&str> = catalog
         .actions
         .iter()
@@ -1320,6 +1506,10 @@ fn manifest_defaults_only_the_listed_actions_to_autonomous() {
             "look_around",
             "nap",
             "march",
+            "bubbles",
+            "turn",
+            "crouch",
+            "cube",
         ]
     );
 }
@@ -1332,12 +1522,12 @@ fn old_overrides_inherit_only_the_manifest_fields_they_did_not_write() {
         serde_json::json!({
             "id": "a", "label": "A", "path": "a.webm", "canvas": [100, 100],
             "foot": [50, 100], "playback": "once", "category": "work",
-            "autonomous": true, "cooldown_seconds": 1800
+            "autonomous": true, "cooldown_seconds": 1800, "scale": 112
         }),
         serde_json::json!({
             "id": "b", "label": "B", "path": "b.webm", "canvas": [100, 100],
             "foot": [50, 100], "playback": "once", "category": "work",
-            "autonomous": true, "cooldown_seconds": 1800
+            "autonomous": true, "cooldown_seconds": 1800, "scale": 125
         }),
     ]);
     let mut catalog = Catalog::resolve(serde_json::from_value(manifest).unwrap(), &temp.0).unwrap();
@@ -1349,10 +1539,14 @@ fn old_overrides_inherit_only_the_manifest_fields_they_did_not_write() {
         ),
         (
             "b".to_owned(),
-            serde_json::from_str::<ActionOptions>(r#"{"category":"daily","autonomous":false}"#)
-                .unwrap(),
+            serde_json::from_str::<ActionOptions>(
+                r#"{"category":"daily","autonomous":false,"scale":100}"#,
+            )
+            .unwrap(),
         ),
     ]);
+    // Saving unrelated settings before loading the catalog must not pin 100%.
+    let settings = serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
     catalog.load_builtin_options(&settings).unwrap();
     let a = catalog.index_by_id("a").unwrap();
     assert_eq!(catalog.actions[a].label, "旧名称");
@@ -1360,11 +1554,13 @@ fn old_overrides_inherit_only_the_manifest_fields_they_did_not_write() {
     assert!(catalog.actions[a].options.autonomous);
     assert_eq!(catalog.actions[a].options.cooldown_seconds, 1800);
     assert_eq!(catalog.actions[a].options.speed_percent, 150);
+    assert_eq!(catalog.actions[a].options.scale, 112);
     assert_eq!(catalog.actions[a].options.legacy_fields, [false; 3]);
     let b = catalog.index_by_id("b").unwrap();
     assert_eq!(catalog.actions[b].options.category, Category::Daily);
     assert!(!catalog.actions[b].options.autonomous);
     assert_eq!(catalog.actions[b].options.cooldown_seconds, 1800);
+    assert_eq!(catalog.actions[b].options.scale, 100);
 }
 
 #[test]
@@ -1425,6 +1621,7 @@ fn manifest_with_bindings() -> serde_json::Value {
         "sleep": { "start": "start", "loop": "hold", "end": "end" },
         "wander": "wander",
         "drag": "drag",
+        "drag_transition": { "start": "drag_in", "end": "drag_out" },
         "work_done": "done",
         "impact": "hit"
     });
@@ -1437,6 +1634,8 @@ fn manifest_with_bindings() -> serde_json::Value {
         ("drag", "loop", true),
         ("done", "once", false),
         ("hit", "once", false),
+        ("drag_in", "once", true),
+        ("drag_out", "once", true),
     ] {
         actions.push(serde_json::json!({
             "id": id, "label": id, "path": format!("{id}.webm"), "canvas": [100, 100],

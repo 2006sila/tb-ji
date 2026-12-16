@@ -32,7 +32,20 @@ impl Edge {
     }
 
     pub(super) fn snap(body: RECT, area: RECT, distance: i32) -> (POINT, Option<Self>) {
-        let constrained = scene::constrain_foot(POINT::default(), body, area);
+        fn snap_axis(start_gap: i32, end_gap: i32) -> i32 {
+            if start_gap <= end_gap {
+                0.clamp(start_gap, end_gap)
+            } else if start_gap.abs() <= end_gap.abs() {
+                // An oversized body can align with either edge on this axis.
+                start_gap
+            } else {
+                end_gap
+            }
+        }
+        let constrained = POINT {
+            x: snap_axis(area.left - body.left, area.right - body.right),
+            y: snap_axis(area.top - body.top, area.bottom - body.bottom),
+        };
         // Clamping already places a body outside the work area against an edge.
         if constrained.x != 0 || constrained.y != 0 {
             let edge = if constrained.x != 0 && body.left + constrained.x == area.left {
@@ -212,6 +225,17 @@ mod tests {
             let (offset, edge) = Edge::snap(overhang, AREA, distance);
             assert_eq!((point(offset), edge), ((65, 0), Some(Edge::Left)));
         }
+    }
+
+    #[test]
+    fn snap_keeps_oversized_bodies_on_the_nearer_edge() {
+        let wide = body(-2070, 200, 2100, 150);
+        let (offset, edge) = Edge::snap(wide, AREA, 0);
+        assert_eq!((point(offset), edge), ((-30, 0), Some(Edge::Right)));
+
+        let tall = body(-950, -180, 150, 1220);
+        let (offset, edge) = Edge::snap(tall, AREA, 0);
+        assert_eq!((point(offset), edge), ((0, 0), Some(Edge::Bottom)));
     }
 
     #[test]

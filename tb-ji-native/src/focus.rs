@@ -63,7 +63,11 @@ struct SavedSession {
 pub struct Session {
     pub state: Phase,
     end_at: Option<u64>,
-    remaining_seconds: u64,
+    #[serde(
+        rename = "remainingSeconds",
+        serialize_with = "serialize_remaining_seconds"
+    )]
+    remaining_ms: u64,
     /// Length of the round as scheduled, in seconds. Kept across pause/resume
     /// so a passing reminder threshold is not mistaken for a short round.
     /// `None` for rounds restored from records saved before it was persisted.
@@ -73,8 +77,16 @@ pub struct Session {
     reminded: bool,
 }
 
+fn serialize_remaining_seconds<S: serde::Serializer>(
+    ms: &u64,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_f64(*ms as f64 / 1_000.)
+}
+
 impl From<SavedSession> for Session {
     fn from(saved: SavedSession) -> Self {
+        let remaining_ms = (saved.remaining_seconds.clamp(0., 10_800.) * 1_000.).round() as u64;
         let round_seconds = saved
             .round_seconds
             .map(|seconds| seconds.clamp(0., 10_800.).round() as u64);
@@ -92,7 +104,7 @@ impl From<SavedSession> for Session {
                 Self {
                     state: saved.state,
                     end_at: Some(end_at),
-                    remaining_seconds: saved.remaining_seconds.clamp(0., 10_800.).round() as u64,
+                    remaining_ms,
                     round_seconds,
                     reminded: saved.state == Phase::Focusing && saved.reminded,
                 }
@@ -100,7 +112,7 @@ impl From<SavedSession> for Session {
             Phase::Paused => Self {
                 state: Phase::Paused,
                 end_at: None,
-                remaining_seconds: saved.remaining_seconds.clamp(0., 10_800.).round() as u64,
+                remaining_ms,
                 round_seconds,
                 reminded: saved.reminded,
             },
@@ -131,7 +143,7 @@ impl Session {
         Self {
             state,
             end_at: Some(now + seconds * 1_000),
-            remaining_seconds: seconds,
+            remaining_ms: seconds * 1_000,
             round_seconds: Some(seconds),
             reminded: false,
         }
@@ -148,10 +160,13 @@ impl Session {
         })
     }
 
+    fn remaining_ms(&self, now: u64) -> u64 {
+        self.end_at
+            .map_or(self.remaining_ms, |end| end.saturating_sub(now))
+    }
+
     pub(super) fn remaining(&self, now: u64) -> u64 {
-        self.end_at.map_or(self.remaining_seconds, |end| {
-            end.saturating_sub(now).div_ceil(1_000)
-        })
+        self.remaining_ms(now).div_ceil(1_000)
     }
 
     /// When the one-time pre-end reminder is due, or `None` while the setting
@@ -238,14 +253,14 @@ impl Session {
             (Phase::Focusing, PAUSE) => Self {
                 state: Phase::Paused,
                 end_at: None,
-                remaining_seconds: self.remaining(now),
+                remaining_ms: self.remaining_ms(now),
                 round_seconds: self.round_seconds,
                 reminded: self.reminded,
             },
             (Phase::Paused, RESUME) => Self {
                 state: Phase::Focusing,
-                end_at: Some(now + self.remaining_seconds * 1_000),
-                remaining_seconds: self.remaining_seconds,
+                end_at: Some(now + self.remaining_ms),
+                remaining_ms: self.remaining_ms,
                 round_seconds: self.round_seconds,
                 reminded: self.reminded,
             },
@@ -521,11 +536,14 @@ impl Drop for FocusCard {
 
 impl Pet {
     pub(super) fn focus_tick(&mut self, now: Instant) -> Result<()> {
+        self.focus_tick_at(now, now_ms())
+    }
+
+    fn focus_tick_at(&mut self, now: Instant, timestamp: u64) -> Result<()> {
         let session = self.store.settings.focus_session;
         if session.end_at.is_none() {
             return Ok(());
         }
-        let timestamp = now_ms();
         if let Some(next) = session.expired(timestamp) {
             // Entering the decision phase forbids automatic actions, so the end
             // of a round has to play while that round still owns the pet.
@@ -597,12 +615,13 @@ impl Pet {
 
     pub(super) fn focus_command(&mut self, id: u32) -> Result<()> {
         let now = Instant::now();
-        self.focus_tick(now)?;
+        let timestamp = now_ms();
+        self.focus_tick_at(now, timestamp)?;
         let settings = &self.store.settings;
         let previous = settings.focus_session;
         if let Some(next) = previous.apply(
             id,
-            now_ms(),
+            timestamp,
             settings.focus_timer_enabled,
             settings.focus_duration_minutes.round() as u64,
             settings.break_duration_minutes.round() as u64,
@@ -662,6 +681,9 @@ impl Pet {
     }
 
     fn update_focus(&mut self, session: Session) {
+        if self.store.settings.focus_session.state == Phase::Idle && session.state != Phase::Idle {
+            self.companion.reset_break();
+        }
         self.store.settings.focus_session = session;
         self.dirty = true;
         self.changed();
@@ -731,9 +753,11 @@ mod tests {
         let started = Session::default().apply(START, NOW, true, 25, 5).unwrap();
         let paused = started.apply(PAUSE, NOW + 16_100, true, 25, 5).unwrap();
         assert_eq!(paused.remaining(NOW), 1_484);
-        let resumed = paused.apply(RESUME, NOW + 100_000, true, 25, 5).unwrap();
-        assert_eq!(resumed.expired(NOW + 1_583_999), None);
-        let decision = resumed.expired(NOW + 1_584_000).unwrap();
+        let stored = serde_json::to_string(&paused).unwrap();
+        let restored: Session = serde_json::from_str(&stored).unwrap();
+        let resumed = restored.apply(RESUME, NOW + 100_000, true, 25, 5).unwrap();
+        assert_eq!(resumed.expired(NOW + 1_583_899), None);
+        let decision = resumed.expired(NOW + 1_583_900).unwrap();
         assert_eq!(decision.state, Phase::Decision);
         let rest = decision.apply(BREAK, NOW, true, 25, 5).unwrap();
         assert_eq!(rest.expired(NOW + 300_000), Some(Session::default()));
@@ -786,7 +810,7 @@ mod tests {
             Session {
                 state: Phase::Paused,
                 end_at: None,
-                remaining_seconds: 1_420,
+                remaining_ms: 1_420_000,
                 round_seconds: Some(1_500),
                 reminded: false,
             },
