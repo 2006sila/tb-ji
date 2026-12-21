@@ -50,7 +50,7 @@ impl RowArt {
 
 pub(super) fn bundled_of(action: &Action) -> Option<Thumbnail> {
     // Horizontal square cells in action-covers.png, independent of catalog order.
-    const IDS: [&str; 28] = [
+    const IDS: [&str; 45] = [
         "wave",
         "eat_in",
         "eat",
@@ -79,6 +79,23 @@ pub(super) fn bundled_of(action: &Action) -> Option<Thumbnail> {
         "drag_in",
         "drag_loop",
         "drag_out",
+        "toy_car",
+        "game_rage",
+        "startled",
+        "sneak_snack",
+        "toe_tap",
+        "yawn",
+        "doze_startle",
+        "crab_step",
+        "hum",
+        "palm_glow",
+        "thinking",
+        "mirror",
+        "spin_dance",
+        "cute_dance",
+        "run_left",
+        "violin",
+        "water_blaster",
     ];
     IDS.iter().position(|id| *id == action.id).map(Thumbnail)
 }
@@ -472,6 +489,34 @@ mod tests {
         assert_eq!(gallery_request.as_ref(), path);
         assert!(thumbnails.store(&gallery_request, 1, &[0, 1, 2, 255], [1, 1], None));
         assert!(thumbnails.next_request(1..2, true).is_none());
+    }
+
+    #[test]
+    fn bundled_covers_match_every_visible_builtin_action() {
+        let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/motion/actions.json");
+        let catalog = crate::motion::Catalog::load(&manifest).unwrap();
+        let atlas = image::load_from_memory_with_format(
+            include_bytes!("../assets/action-covers.png"),
+            image::ImageFormat::Png,
+        )
+        .unwrap();
+        assert!(atlas.height() > 0);
+        assert_eq!(
+            atlas.width() % atlas.height(),
+            0,
+            "cover atlas must be a strip of square cells"
+        );
+        let cells = (atlas.width() / atlas.height()) as usize;
+        let mut covered = Vec::new();
+        for action in &catalog.actions {
+            let Some(thumbnail) = bundled_of(action) else {
+                assert!(action.internal() || action.id == "idle", "{}", action.id);
+                continue;
+            };
+            covered.push(thumbnail.0);
+        }
+        covered.sort_unstable();
+        assert_eq!(covered, (0..cells).collect::<Vec<_>>());
     }
 
     #[test]

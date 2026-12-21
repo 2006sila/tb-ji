@@ -18,6 +18,33 @@ use std::{borrow::Cow, collections::BTreeMap};
 /// Most custom lines kept, from `.slice(0, 50)`.
 pub(super) const MAX_LINES: usize = 50;
 
+pub(super) fn expand<'a>(line: &'a str, s: &crate::config::Settings) -> Cow<'a, str> {
+    if !line.contains("{称呼}") {
+        return Cow::Borrowed(line);
+    }
+    let name = s.nickname.trim();
+    let replacement = if s.nickname_enabled && !name.is_empty() {
+        name
+    } else {
+        "你"
+    };
+    Cow::Owned(line.replace("{称呼}", replacement))
+}
+
+#[test]
+fn nickname_expansion_is_optional_and_non_recursive() {
+    let mut s = crate::config::Settings::default();
+    let template = "{称呼}，谢谢{称呼}！";
+    assert_eq!(expand(template, &s), "你，谢谢你！");
+    s.nickname = "小夏".into();
+    assert_eq!(expand(template, &s), "你，谢谢你！");
+    s.nickname_enabled = true;
+    assert_eq!(expand(template, &s), "小夏，谢谢小夏！");
+    s.nickname.clear();
+    assert_eq!(expand(template, &s), "你，谢谢你！");
+    assert_eq!(expand("{别名}", &s), "{别名}");
+}
+
 /// `DEFAULT_LINES`: what the pet says on its own when the user added none.
 const BUILT_IN_LINES: [&str; 6] = [
     "摸摸头可以，但不要把我拖丢哦。",
@@ -150,23 +177,34 @@ pub(super) fn click_reply(
     previous: Option<&str>,
     sample: f64,
 ) -> Cow<'static, str> {
+    avoiding(lines, true, previous, sample)
+}
+
+pub(super) fn avoiding(
+    lines: &[String],
+    click: bool,
+    previous: Option<&str>,
+    sample: f64,
+) -> Cow<'static, str> {
     if let Some(previous) = previous {
         let alternatives = || {
-            choices(lines, true)
+            choices(lines, click)
                 .enumerate()
                 .filter(|(_, text)| *text != previous)
         };
         let count = alternatives().count();
         if count != 0 {
             let (index, _) = alternatives().nth(pick_index(count, sample)).unwrap();
-            return if lines.is_empty() {
+            return if !lines.is_empty() {
+                Cow::Owned(lines[index].clone())
+            } else if click {
                 Cow::Borrowed(BUILT_IN_PRESS_LINES[index])
             } else {
-                Cow::Owned(lines[index].clone())
+                Cow::Borrowed(BUILT_IN_LINES[index])
             };
         }
     }
-    choose(lines, true, sample)
+    choose(lines, click, sample)
 }
 
 /// Picks a time-of-day companionship line for the default idle pool.

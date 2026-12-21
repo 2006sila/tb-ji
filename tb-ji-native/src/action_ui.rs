@@ -98,6 +98,7 @@ impl Pet {
             .filter_map(|(index, action)| {
                 (index != self.catalog.idle
                     && !action.removed
+                    && !action.internal()
                     && !(action.imported && action.hidden))
                     .then_some(index)
             })
@@ -276,6 +277,7 @@ impl Pet {
         for (index, action) in self.catalog.actions.iter().enumerate() {
             if index == clip
                 || action.removed
+                || action.internal()
                 || (action.imported && action.hidden && selected != Some(action.id.as_str()))
                 || bindings.sleep.is_some_and(|sleep| sleep.contains(&index))
                 || bindings.drag == Some(index)
@@ -1003,6 +1005,8 @@ impl Pet {
                     bindings.retain(|_, action| action != id);
                 }
                 settings.action_library.forget(id);
+                settings.play_history.remove(id);
+                settings.interaction_rules.forget_action(id);
                 for lines in &mut self.panel.as_mut().unwrap().paused_lines {
                     lines.retain(|_, action| action.as_str() != id.as_str());
                 }

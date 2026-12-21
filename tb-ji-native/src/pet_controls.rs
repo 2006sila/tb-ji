@@ -4,8 +4,8 @@ use windows_sys::Win32::{
     Foundation::{POINT, RECT},
     Graphics::Gdi::{
         CreateFontIndirectW, DeleteObject, DrawTextW, GdiFlush, SelectObject, SetBkMode,
-        SetTextColor, ANTIALIASED_QUALITY, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER,
-        TRANSPARENT,
+        SetTextColor, ANTIALIASED_QUALITY, DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE,
+        DT_VCENTER, TRANSPARENT,
     },
 };
 
@@ -42,9 +42,13 @@ impl Controls {
         }
     }
 
+    pub(super) fn invalidate_decision(&mut self) {
+        self.decision = None;
+    }
+
     /// Builds the decision card bitmap unless the cached one already has the
     /// size the current work area and DPI ask for.
-    fn build_decision(&mut self, area: RECT, dpi: u32) -> io::Result<(i32, i32)> {
+    fn build_decision(&mut self, area: RECT, dpi: u32, text: &str) -> io::Result<(i32, i32)> {
         let px = |n| scene::physical(n, dpi);
         let width = px(290).min(area.right - area.left);
         let height = px(82).min(area.bottom - area.top);
@@ -56,8 +60,8 @@ impl Controls {
             let mut image = tile(width, height, CARD)?;
             label(
                 &mut image,
-                rect(0, 0, width, height / 2),
-                "专注结束，休息一下吧。",
+                rect(px(8), 0, (width - px(16)).max(1), height / 2),
+                text,
                 crate::font::DEFAULT_FAMILY,
                 px(14),
             )?;
@@ -89,15 +93,15 @@ impl Controls {
         area: RECT,
         dpi: u32,
         gear: bool,
-        decision: bool,
+        decision: Option<&str>,
         drop_count: u32,
     ) -> io::Result<[Overlay<'_>; 3]> {
         self.resize(dpi);
         let px = |n| scene::physical(n, dpi);
         self.gear_rect = None;
         self.decision_rect = None;
-        let decision = if decision {
-            let (width, height) = self.build_decision(area, dpi)?;
+        let decision = if let Some(text) = decision {
+            let (width, height) = self.build_decision(area, dpi, text)?;
             let bounds = scene::bubble_rect(painted, area, width, height, dpi);
             self.decision_rect = Some(bounds);
             Some((bounds, self.decision.as_ref().unwrap()))
@@ -256,7 +260,7 @@ fn label(
             text.as_ptr(),
             -1,
             &mut bounds,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
         );
         GdiFlush();
         SelectObject(image.dc, old);

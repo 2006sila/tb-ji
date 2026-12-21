@@ -36,6 +36,7 @@ pub const DISPLAY_CHANGED: u32 = WM_APP + 5;
 // Normalized shell event in wParam and the packed screen anchor in lParam.
 pub const TRAY_EVENT: u32 = WM_APP + 11;
 pub const TRAY_RESTORE: u32 = WM_APP + 12;
+pub const POWER_CHANGED: u32 = WM_APP + 14;
 pub const TRAY_TITLE: &str = "TB 姬桌宠";
 
 // TrackPopupMenu returns the full command ID, separate from fixed pet commands.
@@ -69,7 +70,7 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 static DRAGGING: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
-    // The earliest focus or recycle deadline while the popup menu is open.
+    // The earliest focus, reminder or recycle deadline while the popup menu is open.
     static MENU_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
@@ -186,9 +187,29 @@ unsafe extern "system" fn window_proc(
         }
         return 0;
     }
-    if message == WM_TIMECHANGE
-        || (message == WM_POWERBROADCAST && wparam == PBT_APMRESUMEAUTOMATIC as usize)
+    if message == WM_POWERBROADCAST
+        && matches!(
+            wparam as u32,
+            PBT_APMPOWERSTATUSCHANGE | PBT_POWERSETTINGCHANGE
+        )
     {
+        // Read a fresh snapshot on the UI loop. The notification pointer expires here.
+        unsafe { PostMessageW(hwnd, POWER_CHANGED, PBT_APMPOWERSTATUSCHANGE as usize, 0) };
+        return 1;
+    }
+    if message == WM_POWERBROADCAST
+        && matches!(
+            wparam as u32,
+            PBT_APMSUSPEND | PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND | PBT_APMRESUMECRITICAL
+        )
+    {
+        unsafe {
+            EndMenu();
+            PostMessageW(hwnd, POWER_CHANGED, wparam, 0);
+        }
+        return 1;
+    }
+    if message == WM_TIMECHANGE {
         // Wake the message loop to re-evaluate the open menu's deadline.
         if MENU_DEADLINE.get().is_some() {
             unsafe { EndMenu() };
@@ -552,6 +573,7 @@ pub fn menu<'a>(
         impl Iterator<Item = (crate::motion::Category, (u32, &'a str, bool))> + Clone,
     ),
     focus: &[(u32, String, bool)],
+    modes: Option<&crate::presets::Modes>,
     deadline: Option<Instant>,
 ) -> io::Result<u32> {
     let root = PopupMenu::new()?;
@@ -611,6 +633,26 @@ pub fn menu<'a>(
             CLICK_THROUGH as usize,
             "整窗鼠标穿透",
         )?;
+        if let Some(modes) = modes {
+            let presets = append_submenu(popup, "配置预设")?;
+            for (id, label) in [(100, "工作"), (101, "娱乐"), (102, "安静")] {
+                append_menu(presets, MF_STRING, id, label)?;
+            }
+            for (i, label) in ["自定义 1", "自定义 2", "自定义 3"].into_iter().enumerate()
+            {
+                if modes.has_slot(i) {
+                    append_menu(presets, MF_STRING, 103 + i, label)?;
+                }
+            }
+            append_menu(presets, MF_SEPARATOR, 0, "")?;
+            let flags = if modes.can_restore() {
+                MF_STRING
+            } else {
+                MF_GRAYED
+            };
+            append_menu(presets, flags, 106, "恢复上次设置")?;
+            append_menu(presets, MF_STRING, 107, "管理预设…")?;
+        }
         let options = append_submenu(popup, "桌宠选项")?;
         for (id, label, flags) in [
             (MIRROR, "镜像角色", check(mirror)),

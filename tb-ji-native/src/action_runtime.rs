@@ -10,10 +10,15 @@ use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetL
 use crate::{
     action_ipc::{self, Command},
     config::ClickMode,
+    emotion::Mood,
     motion::{Catalog, Category, Trigger},
+    play_history::Reason,
     video::{Frame, Request},
     Pet, Result,
 };
+
+#[path = "action_sequence.rs"]
+mod action_sequence;
 
 const HISTORY: usize = 64;
 
@@ -33,6 +38,8 @@ struct Receipt {
     request_id: u64,
     #[serde(skip)]
     clip: usize,
+    #[serde(skip)]
+    reason: Reason,
     action_id: String,
     label: String,
     state: Stage,
@@ -66,6 +73,8 @@ struct Successor {
 pub(super) struct State {
     next_request: u64,
     receipts: VecDeque<Receipt>,
+    playing_reason: Option<Reason>,
+    successor_reason: Option<(usize, Reason)>,
     successor: Option<Successor>,
     sleep_attempted: bool,
     /// The most recent automatic click/idle clip. A combined click+idle action
@@ -77,9 +86,17 @@ pub(super) struct State {
     /// trigger time instead of waiting for an already scheduled deadline.
     idle_since: Option<Instant>,
     activity_since: Option<Instant>,
+    /// Cached local phase for the routine-scaled autonomous interval so the
+    /// wall clock is not read on every frame.
+    routine: crate::routine::Clock,
     last_played: Vec<Option<Instant>>,
     ambient: Option<usize>,
+    reaction: Option<usize>,
+    /// First clip of the active random autonomous chain; stays set until the
+    /// chain ends, so the runtime can tell a chain from a manual request.
     pair_start: Option<usize>,
+    /// Segments of that chain that have actually started, in order.
+    chain: action_sequence::Chain,
     press_on_start: Option<usize>,
     sleep: Option<[usize; 3]>,
     held: Option<usize>,
@@ -214,7 +231,7 @@ fn in_schedule(options: &crate::motion::ActionOptions, local: SYSTEMTIME) -> boo
     options.period.matches(local.wHour) && options.festival.matches(local.wMonth, local.wDay)
 }
 
-fn local_time() -> SYSTEMTIME {
+pub(super) fn local_time() -> SYSTEMTIME {
     let mut local = SYSTEMTIME::default();
     unsafe { GetLocalTime(&mut local) };
     local
@@ -229,8 +246,17 @@ impl State {
         now: Instant,
     ) -> Option<usize> {
         let first = &catalog.actions[start];
-        if self.pair_start != Some(start)
-            || self.ambient != Some(start)
+        // A chain is active while `ambient` still names its current clip and
+        // `pair_start` still names its first. The empty-chain arm preserves the
+        // historical two-clip state shape used directly by tests.
+        let on_chain = if self.chain.is_empty() {
+            self.pair_start == Some(start) && self.ambient == Some(start)
+        } else {
+            self.chain.current() == Some(start)
+                && self.pair_start == self.chain.first()
+                && self.ambient == Some(start)
+        };
+        if !on_chain
             || first.imported
             || first.options.next.is_some()
             || !first.enabled()
@@ -238,22 +264,23 @@ impl State {
         {
             return None;
         }
-        let follow = match first.id.as_str() {
-            "look_around" => "nod",
-            "daydream" => "blink_smile",
-            "nap" => "stretch",
-            "stretch" => "march",
-            _ => return None,
-        };
+        let follow = action_sequence::follower(&first.id)?;
         let index = catalog.index_by_id(follow)?;
         let action = &catalog.actions[index];
-        (!action.imported
+        let already_played = if self.chain.is_empty() {
+            index == start
+        } else {
+            self.chain.contains(index)
+        };
+        (!already_played
+            && !action.imported
             && action.enabled()
             && autonomous(action, weights)
             && action.options.weight != 0
             && action.options.next.is_none()
             && self.cooled_down(catalog, index, now)
-            && in_schedule(&action.options, local_time()))
+            && in_schedule(&action.options, local_time())
+            && action_sequence::fits(&self.chain, now, index, None))
         .then_some(index)
     }
 }
@@ -268,6 +295,7 @@ fn pick_action(
     now: Instant,
     rolls: (f64, f64),
     local: SYSTEMTIME,
+    mood: Mood,
 ) -> Option<usize> {
     let candidates = || {
         catalog
@@ -306,7 +334,11 @@ fn pick_action(
                         .is_some_and(|last| {
                             now.saturating_duration_since(last) < Duration::from_secs(90)
                         });
-                let factor = if recent { 1u64 } else { 4 };
+                let preferred = trigger.is_none()
+                    && mood != Mood::Normal
+                    && !action.imported
+                    && crate::emotion_lines::affinity(mood, &action.id);
+                let factor = (if recent { 1u64 } else { 4 }) * (if preferred { 2 } else { 1 });
                 (
                     i,
                     action.options.category,
@@ -385,12 +417,53 @@ fn idle_action_due(last: Option<Instant>, now: Instant, interval: Duration) -> b
     last.is_none_or(|last| now.saturating_duration_since(last) >= interval)
 }
 
+/// Autonomous activity is the only trigger the routine adjusts: manual play
+/// bypasses this, and click, idle and paired playback keep the saved weights.
+fn auto_category_weights(
+    settings: &crate::config::Settings,
+    trigger: Option<Trigger>,
+    local: SYSTEMTIME,
+) -> [u16; 6] {
+    if trigger.is_none() && settings.routine_enabled {
+        crate::routine::category_weights(
+            settings.category_weights,
+            crate::routine::Phase::from_local(local),
+        )
+    } else {
+        settings.category_weights
+    }
+}
+
+/// Effective wait before the next autonomous attempt. With the routine off it
+/// is the saved interval; otherwise it follows the cached local phase.
+fn auto_interval(
+    settings: &crate::config::Settings,
+    clock: &mut crate::routine::Clock,
+    now: Instant,
+) -> Duration {
+    if settings.routine_enabled {
+        clock
+            .phase(now)
+            .effective_interval(settings.autonomy_interval_seconds)
+    } else {
+        Duration::from_secs(settings.autonomy_interval_seconds.into())
+    }
+}
+
 impl Pet {
     pub(super) fn can_play_action(&self) -> bool {
         self.visible && !self.media.avatar_showing && self.media.avatar_load.is_none()
     }
 
     pub(super) fn request_action(&mut self, clip: usize) -> Result<u64> {
+        self.request_action_with_reason(clip, Reason::Manual)
+    }
+
+    pub(super) fn request_action_with_reason(
+        &mut self,
+        clip: usize,
+        reason: Reason,
+    ) -> Result<u64> {
         let action = &self.catalog.actions[clip];
         if !self.can_play_action() {
             return Err("请先显示默认角色再播放动作".into());
@@ -398,7 +471,7 @@ impl Pet {
         if !action.enabled() {
             return Err("该动作已停用。".into());
         }
-        self.cancel_wander();
+        self.feelings.pending_drag = None;
         self.clear_action_request();
         let action = &self.catalog.actions[clip];
         self.actions.next_request += 1;
@@ -406,6 +479,7 @@ impl Pet {
         let row = Receipt {
             request_id: id,
             clip,
+            reason,
             action_id: action.id.clone(),
             label: action.label.clone(),
             state: Stage::Accepted,
@@ -422,11 +496,16 @@ impl Pet {
     }
 
     pub(super) fn clear_action_request(&mut self) {
+        self.cancel_wander();
         self.actions.successor = None;
         self.actions.held = None;
+        self.actions.reaction = None;
         self.actions.ambient = None;
         self.actions.pair_start = None;
+        self.actions.chain.clear();
         self.actions.press_on_start = None;
+        self.actions.playing_reason = None;
+        self.actions.successor_reason = None;
         if let Some(row) = self.actions.receipts.back_mut().filter(|row| row.pending()) {
             row.state = Stage::Cancelled;
             let status = row.message();
@@ -439,21 +518,63 @@ impl Pet {
     }
 
     pub(super) fn action_started(&mut self, clip: usize) {
+        let now = Instant::now();
         if clip != self.catalog.idle {
             if self.actions.last_played.len() <= clip {
                 self.actions.last_played.resize(clip + 1, None);
             }
-            self.actions.last_played[clip] = Some(Instant::now());
+            self.actions.last_played[clip] = Some(now);
         }
-        self.update_action(clip, Stage::Accepted, Stage::Playing, None);
+        // A chain segment joins only when its first frame is actually shown.
+        // The playback clock starts with the first segment's first frame, not
+        // with the request or with predecode.
+        if self.actions.ambient == Some(clip) {
+            if self.actions.chain.is_empty() {
+                if self.actions.pair_start == Some(clip) {
+                    self.actions.chain.begin(clip);
+                    self.actions.chain.mark_started(now);
+                }
+            } else if self.actions.chain.current() != Some(clip) {
+                self.actions.chain.append(clip);
+            }
+        }
+        let requested = self.update_action(clip, Stage::Accepted, Stage::Playing, None);
+        let inherited = self
+            .actions
+            .successor_reason
+            .take()
+            .filter(|(successor, _)| *successor == clip)
+            .map(|(_, reason)| reason);
+        self.actions.playing_reason = if clip == self.catalog.idle {
+            None
+        } else if requested {
+            self.actions.receipts.back().map(|row| row.reason)
+        } else {
+            inherited
+        };
+        let action = &self.catalog.actions[clip];
+        if let Some(reason) = self.actions.playing_reason.filter(|_| action.listed()) {
+            self.store.settings.play_history.record(
+                &action.id,
+                reason,
+                crate::focus::now_ms() / 1000,
+            );
+            self.changed();
+        }
         self.record_library_play(clip);
     }
 
     pub(super) fn action_ended(&mut self, clip: usize) {
+        if self.actions.reaction == Some(clip) {
+            self.actions.reaction = None;
+        }
         self.update_action(clip, Stage::Playing, Stage::Ended, None);
     }
 
     pub(super) fn action_failed(&mut self, clip: usize, error: &str, opening: bool) {
+        if self.actions.reaction == Some(clip) {
+            self.actions.reaction = None;
+        }
         if self.actions.held == Some(clip) {
             if self.catalog.bindings.drag == Some(clip)
                 || self
@@ -472,6 +593,7 @@ impl Pet {
         if self.actions.ambient == Some(clip) {
             self.actions.ambient = None;
             self.actions.pair_start = None;
+            self.actions.chain.clear();
         }
         if self.actions.press_on_start == Some(clip) {
             self.actions.press_on_start = None;
@@ -551,12 +673,21 @@ impl Pet {
         }
         self.wake_idle(Instant::now());
         self.interrupt_sleep_action();
-        self.action_response(clip)
+        self.action_response(clip, Reason::Manual)
     }
 
     fn play_action_event(&mut self, event: &str) -> Value {
         if event != "work_done" {
             return json!({"ok":false,"error":"unknown_event"});
+        }
+        use crate::interaction_events::{Outcome, Trigger};
+        match self.interaction_event(Trigger::WorkDone, Instant::now()) {
+            Ok(Outcome::Played(request)) => {
+                return json!({"ok":true,"requestId":request,"state":"accepted"})
+            }
+            Ok(Outcome::Spoken) => return json!({"ok":true,"state":"spoken"}),
+            Ok(Outcome::Skipped) => {}
+            Err(error) => return json!({"ok":false,"error":error.to_string()}),
         }
         let clip = match self.store.settings.event_actions.get(event) {
             Some(id) => self.bound_clip(id),
@@ -574,7 +705,7 @@ impl Pet {
         if !self.ready_for_binding(false) {
             return json!({"ok":false,"error":"character_busy"});
         }
-        self.action_response(clip)
+        self.action_response(clip, Reason::Event)
     }
 
     fn bound_clip(&self, id: &str) -> Option<usize> {
@@ -584,7 +715,7 @@ impl Pet {
         })
     }
 
-    fn ready_for_binding(&self, replace_ambient: bool) -> bool {
+    pub(super) fn ready_for_binding(&self, replace_ambient: bool) -> bool {
         if !self.auto_interaction_allowed()
             || self.rest.sleeping()
             || self.actions.sleep.is_some()
@@ -608,7 +739,7 @@ impl Pet {
         if let Some(clip) = self.bound_clip(id) {
             if self.catalog.actions[clip].enabled() && self.ready_for_binding(event == "focus_end")
             {
-                self.request_action(clip)?;
+                self.request_action_with_reason(clip, Reason::Event)?;
             }
         }
         Ok(())
@@ -620,21 +751,64 @@ impl Pet {
         })
     }
 
+    pub(super) fn battery_feedback(
+        &mut self,
+        event: crate::battery::Event,
+        now: Instant,
+    ) -> Result<()> {
+        use crate::battery::Event::*;
+        let (text, action) = match event {
+            Plugged => ("接上电源啦！", Some("happy_jump")),
+            Unplugged => ("要带我出去吗？", Some("look_around")),
+            Low => ("电量不到 20% 啦，记得充电哦。", None),
+            Critical => ("电量不到 10% 了，快接上电源吧！", None),
+            Full => ("充满啦！", Some("happy_jump")),
+        };
+        if self.store.settings.speech_enabled {
+            let priority = if action.is_none() {
+                crate::Priority::Notice
+            } else {
+                crate::Priority::Ambient
+            };
+            if event == Low && self.store.settings.richer_lines {
+                self.say(
+                    format!(
+                        "电量不到 20% 啦。{}",
+                        crate::scene_lines::low_power(crate::sample().0)
+                    ),
+                    now,
+                    priority,
+                )?;
+            } else {
+                self.say(text, now, priority)?;
+            }
+        }
+        self.play_ambient_clip(action.and_then(|id| self.line_clip(id, now)))
+    }
+
+    pub(super) fn tutorial_wave(&mut self) -> Result<()> {
+        self.play_ambient_clip(self.line_clip("wave", Instant::now()))
+    }
+
     pub(super) fn play_ambient_line(&mut self, line: &str) -> Result<()> {
         let Some(id) = self.store.settings.ambient_actions.get(line) else {
             return Ok(());
         };
-        if let Some(clip) = self.line_clip(id, Instant::now()) {
+        self.play_ambient_clip(self.line_clip(id, Instant::now()))
+    }
+
+    fn play_ambient_clip(&mut self, clip: Option<usize>) -> Result<()> {
+        if let Some(clip) = clip {
             if self.ready_for_binding(false) {
-                self.request_action(clip)?;
+                self.request_action_with_reason(clip, Reason::Event)?;
                 self.actions.ambient = Some(clip);
             }
         }
         Ok(())
     }
 
-    fn action_response(&mut self, clip: usize) -> Value {
-        match self.request_action(clip) {
+    fn action_response(&mut self, clip: usize, reason: Reason) -> Value {
+        match self.request_action_with_reason(clip, reason) {
             Ok(request) => json!({"ok":true,"requestId":request,"state":"accepted"}),
             Err(error) => json!({"ok":false,"error":error.to_string()}),
         }
@@ -681,7 +855,7 @@ impl Pet {
                             && self.physics.flying())
                 })
             {
-                self.request_action(clip)?;
+                self.request_action_with_reason(clip, Reason::Event)?;
                 return Ok(true);
             }
         }
@@ -712,26 +886,59 @@ impl Pet {
         } else {
             local_time()
         };
+        let weights = auto_category_weights(&self.store.settings, trigger, local);
         pick_action(
             &self.catalog,
             trigger,
             &self.actions,
-            &self.store.settings.category_weights,
+            &weights,
             now,
             (group, action),
             local,
+            if self.store.settings.emotion_enabled && self.store.settings.emotion_auto {
+                self.feelings.state.mood(now)
+            } else {
+                Mood::Normal
+            },
         )
     }
 
     pub(super) fn reset_autonomy(&mut self) {
         self.actions.activity_since = None;
+        self.actions.routine.clear();
     }
 
-    pub(super) fn play_click_action(&mut self, line: Option<&str>) -> Result<bool> {
+    pub(super) fn interrupt_reaction(&mut self) -> Result<()> {
+        if self.actions.reaction.is_some() {
+            self.clear_action_request();
+            self.select(self.catalog.idle)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn reaction_ready(&self) -> bool {
+        self.ready_for_binding(true)
+            || (self.actions.reaction.is_some()
+                && self.auto_interaction_allowed()
+                && !self.rest.sleeping()
+                && self.actions.sleep.is_none()
+                && self.wander.motion_start().is_none())
+    }
+
+    pub(super) fn play_click_action(
+        &mut self,
+        line: Option<&str>,
+        preferred: Option<&str>,
+    ) -> Result<bool> {
         let mode = self.store.settings.click_mode;
         // A click may replace a background request directly, even while its
         // first frame is decoding. Never queue an idle frame in between.
-        if !self.ready_for_binding(true) || !click_action_wins(mode, crate::sample().1) {
+        let ready = if preferred.is_some() {
+            self.reaction_ready()
+        } else {
+            self.ready_for_binding(true)
+        };
+        if !ready || !click_action_wins(mode, crate::sample().1) {
             self.interrupt_ambient()?;
             return Ok(mode == ClickMode::Off);
         }
@@ -739,12 +946,29 @@ impl Pet {
         let bound = line
             .and_then(|line| self.store.settings.click_actions.get(line))
             .and_then(|id| self.line_clip(id, now));
-        let Some(clip) = bound.or_else(|| self.choose_auto(Some(Trigger::Click), now)) else {
+        let choice = preferred
+            .and_then(|id| self.line_clip(id, now))
+            .filter(|&i| {
+                let action = &self.catalog.actions[i];
+                !action.imported
+                    && action.options.trigger.includes(Trigger::Click)
+                    && action.options.weight > 0
+            });
+        let Some(clip) = bound
+            .or(choice)
+            .or_else(|| self.choose_auto(Some(Trigger::Click), now))
+        else {
             self.interrupt_ambient()?;
             return Ok(false);
         };
+        if self.actions.reaction == Some(clip) && bound.is_none() {
+            return Ok(true);
+        }
         self.actions.last_auto = Some(clip);
-        self.request_action(clip)?;
+        self.request_action_with_reason(clip, Reason::Click)?;
+        if preferred.is_some() && bound.is_none() {
+            self.actions.reaction = Some(clip);
+        }
         if mode == ClickMode::Together {
             self.actions.press_on_start = Some(clip);
         }
@@ -757,7 +981,7 @@ impl Pet {
 
     pub(super) fn sync_motion_action(&mut self) -> Result<()> {
         let bindings = &self.catalog.bindings;
-        let walk = self.wander_clip();
+        let walk = self.desired_wander_clip();
         if bindings.drag.is_none() && walk.is_none() && self.actions.held.is_none() {
             return Ok(());
         }
@@ -856,6 +1080,7 @@ impl Pet {
     }
 
     pub(super) fn action_tick(&mut self, now: Instant) -> Result<()> {
+        self.finish_drag_reaction(now)?;
         let blocked = self.rest.sleeping()
             || self.focus_pending()
             || self.recycle.pending()
@@ -873,15 +1098,15 @@ impl Pet {
             self.reset_autonomy();
         } else {
             let since = *self.actions.activity_since.get_or_insert(now);
-            if now.duration_since(since)
-                >= Duration::from_secs(self.store.settings.autonomy_interval_seconds.into())
+            let interval = auto_interval(&self.store.settings, &mut self.actions.routine, now);
+            if now.duration_since(since) >= interval
                 && self.idle_for_auto()
                 && self.wander.motion_start().is_none()
                 && self.actions.sleep.is_none()
             {
                 self.actions.activity_since = Some(now);
                 if let Some(clip) = self.choose_auto(None, now) {
-                    self.request_action(clip)?;
+                    self.request_action_with_reason(clip, Reason::Autonomous)?;
                     self.actions.ambient = Some(clip);
                     self.actions.pair_start = self.store.settings.auto_pairs.then_some(clip);
                     self.actions.last_auto = Some(clip);
@@ -932,7 +1157,7 @@ impl Pet {
                 self.actions.idle_since = Some(now);
                 if let Some(clip) = self.choose_auto(Some(Trigger::Idle), now) {
                     self.actions.last_auto = Some(clip);
-                    self.request_action(clip)?;
+                    self.request_action_with_reason(clip, Reason::Idle)?;
                     self.actions.ambient = Some(clip);
                 }
             }
@@ -1008,6 +1233,9 @@ impl Pet {
         {
             return self.catalog.idle;
         }
+        if let Some(next) = self.next_gait_action(clip, self.catalog.idle) {
+            return next;
+        }
         if self.store.settings.video_walk
             && self.actions.held == Some(clip)
             && self.wander_clip() == Some(clip)
@@ -1022,14 +1250,7 @@ impl Pet {
             };
         }
         let settings = &self.store.settings;
-        if self.actions.pair_start == Some(clip)
-            && settings.auto_pairs
-            && settings.autonomy_enabled
-            && !self.rest.resting()
-            && !self.rest.action_idle
-            && self.auto_interaction_allowed()
-            && self.wander.motion_start().is_none()
-        {
+        if self.auto_chain_may_continue(clip) {
             if let Some(next) = self.actions.paired_clip(
                 &self.catalog,
                 clip,
@@ -1047,6 +1268,85 @@ impl Pet {
         }
     }
 
+    /// Whether an automatic random chain may still follow `clip` right now.
+    /// Sleep, wander, a pending or queued manual/high-priority request and the
+    /// usual interaction exclusions all stop the chain before it can steal
+    /// their playback.
+    fn auto_chain_may_continue(&self, clip: usize) -> bool {
+        let settings = &self.store.settings;
+        let current = if self.actions.chain.is_empty() {
+            self.actions.pair_start == Some(clip) && self.actions.ambient == Some(clip)
+        } else {
+            self.actions.chain.current() == Some(clip)
+                && self.actions.pair_start == self.actions.chain.first()
+                && self.actions.ambient == Some(clip)
+        };
+        current
+            && settings.auto_pairs
+            && settings.autonomy_enabled
+            && !self.rest.resting()
+            && !self.rest.action_idle
+            && self.auto_interaction_allowed()
+            && self.wander.motion_start().is_none()
+            && self.actions.sleep.is_none()
+            && self.pending.is_none()
+            && self.queued.is_none()
+    }
+
+    /// Whether `next` is the built-in directed follower of the current
+    /// automatic chain clip. Explicit `next` successors are never auto steps,
+    /// so catalog-defined continuations keep priority and budget exemption.
+    fn is_auto_chain_step(&self, clip: usize, next: usize) -> bool {
+        if next == self.catalog.idle {
+            return false;
+        }
+        let current = if self.actions.chain.is_empty() {
+            self.actions.pair_start == Some(clip) && self.actions.ambient == Some(clip)
+        } else {
+            self.actions.chain.current() == Some(clip)
+                && self.actions.pair_start == self.actions.chain.first()
+                && self.actions.ambient == Some(clip)
+        };
+        current
+            && self.catalog.actions[clip].options.next.is_none()
+            && self.catalog.actions.get(next).is_some_and(|target| {
+                action_sequence::follows(&self.catalog.actions[clip].id, &target.id)
+            })
+    }
+
+    /// Live participation checks for an auto-chain follower. Time-based
+    /// eligibility was already frozen with the predecode plan; these checks
+    /// react to settings changed while the current last frame plays.
+    fn chain_follow_allowed(&self, clip: usize, next: usize) -> bool {
+        let weights = &self.store.settings.category_weights;
+        autonomous(&self.catalog.actions[clip], weights)
+            && self.catalog.actions.get(next).is_some_and(|target| {
+                !target.imported
+                    && autonomous(target, weights)
+                    && target.options.weight != 0
+                    && target.options.next.is_none()
+            })
+    }
+
+    /// Checks whether the predecoded follower still fits the chain's total
+    /// playback budget. The container's declared duration, scaled by the
+    /// follower's speed, is used when available; otherwise only the playback
+    /// clock read bounds the decision.
+    fn chain_switch_fits(&self, successor: &Successor, next: usize, now: Instant) -> bool {
+        let duration = successor
+            .first
+            .as_ref()
+            .and_then(|first| first.as_ref().ok())
+            .and_then(|frame| frame.total)
+            .map(|total| {
+                crate::motion::playback_duration(
+                    total,
+                    self.catalog.actions[next].options.speed_percent,
+                )
+            });
+        action_sequence::fits(&self.actions.chain, now, next, duration)
+    }
+
     pub(super) fn predecode_next_action(&mut self, clip: usize) -> Result<()> {
         if self.pending.is_some() || self.media.avatar_load.is_some() {
             return Ok(());
@@ -1058,6 +1358,8 @@ impl Pet {
         self.worker
             .requests
             .send(Request::Prepare(id, Some(source), self.size()))?;
+        // The chosen clip stays fixed until this plan is used or invalidated,
+        // so finish_clip can switch with the exact frame decoded here.
         self.actions.successor = Some(Successor {
             id,
             clip: next,
@@ -1074,34 +1376,72 @@ impl Pet {
 
     pub(super) fn finish_clip(&mut self, clip: usize) -> Result<()> {
         self.action_ended(clip);
-        let next = self.next_action(clip);
+        let now = Instant::now();
+        let idle = self.catalog.idle;
+        let successor = self.actions.successor.take();
+        let planned = successor.as_ref().map(|item| item.clip);
+        let usable = planned.is_some_and(|next| self.catalog.actions[next].enabled());
+        let auto_step = planned.is_some_and(|next| self.is_auto_chain_step(clip, next));
+        let chain_go = auto_step
+            && self.auto_chain_may_continue(clip)
+            && planned.is_some_and(|next| self.chain_follow_allowed(clip, next));
+        let fits = auto_step
+            && planned.is_some_and(|next| {
+                successor
+                    .as_ref()
+                    .is_some_and(|item| self.chain_switch_fits(item, next, now))
+            });
+        // Use the successor locked in at predecode time whenever it is still
+        // valid. A clock edge between predecode and this switch therefore
+        // cannot change the chosen clip; only a real invalidation or the
+        // finite chain budget changes the outcome.
+        let next = if auto_step {
+            match action_sequence::settle(planned, idle, usable, true, chain_go, fits) {
+                action_sequence::Decision::Use(next) => next,
+                action_sequence::Decision::Recompute => self.next_action(clip),
+                action_sequence::Decision::Stop => idle,
+            }
+        } else {
+            // Drag, sleep, gait and explicit successors still consult live state.
+            self.next_action(clip)
+        };
+        let auto_step = self.is_auto_chain_step(clip, next);
+        self.actions.successor_reason = self
+            .actions
+            .playing_reason
+            .filter(|_| next != idle && self.queued.is_none())
+            .map(|reason| (next, reason));
         if self.catalog.bindings.drag == Some(next)
             && (self.actions.held == Some(clip) || self.physics.flying())
         {
             self.actions.held = Some(next);
         }
         if self.actions.ambient == Some(clip) {
-            self.actions.ambient = (next != self.catalog.idle).then_some(next);
-            if self.actions.pair_start.take() == Some(clip)
-                && next != self.catalog.idle
-                && self.catalog.actions[clip].options.next.is_none()
-            {
+            self.actions.ambient = (next != idle).then_some(next);
+            if auto_step && next != idle {
                 self.actions.last_auto = Some(next);
+                if self.actions.chain.is_empty() {
+                    self.actions.pair_start = None;
+                }
+            } else {
+                self.actions.pair_start = None;
+                self.actions.chain.clear();
             }
         }
-        if self.actions.held == Some(clip)
+        // Three-phase video gait: advance entry→loop→exit inside the wander
+        // state and keep the next clip held while its first frame is prepared.
+        let gait_finished = self.next_gait_action(clip, self.catalog.idle).is_some();
+        if gait_finished {
+            let advanced = self.gait_clip_finished(clip, Instant::now());
+            self.actions.held = advanced;
+        } else if self.actions.held == Some(clip)
             && self.wander_clip() == Some(clip)
             && self.store.settings.video_walk
         {
             self.end_video_walk(clip);
             self.actions.held = None;
         }
-        if let Some(successor) = self
-            .actions
-            .successor
-            .take()
-            .filter(|item| item.clip == next)
-        {
+        if let Some(successor) = successor.filter(|item| item.clip == next) {
             if let Some(mut first) = successor.first {
                 // Only a ready, natural handoff has a known final frame. Manual
                 // requests, avatars and late decodes keep their original path.
@@ -1392,6 +1732,7 @@ mod tests {
                     wDay: day,
                     ..Default::default()
                 },
+                crate::emotion::Mood::Normal,
             )
         };
         for trigger in [None, Some(Trigger::Idle)] {
@@ -1553,6 +1894,166 @@ mod tests {
     }
 
     #[test]
+    fn routine_weights_and_interval_only_apply_to_autonomous_activity() {
+        let mut settings = crate::config::Settings::default();
+        let saved = settings.category_weights;
+        let morning = SYSTEMTIME {
+            wHour: 8,
+            ..Default::default()
+        };
+        let day = SYSTEMTIME {
+            wHour: 12,
+            ..Default::default()
+        };
+        let evening = SYSTEMTIME {
+            wHour: 20,
+            ..Default::default()
+        };
+        let night = SYSTEMTIME {
+            wHour: 2,
+            ..Default::default()
+        };
+        for trigger in [None, Some(Trigger::Click), Some(Trigger::Idle)] {
+            assert_eq!(auto_category_weights(&settings, trigger, morning), saved);
+        }
+
+        settings.routine_enabled = true;
+        assert_eq!(
+            auto_category_weights(&settings, None, morning),
+            [80, 20, 10, 20, 5, 5]
+        );
+        assert_eq!(
+            auto_category_weights(&settings, None, day),
+            [40, 20, 10, 20, 10, 5]
+        );
+        assert_eq!(
+            auto_category_weights(&settings, None, evening),
+            [40, 40, 10, 20, 5, 5]
+        );
+        assert_eq!(
+            auto_category_weights(&settings, None, night),
+            [80, 20, 10, 20, 5, 5]
+        );
+        for trigger in [Some(Trigger::Click), Some(Trigger::Idle)] {
+            assert_eq!(auto_category_weights(&settings, trigger, morning), saved);
+            assert_eq!(auto_category_weights(&settings, trigger, evening), saved);
+        }
+
+        // Zeroed categories stay zero even when the phase prefers them.
+        settings.category_weights = [0, 20, 10, 20, 0, 5];
+        assert_eq!(
+            auto_category_weights(&settings, None, morning),
+            [0, 20, 10, 20, 0, 5]
+        );
+        assert_eq!(
+            auto_category_weights(&settings, None, day),
+            [0, 20, 10, 20, 0, 5]
+        );
+        assert_eq!(
+            auto_category_weights(&settings, None, evening),
+            [0, 40, 10, 20, 0, 5]
+        );
+
+        // The routine switch gates the interval; when enabled it matches the
+        // cached phase for the current local hour.
+        let now = Instant::now();
+        let mut clock = crate::routine::Clock::default();
+        settings.autonomy_interval_seconds = 60;
+        settings.routine_enabled = false;
+        assert_eq!(
+            auto_interval(&settings, &mut clock, now),
+            Duration::from_secs(60)
+        );
+        settings.routine_enabled = true;
+        let scaled = auto_interval(&settings, &mut clock, now + Duration::from_secs(1));
+        assert!(
+            [
+                Duration::from_millis(48_000),
+                Duration::from_secs(60),
+                Duration::from_millis(72_000),
+                Duration::from_secs(120),
+            ]
+            .contains(&scaled),
+            "{scaled:?}"
+        );
+    }
+
+    #[test]
+    fn routine_preference_shifts_only_the_autonomous_category_draw() {
+        let temp = Temp::new("routine-preference");
+        let rows = ["daily", "play"].map(|id| {
+            let mut row = action(id, "once", None);
+            row["hidden"] = json!(false);
+            row
+        });
+        let mut catalog = load(&temp, &rows);
+        let daily = catalog.index_by_id("daily").unwrap();
+        let play = catalog.index_by_id("play").unwrap();
+        for i in [daily, play] {
+            catalog.actions[i].options.autonomous = true;
+            catalog.actions[i].options.trigger = Trigger::ClickIdle;
+            catalog.actions[i].options.weight = 1;
+        }
+        catalog.actions[play].options.category = Category::Play;
+        let now = Instant::now();
+        let state = State::default();
+        let evening = SYSTEMTIME {
+            wHour: 20,
+            ..Default::default()
+        };
+        let base = [40, 20, 10, 20, 5, 5];
+        let preferred = crate::routine::category_weights(base, crate::routine::Phase::Evening);
+        {
+            let pick = |weights: &[u16; 6], roll: f64| {
+                pick_action(
+                    &catalog,
+                    None,
+                    &state,
+                    weights,
+                    now,
+                    (roll, 0.),
+                    evening,
+                    crate::emotion::Mood::Normal,
+                )
+            };
+            // Saved weights (40:20) land a 0.5 draw in Daily; the evening routine
+            // doubles Play to 40, so the same draw lands in Play instead.
+            assert_eq!(pick(&base, 0.5), Some(daily));
+            assert_eq!(preferred, [40, 40, 10, 20, 5, 5]);
+            assert_eq!(pick(&preferred, 0.5), Some(play));
+
+            // A zeroed Play weight stays zero after the evening preference, so
+            // Play never wins and its clip never becomes eligible.
+            let no_play = crate::routine::category_weights(
+                [40, 0, 10, 20, 5, 5],
+                crate::routine::Phase::Evening,
+            );
+            assert_eq!(no_play, [40, 0, 10, 20, 5, 5]);
+            for roll in [0., 0.5, 0.99, 1.] {
+                assert_eq!(pick(&no_play, roll), Some(daily));
+            }
+        }
+
+        // Doubling cannot revive a disabled clip either.
+        catalog.actions[play].options.disabled = true;
+        let pick = |weights: &[u16; 6], roll: f64| {
+            pick_action(
+                &catalog,
+                None,
+                &state,
+                weights,
+                now,
+                (roll, 0.),
+                evening,
+                crate::emotion::Mood::Normal,
+            )
+        };
+        for roll in [0., 0.5, 0.99] {
+            assert_eq!(pick(&preferred, roll), Some(daily));
+        }
+    }
+
+    #[test]
     fn picks_dual_actions_for_both_categories_and_skips_immediate_repeats() {
         let temp = Temp::new("pick-triggers");
         let mut catalog = load(
@@ -1581,6 +2082,7 @@ mod tests {
                 Instant::now(),
                 (0., roll),
                 SYSTEMTIME::default(),
+                crate::emotion::Mood::Normal,
             )
         };
 
@@ -1618,7 +2120,7 @@ mod tests {
     }
 
     #[test]
-    fn automatic_pair_stops_at_two_and_yields_to_explicit_chains_and_cooldown() {
+    fn automatic_pair_yields_to_explicit_chains_weights_and_cooldown() {
         let temp = Temp::new("pair");
         let mut catalog = load(
             &temp,
@@ -1656,6 +2158,111 @@ mod tests {
     }
 
     #[test]
+    fn automatic_chain_runs_three_directed_segments_without_replay_or_over_budget() {
+        let temp = Temp::new("triple-chain");
+        let mut catalog = load(
+            &temp,
+            &["nap", "stretch", "march"].map(|id| action(id, "once", None)),
+        );
+        let [a, b, c] = ["nap", "stretch", "march"].map(|id| catalog.index_by_id(id).unwrap());
+        for index in [a, b, c] {
+            catalog.actions[index].hidden = false;
+            catalog.actions[index].options.autonomous = true;
+        }
+        let now = Instant::now();
+        let mut state = State::default();
+        state.pair_start = Some(a);
+        state.ambient = Some(a);
+        state.chain.begin(a);
+        state.chain.mark_started(now);
+        assert_eq!(state.paired_clip(&catalog, a, &[1; 6], now), Some(b));
+
+        // The second segment follows to the third only after it really starts.
+        assert_eq!(state.paired_clip(&catalog, b, &[1; 6], now), None);
+        state.ambient = Some(b);
+        assert!(state.chain.append(b));
+        assert_eq!(state.paired_clip(&catalog, b, &[1; 6], now), Some(c));
+
+        // Three segments fill the chain; the next switch returns to idle.
+        state.ambient = Some(c);
+        assert!(state.chain.append(c));
+        assert_eq!(state.paired_clip(&catalog, c, &[1; 6], now), None);
+        assert!(!state.chain.append(a));
+
+        // A follower that already played in this chain is never replayed.
+        let mut looped = State::default();
+        looped.pair_start = Some(c);
+        looped.ambient = Some(b);
+        looped.chain.begin(c);
+        assert!(looped.chain.append(b));
+        assert_eq!(looped.paired_clip(&catalog, b, &[1; 6], now), None);
+
+        // An explicit successor on a middle segment wins over the auto pair.
+        let mut explicit = State::default();
+        explicit.pair_start = Some(a);
+        explicit.ambient = Some(b);
+        explicit.chain.begin(a);
+        assert!(explicit.chain.append(b));
+        catalog.actions[b].options.next = Some("march".into());
+        assert_eq!(explicit.paired_clip(&catalog, b, &[1; 6], now), None);
+        catalog.actions[b].options.next = None;
+
+        // The playback clock alone bounds the chain even before the next
+        // clip's declared duration is known.
+        let mut paced = State::default();
+        paced.pair_start = Some(a);
+        paced.ambient = Some(a);
+        paced.chain.begin(a);
+        paced.chain.mark_started(now);
+        assert_eq!(
+            paced.paired_clip(
+                &catalog,
+                a,
+                &[1; 6],
+                now + action_sequence::MAX_PLAYBACK - Duration::from_millis(1),
+            ),
+            Some(b)
+        );
+        assert_eq!(
+            paced.paired_clip(&catalog, a, &[1; 6], now + action_sequence::MAX_PLAYBACK),
+            None
+        );
+    }
+
+    #[test]
+    fn settled_predecode_choice_is_stable_across_a_clock_boundary() {
+        use super::action_sequence::{settle, Decision};
+        let idle = 0;
+        // The plan captured at predecode is reused at the switch even if the
+        // clock crossed an eligibility edge in between.
+        assert_eq!(
+            settle(Some(3), idle, true, true, true, true),
+            Decision::Use(3)
+        );
+        assert_eq!(
+            settle(Some(3), idle, true, false, false, false),
+            Decision::Use(3)
+        );
+        // Real invalidations still take effect before the switch.
+        assert_eq!(
+            settle(Some(3), idle, false, false, true, true),
+            Decision::Recompute
+        );
+        assert_eq!(
+            settle(Some(3), idle, true, true, false, true),
+            Decision::Recompute
+        );
+        assert_eq!(
+            settle(Some(3), idle, true, true, true, false),
+            Decision::Stop
+        );
+        assert_eq!(
+            settle(None, idle, false, false, false, false),
+            Decision::Recompute
+        );
+    }
+
+    #[test]
     fn recent_playback_bias_expires_and_never_overrides_click_weights() {
         let temp = Temp::new("recent-selection");
         let mut catalog = load(
@@ -1683,6 +2290,7 @@ mod tests {
                 now + Duration::from_secs(secs),
                 (0.3, 0.3),
                 SYSTEMTIME::default(),
+                crate::emotion::Mood::Normal,
             )
         };
         assert_eq!(pick(&catalog, Some(Trigger::Idle), 89), Some(b));
@@ -1693,6 +2301,48 @@ mod tests {
         assert_eq!(pick(&catalog, None, 90), Some(a));
         catalog.actions[b].options.disabled = true;
         assert_eq!(pick(&catalog, None, 1), Some(a));
+    }
+
+    #[test]
+    fn happy_bias_only_affects_eligible_autonomous_clips() {
+        use crate::emotion::Mood;
+        let temp = Temp::new("mood");
+        let mut catalog = load(
+            &temp,
+            &[action("march", "once", None), action("other", "once", None)],
+        );
+        let [march, other] = ["march", "other"].map(|id| catalog.index_by_id(id).unwrap());
+        for i in [march, other] {
+            let clip = &mut catalog.actions[i];
+            clip.hidden = false;
+            clip.options.trigger = Trigger::ClickIdle;
+            clip.options.autonomous = true;
+            clip.options.weight = 1;
+        }
+        let pick = |catalog: &Catalog, trigger, mood| {
+            pick_action(
+                catalog,
+                trigger,
+                &State::default(),
+                &[1; 6],
+                Instant::now(),
+                (0., 0.55),
+                SYSTEMTIME::default(),
+                mood,
+            )
+        };
+        assert_eq!(pick(&catalog, None, Mood::Normal), Some(other));
+        assert_eq!(pick(&catalog, None, Mood::Happy), Some(march));
+        assert_eq!(
+            pick(&catalog, Some(Trigger::Idle), Mood::Happy),
+            Some(other)
+        );
+        assert_eq!(
+            pick(&catalog, Some(Trigger::Click), Mood::Happy),
+            Some(other)
+        );
+        catalog.actions[march].options.disabled = true;
+        assert_eq!(pick(&catalog, None, Mood::Happy), Some(other));
     }
 
     #[test]
@@ -1723,6 +2373,7 @@ mod tests {
                 now,
                 (roll, 0.),
                 SYSTEMTIME::default(),
+                crate::emotion::Mood::Normal,
             )
         };
         assert_eq!(pick(&catalog, &state, 0.49), Some(a));
@@ -1735,7 +2386,8 @@ mod tests {
                 &[0; 6],
                 now,
                 (0., 0.),
-                SYSTEMTIME::default()
+                SYSTEMTIME::default(),
+                crate::emotion::Mood::Normal
             ),
             None
         );
@@ -1749,7 +2401,8 @@ mod tests {
                     &[1; 6],
                     now,
                     (0., 0.),
-                    SYSTEMTIME::default()
+                    SYSTEMTIME::default(),
+                    crate::emotion::Mood::Normal
                 ),
                 None
             );
@@ -1761,7 +2414,8 @@ mod tests {
                     &[1; 6],
                     now + Duration::from_secs(30),
                     (0., 0.),
-                    SYSTEMTIME::default()
+                    SYSTEMTIME::default(),
+                    crate::emotion::Mood::Normal
                 ),
                 Some(a)
             );

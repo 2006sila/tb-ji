@@ -5,9 +5,10 @@ use windows_sys::Win32::Graphics::{
     },
     Gdi::{
         BeginPaint, DrawTextW, EndPaint, FillRect, GetDC, GetStockObject, MapWindowPoints,
-        ReleaseDC, RoundRect, SelectObject, SetBkColor, SetBkMode, SetDCBrushColor, SetDCPenColor,
-        SetTextColor, DC_BRUSH, DC_PEN, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
-        DT_SINGLELINE, DT_VCENTER, HDC, PAINTSTRUCT, TRANSPARENT,
+        RedrawWindow, ReleaseDC, RoundRect, SelectObject, SetBkColor, SetBkMode, SetDCBrushColor,
+        SetDCPenColor, SetTextColor, DC_BRUSH, DC_PEN, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+        DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HDC, PAINTSTRUCT, RDW_ALLCHILDREN, RDW_ERASE,
+        RDW_INVALIDATE, TRANSPARENT,
     },
     GdiPlus::{
         self as gdip, FillModeAlternate, GdiplusStartupInput, GpPath, PixelOffsetModeHalf,
@@ -28,26 +29,29 @@ use windows_sys::Win32::UI::{
 
 use super::*;
 
+// Extra window slots: 0 page, 1 theme, 2 dropdown selection (panel.rs), 3 highlight field.
 const THEME_OFFSET: i32 = mem::size_of::<isize>() as i32;
-pub(super) const EXTRA: i32 = THEME_OFFSET * 3;
+const HIGHLIGHT_OFFSET: i32 = THEME_OFFSET * 3;
+pub(super) const EXTRA: i32 = THEME_OFFSET * 4;
 
 const fn rgb(hex: u32) -> u32 {
     ((hex & 0xff) << 16) | (hex & 0xff00) | (hex >> 16)
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Palette {
+pub(crate) struct Palette {
     pub surface: u32,
     sidebar: u32,
-    pub(super) card: u32,
-    input: u32,
-    pub(super) line: u32,
-    pub(super) ink: u32,
-    pub(super) muted: u32,
-    disabled: u32,
-    pub(super) accent: u32,
-    pub(super) tint: u32,
-    on_accent: u32,
+    pub(crate) card: u32,
+    pub(crate) input: u32,
+    pub(crate) line: u32,
+    pub(crate) ink: u32,
+    pub(crate) muted: u32,
+    pub(crate) disabled: u32,
+    pub(crate) accent: u32,
+    pub(crate) tint: u32,
+    pub(crate) on_accent: u32,
+    danger: u32,
     pub checker: [u32; 2],
 }
 
@@ -63,6 +67,7 @@ const LIGHT: Palette = Palette {
     accent: rgb(0x6345b4),
     tint: rgb(0xeee8fc),
     on_accent: rgb(0xffffff),
+    danger: rgb(0xb4233f),
     checker: [rgb(0xf7f4fc), rgb(0xeae5f3)],
 };
 
@@ -78,6 +83,7 @@ const DARK: Palette = Palette {
     accent: rgb(0xc5afff),
     tint: rgb(0x3b2d53),
     on_accent: rgb(0x261747),
+    danger: rgb(0xff9aaa),
     checker: [rgb(0x342d46), rgb(0x2c263b)],
 };
 
@@ -88,7 +94,11 @@ pub(super) fn studio(hwnd: HWND) -> bool {
 }
 
 pub(super) fn palette(hwnd: HWND) -> &'static Palette {
-    if studio(hwnd) {
+    palette_for(studio(hwnd))
+}
+
+pub(crate) fn palette_for(dark: bool) -> &'static Palette {
+    if dark {
         &DARK
     } else {
         &LIGHT
@@ -97,7 +107,11 @@ pub(super) fn palette(hwnd: HWND) -> &'static Palette {
 
 pub(super) fn set_theme(hwnd: HWND, dark: bool) {
     unsafe { SetWindowLongPtrW(hwnd, THEME_OFFSET, isize::from(dark)) };
-    let p = palette(hwnd);
+    set_caption(hwnd, dark);
+}
+
+pub(crate) fn set_caption(hwnd: HWND, dark: bool) {
+    let p = palette_for(dark);
     for (attribute, color) in [
         (DWMWA_USE_IMMERSIVE_DARK_MODE, u32::from(dark)),
         (DWMWA_CAPTION_COLOR, p.surface),
@@ -110,7 +124,21 @@ pub(super) fn set_theme(hwnd: HWND, dark: bool) {
     }
 }
 
-pub(super) fn round_window(hwnd: HWND) {
+pub(super) fn highlight(hwnd: HWND, field: i32) {
+    let previous = unsafe { SetWindowLongPtrW(hwnd, HIGHLIGHT_OFFSET, field as isize) };
+    if previous != field as isize {
+        unsafe {
+            RedrawWindow(
+                hwnd,
+                ptr::null(),
+                ptr::null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
+        }
+    }
+}
+
+pub(crate) fn round_window(hwnd: HWND) {
     let preference = DWMWCP_ROUND;
     // Windows 10 uses its system frame without this Windows 11 attribute.
     unsafe {
@@ -123,10 +151,10 @@ pub(super) fn round_window(hwnd: HWND) {
     }
 }
 
-pub(super) struct RoundedPaint(usize);
+pub(crate) struct RoundedPaint(usize);
 
 impl RoundedPaint {
-    pub(super) fn start() -> io::Result<Self> {
+    pub(crate) fn start() -> io::Result<Self> {
         let mut token = 0;
         let input = GdiplusStartupInput {
             GdiplusVersion: 1,
@@ -156,7 +184,7 @@ fn brush(dc: HDC, color: u32) -> HBRUSH {
     }
 }
 
-pub(super) fn fill(dc: HDC, rect: &RECT, color: u32) {
+pub(crate) fn fill(dc: HDC, rect: &RECT, color: u32) {
     unsafe { FillRect(dc, rect, brush(dc, color)) };
 }
 
@@ -164,23 +192,64 @@ fn argb(color: u32) -> u32 {
     0xff00_0000 | color.swap_bytes() >> 8
 }
 
-unsafe fn rounded_path(path: *mut GpPath, rect: RECT, diameter: i32) {
+unsafe fn append_rounded(path: *mut GpPath, rect: RECT, diameter: i32) {
     let width = rect.right - rect.left;
     let height = rect.bottom - rect.top;
     let d = diameter.min(width).min(height);
-    gdip::GdipResetPath(path);
     if d > 0 {
         gdip::GdipAddPathArcI(path, rect.left, rect.top, d, d, 180., 90.);
         gdip::GdipAddPathArcI(path, rect.right - d, rect.top, d, d, 270., 90.);
         gdip::GdipAddPathArcI(path, rect.right - d, rect.bottom - d, d, d, 0., 90.);
         gdip::GdipAddPathArcI(path, rect.left, rect.bottom - d, d, d, 90., 90.);
         gdip::GdipClosePathFigure(path);
-    } else {
+    } else if width > 0 && height > 0 {
         gdip::GdipAddPathRectangleI(path, rect.left, rect.top, width, height);
     }
 }
 
-pub(super) fn rounded(dc: HDC, rect: RECT, diameter: i32, color: u32, border: u32) {
+unsafe fn rounded_path(path: *mut GpPath, rect: RECT, diameter: i32) {
+    gdip::GdipResetPath(path);
+    append_rounded(path, rect, diameter);
+}
+
+fn outline(dc: HDC, outer: RECT, thickness: i32, diameter: i32, color: u32) {
+    let inner = RECT {
+        left: outer.left + thickness,
+        top: outer.top + thickness,
+        right: outer.right - thickness,
+        bottom: outer.bottom - thickness,
+    };
+    if inner.right <= inner.left || inner.bottom <= inner.top {
+        return;
+    }
+    unsafe {
+        let mut graphics = ptr::null_mut();
+        let mut path = ptr::null_mut();
+        let mut brush = ptr::null_mut();
+        let ready = gdip::GdipCreateFromHDC(dc, &mut graphics) == gdip::Ok
+            && gdip::GdipCreatePath(FillModeAlternate, &mut path) == gdip::Ok
+            && gdip::GdipCreateSolidFill(argb(color), &mut brush) == gdip::Ok;
+        if ready {
+            gdip::GdipSetSmoothingMode(graphics, SmoothingModeAntiAlias8x8);
+            gdip::GdipSetPixelOffsetMode(graphics, PixelOffsetModeHalf);
+            append_rounded(path, outer, diameter);
+            gdip::GdipStartPathFigure(path);
+            append_rounded(path, inner, diameter - 2 * thickness);
+            gdip::GdipFillPath(graphics, brush.cast(), path);
+        }
+        if !brush.is_null() {
+            gdip::GdipDeleteBrush(brush.cast());
+        }
+        if !path.is_null() {
+            gdip::GdipDeletePath(path);
+        }
+        if !graphics.is_null() {
+            gdip::GdipDeleteGraphics(graphics);
+        }
+    }
+}
+
+pub(crate) fn rounded(dc: HDC, rect: RECT, diameter: i32, color: u32, border: u32) {
     let drawn = unsafe {
         let mut graphics = ptr::null_mut();
         let mut path = ptr::null_mut();
@@ -365,10 +434,88 @@ pub(super) fn backdrop(hwnd: HWND, dc: HDC) {
         action_rules(hwnd, dc, dpi, p);
     }
     paint_edit_frames(hwnd, dc, dpi, p);
+    paint_highlight(hwnd, dc, dpi, p);
+}
+
+fn visible_window(hwnd: HWND) -> bool {
+    !hwnd.is_null() && unsafe { IsWindowVisible(hwnd) } != 0
+}
+
+fn window_bounds(parent: HWND, control: HWND) -> RECT {
+    let mut rect = RECT::default();
+    unsafe {
+        GetWindowRect(control, &mut rect);
+        MapWindowPoints(
+            ptr::null_mut(),
+            parent,
+            (&mut rect as *mut RECT).cast::<POINT>(),
+            2,
+        );
+    }
+    rect
+}
+
+fn include_bounds(rect: &mut RECT, other: RECT) {
+    rect.left = rect.left.min(other.left);
+    rect.top = rect.top.min(other.top);
+    rect.right = rect.right.max(other.right);
+    rect.bottom = rect.bottom.max(other.bottom);
+}
+
+fn paint_highlight(hwnd: HWND, dc: HDC, dpi: u32, p: &Palette) {
+    let field = unsafe { GetWindowLongPtrW(hwnd, HIGHLIGHT_OFFSET) } as i32;
+    if field == 0 {
+        return;
+    }
+    let control = unsafe { GetDlgItem(hwnd, field) };
+    if !visible_window(control) {
+        return;
+    }
+    let px = |value| physical(value, dpi);
+    let mut rect = window_bounds(hwnd, control);
+    if is_editor(field) {
+        rect.left -= px(EDIT_INSET_X);
+        rect.right += px(EDIT_INSET_X);
+        rect.top -= px(EDIT_INSET_Y);
+        rect.bottom += px(EDIT_INSET_Y);
+    } else if is_slider(field) {
+        for id in [field + 100, field + 200] {
+            let part = unsafe { GetDlgItem(hwnd, id) };
+            if visible_window(part) {
+                include_bounds(&mut rect, window_bounds(hwnd, part));
+            }
+        }
+    } else if combo_fields().any(|combo| combo == field) {
+        let label = unsafe { GetDlgItem(hwnd, field + 100) };
+        if visible_window(label) {
+            let label_rect = window_bounds(hwnd, label);
+            if label_rect.right <= rect.left
+                && rect.left - label_rect.right <= px(2)
+                && label_rect.top < rect.bottom
+                && label_rect.bottom > rect.top
+            {
+                include_bounds(&mut rect, label_rect);
+            }
+        }
+    }
+    // WS_CLIPCHILDREN keeps the outline outside adjacent controls.
+    let thickness = px(2).max(1);
+    let outset = thickness + px(1);
+    let outer = RECT {
+        left: rect.left - outset,
+        top: rect.top - outset,
+        right: rect.right + outset,
+        bottom: rect.bottom + outset,
+    };
+    outline(dc, outer, thickness, px(16) + 2 * outset, p.accent);
 }
 
 pub(super) fn is_editor(id: i32) -> bool {
-    ACTION_EDITS.contains(&id) || matches!(id, CUSTOM_LINES | CLICK_LINES | ACTION_QUERY)
+    ACTION_EDITS.contains(&id)
+        || matches!(
+            id,
+            CUSTOM_LINES | CLICK_LINES | ACTION_QUERY | manual::QUERY | NAME_EDIT | BIRTH_EDIT
+        )
 }
 
 fn paint_edit_frames(hwnd: HWND, dc: HDC, dpi: u32, p: &Palette) {
@@ -521,15 +668,18 @@ fn static_colors(p: &Palette, id: i32, actions: bool) -> (u32, u32) {
         MEDIA_STATUS if actions => (p.muted, p.surface),
         pages::ACTION_NOTE | pages::ACTION_FOOTER => (p.muted, p.surface),
         pages::ACTION_PREVIEW_NAME | pages::ACTION_TIME => (p.muted, p.card),
-        MEDIA_STATUS | pages::MATERIALS | pages::WELCOME_OVERVIEW | pages::WELCOME_HINT => {
-            (p.muted, p.card)
-        }
+        manual::STATUS | manual::TOPICS => (p.accent, p.card),
+        MEDIA_STATUS | pages::MATERIALS | manual::HINT => (p.muted, p.card),
         _ if pages::NAV_GROUPS.iter().any(|(group, _)| *group == id) => (p.muted, p.sidebar),
         _ if ACTION_EDITS.contains(&id) => (p.disabled, p.input),
         grid::CLICK_NAMES | grid::IDLE_NAMES => (p.accent, p.card),
         grid::SLEEP_NOTE | grid::MODE_HINT | AUTO_STATUS | AUTO_HELP => (p.muted, p.card),
         bindings::TITLE | bindings::EVENTS_TITLE | AUTO_TITLE => (p.accent, p.card),
-        bindings::HELP => (p.muted, p.card),
+        bindings::HELP | EMOTION_NOTE => (p.muted, p.card),
+        COMPANION_ROUTINE_TITLE | COMPANION_STATS_TITLE => (p.accent, p.card),
+        COMPANION_ROUTINE | COMPANION_STATS | COMPANION_NOTE => (p.muted, p.card),
+        COMPANION_NAME_LABEL | COMPANION_BIRTH_LABEL => (p.muted, p.card),
+        COMPANION_BIRTH_ERROR => (p.danger, p.card),
         _ if is_slider(id - 200) => (p.accent, p.card),
         _ => (p.ink, p.card),
     }
@@ -589,18 +739,26 @@ pub(super) fn button(hwnd: HWND, draw: &DRAWITEMSTRUCT, id: i32) {
     let p = palette(hwnd);
     let actions = action_page(hwnd);
     let nav = pages::NAV.iter().position(|button| *button == id);
-    let primary = matches!(id, ACTION_APPLY | ACTION_PREVIEW | CLOSE);
+    let search = id == manual::SEARCH;
+    let sidebar = nav.is_some() || search;
+    let primary = matches!(id, ACTION_APPLY | ACTION_PREVIEW | CLOSE | manual::GO);
     let flat = actions && matches!(id, ACTION_PACK_IN | ACTION_PACK_OUT | ACTION_REMOVE);
     let active = unsafe { GetWindowLongPtrW(hwnd, 0) } as i32;
     let view = pages::view(id);
-    let selected = nav.is_some() && pages::section(active) == id || view == Some(active);
+    let selected = nav.is_some() && pages::section(active) == id
+        || search && active == manual::SEARCH
+        || view == Some(active)
+        || (manual::CATEGORIES..manual::END_CATEGORIES).contains(&id)
+            && unsafe { GetWindowLongPtrW(draw.hwndItem, GWLP_USERDATA) } != 0;
     let pressed = draw.itemState & ODS_SELECTED != 0;
     let disabled = draw.itemState & ODS_DISABLED != 0;
     let focused = draw.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT) == ODS_FOCUS;
     let hot = !disabled && hovering(draw.hwndItem);
-    let outside = if nav.is_some() {
+    let outside = if sidebar {
         p.sidebar
-    } else if matches!(id, CLOSE | THEME | pages::ACTION_BACK) || view.is_some() {
+    } else if matches!(id, CLOSE | THEME | pages::ACTION_BACK | ACTION_HISTORY_OPEN)
+        || view.is_some()
+    {
         p.surface
     } else {
         p.card
@@ -608,11 +766,7 @@ pub(super) fn button(hwnd: HWND, draw: &DRAWITEMSTRUCT, id: i32) {
     let (background, edge, text) = if disabled {
         (
             outside,
-            if nav.is_some() || flat {
-                outside
-            } else {
-                p.line
-            },
+            if sidebar || flat { outside } else { p.line },
             p.disabled,
         )
     } else if primary {
@@ -628,7 +782,7 @@ pub(super) fn button(hwnd: HWND, draw: &DRAWITEMSTRUCT, id: i32) {
         (p.tint, p.accent, p.accent)
     } else if selected || hot {
         (p.tint, p.tint, p.accent)
-    } else if nav.is_some() || flat {
+    } else if sidebar || flat {
         (outside, outside, if flat { p.muted } else { p.ink })
     } else {
         (p.card, p.line, p.ink)
@@ -651,16 +805,18 @@ pub(super) fn button(hwnd: HWND, draw: &DRAWITEMSTRUCT, id: i32) {
     let mut label = [0u16; 128];
     let count = unsafe { GetWindowTextW(draw.hwndItem, label.as_mut_ptr(), label.len() as i32) };
     let label = &label[..count as usize];
-    let left_aligned = nav.is_some() || flat && id != ACTION_REMOVE;
+    let left_aligned = sidebar || flat && id != ACTION_REMOVE;
     if left_aligned {
         bounds.left += px(9);
     }
     let icon = if let Some(nav) = nav {
         Some(
             [
-                0xe790, 0xe714, 0xe815, 0xe7f4, 0xe708, 0xe8f2, 0xe823, 0xe713,
+                0xe790, 0xe714, 0xe815, 0xeb52, 0xe7f4, 0xe708, 0xe8f2, 0xe823, 0xe713, 0xe897,
             ][nav],
         )
+    } else if search {
+        Some(0xe721)
     } else if actions {
         match id {
             ACTION_PREVIEW => Some(0),
@@ -1088,6 +1244,10 @@ fn checkbox(control: HWND, dc: HDC) {
                 | TURN
                 | HIDE_GEAR
                 | LAUNCH_AT_LOGIN
+                | FULL_SCREEN_HIDE
+                | RESUME_GREETING
+                | BATTERY_REACTIONS
+                | manual::DAILY
                 | QUIET
                 | ACTION_NO_MIRROR
                 | IDLE_ACTIONS
@@ -1102,6 +1262,16 @@ fn checkbox(control: HWND, dc: HDC) {
                 | DREAM_TALK
                 | BREAK_NUDGE
                 | AUTO_PAIRS
+                | EMOTION_ENABLED
+                ..=EMOTION_LINES
+                    | ROUTINE_ENABLED
+                    | STATS_ENABLED
+                    | NAME_ON
+                    | RICH_ON
+                    | RETURN_ON
+                    | HOLIDAY_ON
+                    | BIRTH_ON
+                    | ANNIV_ON
         );
     let width = px(if switch { 30 } else { 16 });
     let height = px(16);

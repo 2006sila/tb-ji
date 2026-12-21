@@ -135,6 +135,45 @@ impl Pet {
         if self.profile_job.is_some() {
             return Ok(());
         }
+        match field {
+            panel::PRESETS_OPEN => return self.preset_command(107),
+            panel::REMINDERS_OPEN => return self.edit_reminders(),
+            panel::UPDATE_CHECK => return self.check_updates(),
+            panel::ACTION_HISTORY_OPEN => return self.show_play_history(),
+            panel::INTERACTION_EVENTS_OPEN => return self.edit_interaction_events(),
+            _ => {}
+        }
+        use panel::manual;
+        if field == manual::HELP || (panel::help::INLINE..panel::help::END).contains(&field) {
+            self.panel.as_ref().unwrap().open_help(field);
+            return Ok(());
+        }
+        if (manual::FIRST..manual::END).contains(&field) {
+            match field {
+                manual::REPLAY => return self.replay_tutorial(),
+                manual::DAILY => {
+                    self.store.settings.daily_tips = value != 0;
+                    self.changed();
+                }
+                _ => self
+                    .panel
+                    .as_ref()
+                    .unwrap()
+                    .manual_command(field, &self.store.settings),
+            }
+            return Ok(());
+        }
+        if matches!(
+            field,
+            panel::ROUTINE_ENABLED | panel::STATS_ENABLED | panel::STATS_CLEAR | panel::NAME_ON
+                ..=panel::ANNIV_ON
+        ) {
+            self.companion_field(field, value != 0);
+            if matches!(field, panel::NAME_ON | panel::NAME_EDIT) {
+                self.refresh_bubble()?;
+            }
+            return Ok(());
+        }
         if field == panel::THEME {
             let studio = !self.store.settings.settings_studio;
             self.panel.as_ref().unwrap().set_theme(studio)?;
@@ -157,6 +196,7 @@ impl Pet {
             || matches!(field, panel::AUTO_PERIOD | panel::AUTO_FESTIVAL)
         {
             self.activity_field(field, value);
+            self.mastered(hints::Skill::Auto);
             return Ok(());
         }
         if (panel::AUTO_QUIET..=panel::AUTO_LIVELY).contains(&field) {
@@ -167,6 +207,9 @@ impl Pet {
             }
             self.reset_autonomy();
             self.changed();
+            if self.store.settings.autonomy_enabled {
+                self.offer_hint(hints::Skill::Auto);
+            }
             let panel = self.panel.as_ref().unwrap();
             for key in [panel::AUTO_ENABLED, panel::AUTO_INTERVAL] {
                 panel.refresh_field(&self.store.settings, self.fixed_pixels.is_none(), key);
@@ -214,10 +257,10 @@ impl Pet {
                     | panel::FONT_RESET
                     | panel::ACTION_IMPORT
         ) {
-            self.cancel_wander();
             return self.media_field(field, value);
         }
         if (panel::WANDER_ENABLED..=panel::WANDER_PAUSE).contains(&field) {
+            self.stop_walk_playback()?;
             self.wander_field(field, value);
             return Ok(());
         }
@@ -312,6 +355,9 @@ impl Pet {
             panel::MIRROR => settings.mirrored = enabled,
             panel::TURN => settings.mirror_on_move = enabled,
             panel::HIDE_GEAR => settings.settings_button_hidden = enabled,
+            panel::FULL_SCREEN_HIDE => settings.full_screen_hide = enabled,
+            panel::RESUME_GREETING => settings.resume_greeting = enabled,
+            panel::BATTERY_REACTIONS => settings.battery_reactions = enabled,
             panel::SPEECH => settings.speech_enabled = enabled,
             panel::KEEP_SPEECH => settings.speech_always_visible = enabled,
             panel::SNAP => settings.edge_snap_enabled = enabled,
@@ -353,6 +399,13 @@ impl Pet {
                 use config::ClickMode::*;
                 settings.click_mode = [Random, Press, Mixed, Off, Together][value as usize];
             }
+            panel::EMOTION_ENABLED => settings.emotion_enabled = enabled,
+            panel::EMOTION_CLICKS => settings.emotion_clicks = enabled,
+            panel::EMOTION_PET => settings.emotion_pet = enabled,
+            panel::EMOTION_ZONES => settings.emotion_zones = enabled,
+            panel::EMOTION_DRAG => settings.emotion_drag = enabled,
+            panel::EMOTION_AUTO => settings.emotion_auto = enabled,
+            panel::EMOTION_LINES => settings.emotion_lines = enabled,
             panel::IDLE_INTERVAL => settings.idle_interval_seconds = value.clamp(30, 600) as f64,
             panel::IDLE_ACTIONS => settings.idle_actions_enabled = enabled,
             panel::VIDEO_WALK => settings.video_walk = enabled,
@@ -464,11 +517,30 @@ impl Pet {
             self.floating_speech.cancel_drag();
         }
         match field {
-            panel::FOLLOW | panel::FOLLOW_INTERVAL => self.follow.next = None,
-            panel::THROUGH | panel::VIDEO_WALK => self.cancel_wander(),
-            panel::AUTO_ENABLED => self.reset_autonomy(),
+            panel::SPEECH => self.companion.reset_greetings(),
+            panel::FOLLOW => {
+                self.follow.next = None;
+                self.stop_walk_playback()?;
+            }
+            panel::FOLLOW_INTERVAL => self.follow.next = None,
+            panel::THROUGH | panel::VIDEO_WALK => self.stop_walk_playback()?,
+            panel::AUTO_INTERVAL => self.mastered(hints::Skill::Auto),
+            panel::FOCUS_SAVE_PRESET => self.mastered(hints::Skill::Focus),
+            panel::AUTO_ENABLED => {
+                self.reset_autonomy();
+                if enabled {
+                    self.offer_hint(hints::Skill::Auto);
+                }
+            }
+            panel::EMOTION_ENABLED
+            | panel::EMOTION_CLICKS
+            | panel::EMOTION_PET
+            | panel::EMOTION_ZONES
+            | panel::EMOTION_DRAG
+            | panel::EMOTION_AUTO
+            | panel::EMOTION_LINES => self.reset_emotion(),
             panel::MIRROR | panel::TURN => {
-                self.cancel_wander();
+                self.stop_walk_playback()?;
                 self.reanchor_to_edge()?;
             }
             panel::SCALE | panel::PIN => {
@@ -484,7 +556,7 @@ impl Pet {
                         self.scene.bitmap = None;
                     }
                 }
-                self.cancel_wander();
+                self.stop_walk_playback()?;
                 self.place_in_work_area()?;
                 self.record_position();
             }
@@ -515,6 +587,9 @@ impl Pet {
             } else {
                 panel.refresh_field(&self.store.settings, self.fixed_pixels.is_none(), field);
             }
+        }
+        if field == panel::FULL_SCREEN_HIDE {
+            self.refresh_fullscreen()?;
         }
         Ok(())
     }

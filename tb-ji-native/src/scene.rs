@@ -105,7 +105,8 @@ impl Bubble {
         sprite.pixels_mut().fill([0; 4]);
         font.lfHeight = -physical(13, dpi);
         font.lfQuality = ANTIALIASED_QUALITY;
-        let text_wide = window::wide(&text);
+        // Keep the original text as the action binding key, including on redraw.
+        let text_wide = window::wide(&crate::speech_lines::expand(&text, settings));
         let dx = scaled(settings.speech_text_x, dpi);
         let dy = scaled(settings.speech_text_y, dpi);
         unsafe {

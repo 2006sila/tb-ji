@@ -56,6 +56,7 @@ impl Panel {
             preview: Box::default(),
             thumbnails,
             action_busy: Cell::default(),
+            manual: RefCell::default(),
             grid_offset: Cell::default(),
             grid_search: RefCell::default(),
             gallery_offset: Cell::default(),
@@ -113,24 +114,29 @@ impl Panel {
         )?;
         panel.control(instance, "STATIC", "", FOCUS_PRESET_STATUS, SS_NOPREFIX)?;
         panel.control(instance, "STATIC", "", SYSTEM_STATUS, 0)?;
-        panel.control(
-            instance,
-            "BUTTON",
-            "登录 Windows 时启动",
-            LAUNCH_AT_LOGIN,
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        )?;
-        panel.control(
-            instance,
-            "BUTTON",
-            "静默模式",
-            QUIET,
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
-        )?;
+        for (id, title) in [
+            (LAUNCH_AT_LOGIN, "登录 Windows 时启动"),
+            (FULL_SCREEN_HIDE, "全屏时自动隐藏"),
+            (RESUME_GREETING, "系统唤醒时打招呼"),
+            (BATTERY_REACTIONS, "电源与电量互动"),
+            (QUIET, "静默模式"),
+        ] {
+            panel.control(
+                instance,
+                "BUTTON",
+                title,
+                id,
+                WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+            )?;
+        }
         for (id, title) in [
             (BACKUP_EXPORT, "备份配置"),
             (BACKUP_RESTORE, "恢复配置"),
             (DIAGNOSTICS_EXPORT, "导出诊断"),
+            (PRESETS_OPEN, "配置预设"),
+            (REMINDERS_OPEN, "自定义提醒"),
+            (UPDATE_CHECK, "检查更新"),
+            (ACTION_HISTORY_OPEN, "动作历史"),
         ] {
             panel.control(instance, "BUTTON", title, id, WS_TABSTOP)?;
         }
@@ -209,6 +215,19 @@ impl Panel {
                     | ES_WANTRETURN as u32,
             )?;
         }
+        for (id, text, limit) in [
+            (NAME_EDIT, settings.nickname.as_str(), 16usize),
+            (BIRTH_EDIT, settings.birthday.as_str(), 5usize),
+        ] {
+            let edit = panel.control(
+                instance,
+                "EDIT",
+                text,
+                id,
+                WS_TABSTOP | ES_AUTOHSCROLL as u32,
+            )?;
+            unsafe { SendMessageW(edit, EM_SETLIMITTEXT, limit, 0) };
+        }
         for status in [CUSTOM_LINES_STATUS, CLICK_LINES_STATUS] {
             panel.control(instance, "STATIC", "", status, 0)?;
         }
@@ -283,8 +302,27 @@ impl Panel {
             (AUTO_LIVELY, "活泼"),
             (THROW_PAGE, "拖拽与甩抛"),
             (THROW_BACK, "返回互动行为"),
+            (EMOTION_PAGE, "情绪互动"),
+            (EMOTION_BACK, "返回互动行为"),
+            (INTERACTION_EVENTS_OPEN, "互动事件"),
+            (STATS_CLEAR, "清空统计"),
         ] {
             panel.control(instance, "BUTTON", label, id, WS_TABSTOP)?;
+        }
+        for (id, label) in [
+            (COMPANION_ROUTINE_TITLE, "作息节律"),
+            (COMPANION_ROUTINE, ""),
+            (COMPANION_STATS_TITLE, "陪伴统计"),
+            (COMPANION_STATS, ""),
+            (
+                COMPANION_NOTE,
+                "主动问候需开启随机台词。自定义台词可用 {称呼}。生日可留空。",
+            ),
+            (COMPANION_NAME_LABEL, "你的称呼"),
+            (COMPANION_BIRTH_LABEL, "生日（MM-DD）"),
+            (COMPANION_BIRTH_ERROR, ""),
+        ] {
+            panel.control(instance, "STATIC", label, id, SS_NOPREFIX)?;
         }
         panel.control(
             instance,
@@ -292,6 +330,14 @@ impl Panel {
             "拖动角色时弹性跟随；松手后可把角色甩出去，并受重力下坠、落地反弹。\n\n\
              重力、反弹与撞击反馈只在「松手甩出角色」开启时可用。",
             THROW_NOTE,
+            SS_NOPREFIX,
+        )?;
+        panel.control(
+            instance,
+            "STATIC",
+            "连续点击、抚摸或反复拖动会影响她的心情。开启分区反馈后，点击头部、身体和脚部会有不同反应。\n\n\
+             关闭总开关会暂停情绪互动，并保留各项设置。",
+            EMOTION_NOTE,
             SS_NOPREFIX,
         )?;
         panel.control(
@@ -322,11 +368,14 @@ impl Panel {
             WS_TABSTOP | BS_OWNERDRAW as u32,
         )?;
         panel.control(instance, "BUTTON", "", THEME, WS_TABSTOP)?;
+        panel.create_manual(instance)?;
+        help::install(hwnd)?;
         panel.set_theme(settings.settings_studio)?;
         panel.refresh(settings, allow_size);
         panel.populate_focus_presets(settings, "");
         panel.set_line_count(CUSTOM_LINES, settings.custom_lines.len(), 0);
         panel.set_line_count(CLICK_LINES, settings.press_squash_lines.len(), 0);
+        pages::update_birthday_error(hwnd);
         pages::show(hwnd, pages::APPEARANCE_PAGE);
         unsafe {
             ShowWindow(hwnd, SW_SHOW);

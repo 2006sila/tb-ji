@@ -8,22 +8,37 @@ mod action_runtime;
 mod action_seam;
 mod action_ui;
 mod batch_actions;
+mod battery;
+mod battery_monitor;
+mod calendar;
+mod coach;
+mod companion;
+mod companion_runtime;
 mod config;
 mod desktop;
 mod desktop_modes;
 mod diagnostics;
+mod dialog;
+mod emotion;
+mod emotion_input;
+mod emotion_lines;
 mod file_picker;
 mod floating_speech;
 mod focus;
 mod focus_presets;
 mod follow;
 mod font;
+mod fullscreen;
+mod guide;
+mod hints;
 mod hotkeys;
 mod idle;
 mod idle_motion;
 mod idle_phase;
 mod images;
 mod instance;
+mod interaction_events;
+mod lunar;
 mod media;
 mod migration;
 mod motion;
@@ -32,6 +47,8 @@ mod peek;
 mod pet_controls;
 mod pet_render;
 mod physics;
+mod play_history;
+mod presets;
 mod press;
 mod press_motion;
 mod profile_backup;
@@ -39,13 +56,20 @@ mod profile_ui;
 mod proximity;
 mod recycle;
 mod recycle_ui;
+mod reminders;
 mod rest_clock;
+mod return_visit;
+mod routine;
 mod scene;
+mod scene_lines;
 mod seam;
 mod settings_ui;
 mod speech;
 mod speech_lines;
 mod startup;
+mod stroke;
+mod teaching;
+mod updates;
 mod video;
 mod wander;
 mod window;
@@ -508,12 +532,20 @@ struct Pet {
     greeting: Option<Instant>,
     speech_at: Option<Instant>,
     companion: speech::Companion,
+    feelings: emotion_input::Interaction,
+    teaching: teaching::Teaching,
+    stats_clock: companion::Clock,
+    stats_due: Option<Instant>,
     pub(crate) dream_at: Option<Instant>,
     last_line: Option<Cow<'static, str>>,
     bubble: Option<Bubble>,
     bubble_origin: Option<(i32, i32)>,
     floating_speech: floating_speech::FloatingSpeech,
     focus_card: focus::FocusCard,
+    reminder_state: reminders::State,
+    interaction_events: interaction_events::State,
+    focus_event_line: Option<String>,
+    update_check: updates::State,
     press: Option<press::Animation>,
     drag: Option<Drag>,
     physics: physics::State,
@@ -524,6 +556,10 @@ struct Pet {
 }
 
 impl Pet {
+    fn tool_owner(&self) -> HWND {
+        self.panel.as_ref().map_or(self.hwnd, |panel| panel.hwnd)
+    }
+
     fn prepare(&mut self, clip: Option<usize>) -> Result<()> {
         self.clear_successor();
         self.generation += 1;
@@ -556,7 +592,9 @@ impl Pet {
         self.cancel_wander();
         self.cancel_drag()?;
         self.settle_throw()?;
+        self.teaching.pause();
         self.visible = false;
+        self.update_companion(now);
         self.sync_recycle();
         self.displayed = None;
         self.dirty = true;
@@ -573,6 +611,7 @@ impl Pet {
         self.greeting = None;
         self.speech_at = None;
         self.companion = speech::Companion::default();
+        self.reset_emotion();
         self.dream_at = None;
         self.press = None;
         self.focus_card.destroy();
@@ -593,7 +632,9 @@ impl Pet {
         }
         self.visible = true;
         self.rest.next = None;
+        self.update_companion(Instant::now());
         self.companion.interact(Instant::now());
+        self.teaching.interact(Instant::now());
         self.sync_recycle();
         self.focus_prompt(Instant::now())?;
         if self.store.settings.speech_always_visible {
@@ -649,15 +690,28 @@ impl Pet {
                     return Err(error.into());
                 };
                 eprintln!("prepare {}: {error}", self.catalog.actions[clip].id);
+                let wandering = self.wander.motion_start().is_some();
                 self.action_failed(clip, &error, true);
                 self.sleep_clip_failed(clip);
+                self.cancel_wander();
+                let active_walk = self.active_walk_clip()
+                    || (wandering
+                        && self
+                            .active
+                            .as_ref()
+                            .and_then(|active| active.clip)
+                            .is_some_and(|clip| clip != self.catalog.idle));
                 if self
                     .catalog
                     .bindings
                     .drag_transition
                     .is_some_and(|[_, end]| end == clip)
+                    || active_walk
                     || self.active.as_ref().is_none_or(|active| active.ended)
                 {
+                    if active_walk {
+                        self.clear_action_request();
+                    }
                     self.active = None;
                     return self.prepare((clip != self.catalog.idle).then_some(self.catalog.idle));
                 }
@@ -810,6 +864,7 @@ impl Pet {
                             } else {
                                 self.set_media_status(format!("头像播放失败：{error}"));
                             }
+                            self.cancel_wander();
                             self.active = None;
                             self.media.avatar_showing = false;
                             if self.pending.is_none() && self.media.avatar_load.is_none() {
@@ -826,7 +881,10 @@ impl Pet {
     }
 
     fn advance(&mut self, now: Instant) -> Result<()> {
+        self.sync_environment(now)?;
         self.focus_tick(now)?;
+        self.resume_feedback(now)?;
+        self.teaching_tick(now)?;
         if let Some(panel) = &self.panel {
             panel.refresh_focus(&self.store.settings);
         }
@@ -837,7 +895,7 @@ impl Pet {
             } else {
                 Priority::Ambient
             };
-            self.say("TB 姬已上线。", now, priority)?;
+            self.startup_line(now, priority)?;
         }
         if !self.store.settings.speech_always_visible
             && !self.floating_speech.dragging()
@@ -855,8 +913,13 @@ impl Pet {
         self.physics_tick(now)?;
         self.idle_tick(now);
         self.action_tick(now)?;
+        self.reminder_tick(now)?;
         self.speech_tick(now)?;
+        let peeking = self.desktop.peek.is_hidden();
         self.desktop_tick(now);
+        if peeking && !self.desktop.peek.is_hidden() {
+            self.mastered(hints::Skill::Edge);
+        }
         self.wander_tick(now)?;
         self.sync_motion_action()?;
         self.follow_tick(now)?;
@@ -908,9 +971,55 @@ impl Pet {
         self.mirrored() && !clip.is_some_and(|index| self.catalog.actions[index].options.no_mirror)
     }
 
+    fn active_walk_clip(&self) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|active| active.clip)
+            .is_some_and(|clip| self.is_walk_clip(clip))
+    }
+
+    /// Cancels a planned or playing wander and drops active or pending walk
+    /// frames so they cannot keep playing over the replacement clip.
+    fn stop_walk_playback(&mut self) -> Result<()> {
+        let wandering = self.wander.motion_start().is_some();
+        self.cancel_wander();
+        let active_walk = self.active_walk_clip()
+            || (wandering
+                && self
+                    .active
+                    .as_ref()
+                    .and_then(|active| active.clip)
+                    .is_some_and(|clip| clip != self.catalog.idle));
+        let pending_walk = self.pending.and_then(|(_, clip)| clip).is_some_and(|clip| {
+            self.is_walk_clip(clip) || (wandering && clip != self.catalog.idle)
+        });
+        let queued_walk = self.queued.is_some_and(|clip| {
+            self.is_walk_clip(clip) || (wandering && clip != self.catalog.idle)
+        });
+        if !active_walk && !pending_walk && !queued_walk {
+            return Ok(());
+        }
+        self.clear_action_request();
+        if active_walk {
+            self.active = None;
+        }
+        if self.can_play_action() {
+            self.select(self.catalog.idle)?;
+        }
+        Ok(())
+    }
+
     fn changed(&mut self) {
         self.store.dirty = true;
         self.save_at = Some(Instant::now() + Duration::from_millis(350));
+    }
+
+    fn save_with_companion_time(&mut self) -> Result<()> {
+        if self.store.settings.stats_enabled && self.visible {
+            self.update_companion(Instant::now());
+            self.store.dirty = true;
+        }
+        self.save()
     }
 
     fn save(&mut self) -> Result<()> {
@@ -985,9 +1094,15 @@ impl Pet {
             .and_then(Active::deadline);
         let events = [
             frame,
+            self.modes.check_at,
             self.greeting,
+            self.teaching.due,
+            self.stats_due,
             self.speech_at,
             self.companion.next_sample,
+            self.reminder_state.next(),
+            self.companion.next_visit,
+            self.companion.next_occasion,
             self.dream_at,
             self.bubble
                 .as_ref()
@@ -1058,6 +1173,7 @@ impl Pet {
             }
             self.interrupt_ambient()?;
             if first_move {
+                self.interrupt_reaction()?;
                 // Button-up can arrive before the next animation tick.
                 self.sync_motion_action()?;
             }
@@ -1069,7 +1185,7 @@ impl Pet {
 
     fn display_changed(&mut self) -> Result<()> {
         self.reset_desktop_effects(Instant::now());
-        self.cancel_wander();
+        self.stop_walk_playback()?;
         self.rest.next = None;
         self.dpi = window_dpi(self.hwnd)?;
         self.work_area = window::work_area(self.foot)?;
@@ -1101,41 +1217,29 @@ impl Pet {
         self.wake_idle(now);
         if drag.moved || drag.caught {
             self.companion.interact(now);
+            self.teaching.interact(now);
+            if drag.moved {
+                self.tutorial_step(3);
+                self.offer_hint(hints::Skill::Drag);
+            }
+            let annoyed = drag.moved && self.note_drag(now)?;
             if drag.moved
                 && self.store.settings.drag_throw
                 && self
                     .physics
                     .launch(&drag.samples, now, self.foot, self.dpi, drag.origin_edge)
             {
+                self.mastered(hints::Skill::Drag);
                 return Ok(());
             }
             self.finish_drag(drag.origin_edge)?;
-            if drag.moved {
+            if drag.moved && !annoyed {
                 self.say("新位置收到。", now, Priority::Drag)?;
             }
         } else {
-            self.click_feedback(now)?;
+            self.click_feedback(now, drag.cursor_start)?;
         }
         Ok(())
-    }
-
-    fn click_feedback(&mut self, now: Instant) -> Result<()> {
-        self.companion.interact(now);
-        let previous = self
-            .bubble
-            .as_ref()
-            .filter(|bubble| bubble.priority == Priority::Click && now < bubble.timer)
-            .map(|bubble| bubble.text.as_ref());
-        let line = speech_lines::click_reply(
-            &self.store.settings.press_squash_lines,
-            previous,
-            sample().0,
-        );
-        let spoken = self.can_say(now, Priority::Click).then_some(line.as_ref());
-        if !self.play_click_action(spoken)? && !self.sleep_video_on_screen() {
-            self.start_press(now);
-        }
-        self.say(line, now, Priority::Click)
     }
 
     fn finish_drag(&mut self, origin_edge: work_edge::Edge) -> Result<()> {
@@ -1160,6 +1264,10 @@ impl Pet {
         self.store.settings.bottom_pinned = false;
         self.store.settings.landed_edge = edge;
         self.record_position();
+        if edge.is_some() || work_edge::Edge::flush(self.body(clip, None), self.work_area).is_some()
+        {
+            self.offer_hint(hints::Skill::Edge);
+        }
         self.changed();
         if let Some(panel) = &self.panel {
             panel.refresh(&self.store.settings, self.fixed_pixels.is_none());
@@ -1185,7 +1293,8 @@ impl Pet {
 
     fn command(&mut self, id: u32) -> Result<()> {
         match id {
-            window::TOGGLE if self.visible => self.stop()?,
+            100..=107 if self.profile_job.is_none() => self.preset_command(id)?,
+            window::TOGGLE if self.visible => self.hide_manually()?,
             window::TOGGLE => self.reveal()?,
             window::QUIET => self.toggle_quiet()?,
             window::RECOVER => self.recover_pet()?,
@@ -1207,10 +1316,11 @@ impl Pet {
             window::PIN => {
                 self.set_field(panel::PIN, isize::from(!self.store.settings.bottom_pinned))?
             }
-            window::WANDER => self.wander_field(
-                panel::WANDER_ENABLED,
-                isize::from(!self.store.settings.wander_enabled),
-            ),
+            window::WANDER => {
+                let value = isize::from(!self.store.settings.wander_enabled);
+                self.stop_walk_playback()?;
+                self.wander_field(panel::WANDER_ENABLED, value);
+            }
             window::FOLLOW => self.set_field(
                 panel::FOLLOW,
                 isize::from(!self.store.settings.follow_mouse),
@@ -1277,7 +1387,7 @@ impl Pet {
             self.reset_desktop_effects(Instant::now());
             self.redraw(Instant::now())?;
         }
-        self.cancel_wander();
+        self.stop_walk_playback()?;
         self.focus_tick(Instant::now())?;
         let actions_enabled = self.can_play_action();
         let listed = self
@@ -1332,7 +1442,11 @@ impl Pet {
         // round ends would deliver only the expiry and skip that reminder.
         let focus_deadline = self.focus_wait(false).map(|wait| now + wait);
         let recycle_deadline = self.recycle.next().filter(|_| self.recycle.pending());
-        let menu_deadline = focus_deadline.into_iter().chain(recycle_deadline).min();
+        let menu_deadline = focus_deadline
+            .into_iter()
+            .chain(recycle_deadline)
+            .chain(self.reminder_state.next())
+            .min();
         let id = window::menu(
             self.hwnd,
             anchor,
@@ -1341,6 +1455,7 @@ impl Pet {
             toggles,
             (common.iter().copied().map(choice), grouped),
             &focus,
+            self.profile_job.is_none().then_some(&settings.modes),
             menu_deadline,
         )?;
         self.command(id)
@@ -1378,10 +1493,12 @@ impl Pet {
             action_ui::PACK_READY => self.receive_action_pack(),
             file_picker::READY => self.receive_file_picker()?,
             // Wake the loop. Only the drain point below may commit a restore.
-            profile_ui::READY => (),
+            profile_ui::READY | updates::READY => (),
             focus::CARD_ACTION if self.focus_card_detached() => {
                 self.focus_command(message.wParam as u32)?;
             }
+            coach::NEXT => self.advance_tutorial(false),
+            coach::SKIP => self.advance_tutorial(true),
             window::SHOW_PET => self.reveal()?,
             recycle::CANCEL_REQUESTED => self.recycle_confirm(false)?,
             WM_HOTKEY if recycle::is_cancel_shortcut(message.wParam) => {
@@ -1389,6 +1506,7 @@ impl Pet {
             }
             WM_HOTKEY => self.handle_hotkey(message.wParam)?,
             window::DISPLAY_CHANGED => self.display_changed()?,
+            window::POWER_CHANGED => self.power_changed(message.wParam as u32)?,
             window::TRAY_RESTORE => {
                 if let Err(error) = self.tray.restore() {
                     eprintln!("恢复托盘图标失败：{error}");
@@ -1451,7 +1569,11 @@ impl Pet {
                     requested
                 };
                 let action_page_changed = panel.select_page(target)?;
+                panel.refresh_manual(&self.store.settings);
                 panel.refresh_focus(&self.store.settings);
+                if target == panel::COMPANION_PAGE {
+                    self.update_companion(Instant::now());
+                }
                 if action_page_changed {
                     self.action_field(panel::ACTION_PAGE)?;
                     self.panel.as_ref().unwrap().update_save_hint(&self.catalog);
@@ -1467,6 +1589,15 @@ impl Pet {
                 }
                 if target == panel::grid::PAGE {
                     self.panel.as_ref().unwrap().focus_column(requested);
+                }
+                self.panel
+                    .as_ref()
+                    .unwrap()
+                    .finish_search_navigation(target);
+                match target {
+                    panel::manual::SEARCH => self.mastered(hints::Skill::Search),
+                    panel::manual::PAGE => self.offer_hint(hints::Skill::Search),
+                    _ => {}
                 }
                 self.dirty = true;
             }
@@ -1486,6 +1617,7 @@ impl Pet {
                 self.show_menu(Some(window::tray_anchor(message.lParam)))?
             }
             WM_RBUTTONUP => {
+                self.tutorial_step(4);
                 if !self.rest.sleeping() {
                     self.wake_idle(Instant::now());
                 }
@@ -1514,6 +1646,8 @@ impl Pet {
                 self.recycle_confirm(false)?;
             }
             WM_LBUTTONDOWN if self.drag.is_none() => {
+                self.feelings.stroke.clear();
+                self.feelings.pending_drag = None;
                 self.controls.hover_armed = false;
                 if self.desktop.peek.is_hidden() {
                     let now = Instant::now();
@@ -1540,7 +1674,7 @@ impl Pet {
                     let hit = reaction.raster_about(body, press.map(|_| self.foot)).bounds;
                     if scene::contains(hit, cursor) {
                         self.wake_idle(now);
-                        self.cancel_wander();
+                        self.stop_walk_playback()?;
                         self.reset_desktop_effects(now);
                         self.press = None;
                         self.dirty = true;
@@ -1586,6 +1720,8 @@ impl Pet {
                 }
                 if self.drag.is_some() {
                     self.move_drag(self.mouse_point(message.lParam)?)?;
+                } else if self.store.settings.emotion_enabled && self.store.settings.emotion_pet {
+                    self.stroke_move(message.lParam)?;
                 }
             }
             WM_MOUSEHOVER => {
@@ -1597,6 +1733,7 @@ impl Pet {
                 }
             }
             WM_MOUSELEAVE => {
+                self.feelings.stroke.clear();
                 self.controls.hover_armed = false;
                 self.dirty |= std::mem::take(&mut self.controls.hovered);
             }
@@ -1612,7 +1749,7 @@ impl Pet {
                     return Ok(());
                 }
                 if self.store.settings.follow_mouse && !self.focus_pending() {
-                    self.click_feedback(Instant::now())?;
+                    self.click_feedback(Instant::now(), self.mouse_point(message.lParam)?)?;
                 } else {
                     self.release(self.mouse_point(message.lParam)?)?;
                 }
@@ -1634,8 +1771,11 @@ impl Pet {
             self.load_background(path, false)?;
         }
         self.restore_font();
-        self.show()?;
-        if self.greeting.is_none() {
+        self.teaching.interact(Instant::now());
+        let _battery_monitor = battery_monitor::subscribe(self.hwnd);
+        self.modes.sample_battery();
+        self.refresh_fullscreen()?;
+        if self.visible && self.greeting.is_none() {
             self.greeting = Some(Instant::now() + Duration::from_millis(800));
         }
         loop {
@@ -1652,7 +1792,7 @@ impl Pet {
                     self.cancel_wander();
                     self.settle_throw()?;
                     self.record_panel_bounds()?;
-                    return self.save();
+                    return self.save_with_companion_time();
                 }
                 if message.hwnd == self.hwnd {
                     self.event(&message)?;
@@ -1693,6 +1833,8 @@ impl Pet {
             if self.profile_restored {
                 return Ok(());
             }
+            // A nested Win32 dialog can consume the worker's wake-up message.
+            self.update_ready()?;
             self.leave_action_preview();
             let now = Instant::now();
             if self.save_at.is_some_and(|due| now >= due) {
@@ -1702,6 +1844,9 @@ impl Pet {
                 }
             }
             self.advance(now)?;
+            if self.stats_due.is_some_and(|due| now >= due) {
+                self.update_companion(now);
+            }
             if !self.dirty
                 && (speech_moved
                     || self
@@ -1913,12 +2058,20 @@ fn run(options: Options, started: Instant, startup_stage: &mut Option<Code>) -> 
         greeting: None,
         speech_at: None,
         companion: speech::Companion::default(),
+        feelings: Default::default(),
+        teaching: Default::default(),
+        stats_clock: Default::default(),
+        stats_due: None,
         dream_at: None,
         last_line: None,
         bubble: None,
         bubble_origin: None,
         floating_speech: floating_speech::FloatingSpeech::default(),
         focus_card: focus::FocusCard::default(),
+        reminder_state: Default::default(),
+        interaction_events: Default::default(),
+        focus_event_line: None,
+        update_check: Default::default(),
         press: None,
         drag: None,
         physics: physics::State::default(),

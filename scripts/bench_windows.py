@@ -16,6 +16,12 @@ from bench_panel import measure_panel, user, window
 from package_windows import digest
 from smoke_windows import require_trial_closed, wait_for
 
+# Built-in walk segments are internal playback resources, not library rows.
+INTERNAL_ACTION_IDS = frozenset({
+    'walk_right_in', 'walk_right_loop', 'walk_right_out',
+    'walk_left_in', 'walk_left_loop', 'walk_left_out',
+})
+
 
 def make_profile(root, motion, count, builtins):
     profile = root / f'bench-{count}.json'
@@ -116,7 +122,10 @@ def main():
     exe = args.executable.resolve(strict=True)
     assets = exe.parent / 'assets' / 'motion'
     manifest = json.loads((assets / 'actions.json').read_text(encoding='utf-8'))
-    builtins = len(manifest['actions']) - 1  # The library excludes the idle clip.
+    builtins = sum(
+        1 for action in manifest['actions']
+        if action['id'] != manifest['idle'] and action['id'] not in INTERNAL_ACTION_IDS
+    )
     counts = args.counts or ([builtins] if args.soak_seconds else [builtins, 50, 100, 200, 300, 500, 1000])
     if args.rounds < 1 or min(counts) < builtins or args.soak_seconds < 0 or args.interval < 15:
         parser.error(f'Use positive rounds, counts >= {builtins}, soak >= 0 and interval >= 15')

@@ -184,6 +184,8 @@ impl PreparedRestore {
             }
             rewrite_ids(&mut settings.action_library.favorites, &renames);
             rewrite_ids(&mut settings.action_library.recent, &renames);
+            settings.play_history.rewrite_actions(&renames);
+            settings.interaction_rules.rewrite_actions(&renames);
             for actions in [
                 &mut settings.event_actions,
                 &mut settings.ambient_actions,
@@ -1732,7 +1734,16 @@ mod tests {
     #[test]
     fn profile_round_trip_restores_settings_assets_and_actions() {
         let temp = Temp::new("round-trip");
-        let (store, _) = profile(&temp, "source");
+        let (mut store, _) = profile(&temp, "source");
+        store.settings.reminders.custom_enabled = true;
+        store.settings.reminders.custom_text = "带伞".into();
+        store.settings.reminders.custom_time = "17:35".into();
+        store.settings.reminders.paused = true;
+        store.settings.play_history.record(
+            "imported:Dance",
+            crate::play_history::Reason::Click,
+            100,
+        );
         let backup = temp.0.join("backup.tbjprofile");
         let exported = export(
             &backup,
@@ -1774,6 +1785,13 @@ mod tests {
             ["你好".to_string(), "在吗".to_string()]
         );
         assert_eq!(restored.press_squash_lines, ["别戳".to_string()]);
+        assert!(restored.reminders.custom_enabled && restored.reminders.paused);
+        assert_eq!(restored.reminders.custom_text, "带伞");
+        assert_eq!(restored.reminders.custom_time, "17:35");
+        assert_eq!(
+            serde_json::to_value(&restored.play_history).unwrap(),
+            serde_json::to_value(&store.settings.play_history).unwrap()
+        );
         assert_eq!(restored.speech_background, "#123456");
         assert_eq!(restored.speech_text_color, "#abcdef");
         assert!(restored.settings_studio);

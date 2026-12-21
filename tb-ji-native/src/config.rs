@@ -174,6 +174,8 @@ pub struct Settings {
     /// [`Self::speech_enabled`].
     pub dream_talk: bool,
     pub break_nudge: bool,
+    pub(super) modes: crate::presets::Modes,
+    pub(super) reminders: crate::reminders::Settings,
     pub auto_pairs: bool,
     pub custom_lines: Vec<String>,
     pub press_squash_lines: Vec<String>,
@@ -195,6 +197,13 @@ pub struct Settings {
     pub video_walk: bool,
     #[serde(alias = "clickActionsEnabled")]
     pub click_mode: ClickMode,
+    pub emotion_enabled: bool,
+    pub emotion_clicks: bool,
+    pub emotion_pet: bool,
+    pub emotion_zones: bool,
+    pub emotion_drag: bool,
+    pub emotion_auto: bool,
+    pub emotion_lines: bool,
     /// Action bindings shared by every trigger surface: the key is an event
     /// name or a full custom line and the value is an action ID (`wave` or
     /// `imported:<stem>`). Missing keys mean "no action".
@@ -239,10 +248,34 @@ pub struct Settings {
     pub(super) settings_studio: bool,
     pub settings_button_hidden: bool,
     pub launch_at_login: bool,
+    pub full_screen_hide: bool,
+    pub resume_greeting: bool,
+    pub battery_reactions: bool,
+    pub nickname: String,
+    pub nickname_enabled: bool,
+    pub richer_lines: bool,
+    pub return_greeting: bool,
+    pub holiday_greetings: bool,
+    pub birthday_enabled: bool,
+    pub anniversary_enabled: bool,
+    pub birthday: String,
+    pub first_met: u32,
+    pub greeted_day: u32,
+    pub milestones: u8,
+    pub routine_enabled: bool,
+    pub stats_enabled: bool,
+    pub companion: crate::companion::Stats,
+    pub daily_tips: bool,
+    pub learned_tips: u32,
+    pub last_tip_day: u32,
+    pub tutorial_pending: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) builtin_actions: BTreeMap<String, crate::motion::ActionOptions>,
     #[serde(skip_serializing_if = "crate::action_library::LibraryMemory::is_empty")]
     pub action_library: crate::action_library::LibraryMemory,
+    #[serde(skip_serializing_if = "crate::play_history::Memory::is_empty")]
+    pub(super) play_history: crate::play_history::Memory,
+    pub(super) interaction_rules: crate::interaction_events::Rules,
     #[serde(flatten)]
     pub other: BTreeMap<String, Value>,
 }
@@ -301,6 +334,8 @@ impl Default for Settings {
             speech_interval_minutes: 8.,
             dream_talk: false,
             break_nudge: false,
+            modes: Default::default(),
+            reminders: Default::default(),
             auto_pairs: false,
             custom_lines: Vec::new(),
             press_squash_lines: Vec::new(),
@@ -321,6 +356,13 @@ impl Default for Settings {
             category_weights: [40, 20, 10, 20, 5, 5],
             video_walk: false,
             click_mode: ClickMode::default(),
+            emotion_enabled: true,
+            emotion_clicks: true,
+            emotion_pet: true,
+            emotion_zones: true,
+            emotion_drag: true,
+            emotion_auto: true,
+            emotion_lines: true,
             event_actions: BTreeMap::new(),
             ambient_actions: BTreeMap::new(),
             click_actions: BTreeMap::new(),
@@ -351,8 +393,31 @@ impl Default for Settings {
             settings_studio: false,
             settings_button_hidden: false,
             launch_at_login: false,
+            full_screen_hide: true,
+            resume_greeting: true,
+            battery_reactions: true,
+            nickname: String::new(),
+            nickname_enabled: false,
+            richer_lines: false,
+            return_greeting: false,
+            holiday_greetings: false,
+            birthday_enabled: false,
+            anniversary_enabled: false,
+            birthday: String::new(),
+            first_met: 0,
+            greeted_day: 0,
+            milestones: 0,
+            routine_enabled: false,
+            stats_enabled: false,
+            companion: Default::default(),
+            daily_tips: true,
+            learned_tips: 0,
+            last_tip_day: 0,
+            tutorial_pending: false,
             builtin_actions: BTreeMap::new(),
             action_library: crate::action_library::LibraryMemory::default(),
+            play_history: Default::default(),
+            interaction_rules: Default::default(),
             other: BTreeMap::new(),
         }
     }
@@ -405,6 +470,14 @@ impl Settings {
                 *color = fallback.into();
             }
         }
+        if !crate::calendar::valid_birthday(&settings.birthday) {
+            return Err("生日请填写有效的 MM-DD 或留空".into());
+        }
+        if settings.nickname.encode_utf16().count() > 16
+            || settings.nickname.chars().any(char::is_control)
+        {
+            return Err("称呼需为单行，最多 16 个 UTF-16 单元".into());
+        }
         crate::speech_lines::clean(&mut settings.custom_lines);
         crate::speech_lines::clean(&mut settings.press_squash_lines);
         settings.focus_duration_minutes = settings.focus_duration_minutes.clamp(5., 180.);
@@ -449,6 +522,7 @@ impl Settings {
         settings.other.retain(|key, _| !key.starts_with("toolkit"));
         settings.other.remove("lowPower");
         settings.action_library.sanitize();
+        settings.play_history.sanitize();
         Ok(settings)
     }
 }
@@ -622,7 +696,10 @@ impl Store {
                                 Settings::read(&source)
                                     .map_err(|error| format!("{}: {error}", source.display()))?
                             }
-                            None => Settings::default(),
+                            None => Settings {
+                                tutorial_pending: true,
+                                ..Settings::default()
+                            },
                         }
                     }
                     Err(backup_error) => {
@@ -838,6 +915,128 @@ mod tests {
     }
 
     #[test]
+    fn older_settings_default_system_behavior_options_to_enabled() {
+        let temp = Temp::new("older-system-options");
+        let path = temp.settings();
+        write(&path, &json!({"scale": 0.9}));
+
+        let mut store = store(&path).unwrap();
+        assert!(store.settings.full_screen_hide);
+        assert!(store.settings.resume_greeting);
+        assert!(store.settings.battery_reactions);
+
+        for (hide, greet) in [(false, true), (true, false)] {
+            store.settings.full_screen_hide = hide;
+            store.settings.resume_greeting = greet;
+            store.dirty = true;
+            store.save().unwrap();
+
+            let saved = Settings::read(&path).unwrap();
+            assert_eq!(saved.full_screen_hide, hide);
+            assert_eq!(saved.resume_greeting, greet);
+        }
+    }
+
+    #[test]
+    fn first_open_marks_tutorial_pending_without_saving_until_dirty() {
+        let temp = Temp::new("first-open-tutorial");
+        let path = temp.settings();
+        let mut first = store(&path).unwrap();
+        assert!(first.settings.tutorial_pending);
+        assert!(first.settings.daily_tips);
+        assert_eq!(first.settings.learned_tips, 0);
+        assert_eq!(first.settings.last_tip_day, 0);
+        assert!(!first.dirty);
+        assert!(!path.exists());
+        assert!(!first.backup_path().exists());
+
+        first.dirty = true;
+        first.save().unwrap();
+        drop(first);
+
+        let mut reopened = store(&path).unwrap();
+        assert!(reopened.settings.tutorial_pending);
+        reopened.settings.tutorial_pending = false;
+        reopened.settings.daily_tips = false;
+        reopened.settings.learned_tips = 5;
+        reopened.settings.last_tip_day = 20_800;
+        reopened.dirty = true;
+        reopened.save().unwrap();
+        drop(reopened);
+
+        let saved = store(&path).unwrap().settings;
+        assert!(!saved.tutorial_pending);
+        assert!(!saved.daily_tips);
+        assert_eq!(saved.learned_tips, 5);
+        assert_eq!(saved.last_tip_day, 20_800);
+    }
+
+    #[test]
+    fn old_primary_without_tutorial_fields_is_not_rewritten() {
+        let temp = Temp::new("old-primary-tutorial");
+        let path = temp.settings();
+        let original = br#"{"scale":0.9}"#;
+        fs::write(&path, original).unwrap();
+
+        let old = store(&path).unwrap();
+        assert!(!old.settings.tutorial_pending);
+        assert!(old.settings.daily_tips);
+        assert_eq!(old.settings.learned_tips, 0);
+        assert_eq!(old.settings.last_tip_day, 0);
+        assert_eq!(fs::read(&path).unwrap().as_slice(), original);
+        assert!(!old.backup_path().exists());
+    }
+
+    #[test]
+    fn old_backup_without_tutorial_fields_does_not_schedule_tutorial() {
+        let temp = Temp::new("old-backup-tutorial");
+        let path = temp.settings();
+        let backup = sibling(&path, ".bak");
+        write(&backup, &json!({"scale": 0.9}));
+
+        let recovered = store(&path).unwrap();
+        assert_eq!(recovered.recovered_from.as_deref(), Some(backup.as_path()));
+        assert!(!recovered.settings.tutorial_pending);
+        assert!(!Settings::read(&path).unwrap().tutorial_pending);
+    }
+
+    #[test]
+    fn import_without_tutorial_fields_does_not_schedule_tutorial() {
+        let temp = Temp::new("import-tutorial");
+        let path = temp.settings();
+        let source = temp.0.join("legacy.json");
+        write(&source, &json!({"scale": 0.9}));
+
+        let imported = Store::open(path.clone(), Some(source)).unwrap();
+        assert!(!imported.settings.tutorial_pending);
+        let saved = Settings::read(&path).unwrap();
+        assert!(!saved.tutorial_pending);
+        assert_eq!(saved.scale, 0.9);
+    }
+
+    #[test]
+    fn battery_reactions_round_trip_independently_of_other_system_options() {
+        let temp = Temp::new("battery-reactions");
+        let path = temp.settings();
+        write(
+            &path,
+            &json!({"fullScreenHide": false, "resumeGreeting": true}),
+        );
+
+        let mut store = store(&path).unwrap();
+        for enabled in [false, true] {
+            store.settings.battery_reactions = enabled;
+            store.dirty = true;
+            store.save().unwrap();
+
+            let saved = Settings::read(&path).unwrap();
+            assert_eq!(saved.battery_reactions, enabled);
+            assert!(!saved.full_screen_hide);
+            assert!(saved.resume_greeting);
+        }
+    }
+
+    #[test]
     fn keeps_valid_modes_and_asset_paths() {
         let temp = Temp::new("valid");
         let path = temp.settings();
@@ -1011,6 +1210,50 @@ mod tests {
         assert!(!defaults.speech_position_locked);
         assert_eq!(defaults.speech_x, 8);
         assert_eq!(defaults.speech_y, 80);
+    }
+
+    #[test]
+    fn defaults_and_persists_emotion_switches() {
+        type Switch = (&'static str, fn(&mut Settings) -> &mut bool);
+        let switches: [Switch; 7] = [
+            ("emotionEnabled", |s| &mut s.emotion_enabled),
+            ("emotionClicks", |s| &mut s.emotion_clicks),
+            ("emotionPet", |s| &mut s.emotion_pet),
+            ("emotionZones", |s| &mut s.emotion_zones),
+            ("emotionDrag", |s| &mut s.emotion_drag),
+            ("emotionAuto", |s| &mut s.emotion_auto),
+            ("emotionLines", |s| &mut s.emotion_lines),
+        ];
+        let temp = Temp::new("emotion");
+        let path = temp.settings();
+        write(&path, &json!({"speechEnabled": false}));
+        let mut first = store(&path).unwrap();
+        assert!(!first.settings.speech_enabled);
+        for (key, switch) in switches {
+            assert!(
+                *switch(&mut first.settings),
+                "missing {key} must default on"
+            );
+        }
+
+        for (disabled, switch) in switches {
+            *switch(&mut first.settings) = false;
+            first.dirty = true;
+            first.save().unwrap();
+
+            let saved: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            let mut reopened = store(&path).unwrap();
+            for (key, read_switch) in switches {
+                let enabled = key != disabled;
+                assert_eq!(saved[key], json!(enabled), "saved {key}");
+                assert_eq!(
+                    *read_switch(&mut reopened.settings),
+                    enabled,
+                    "reopened {key}"
+                );
+            }
+            *switch(&mut first.settings) = true;
+        }
     }
 
     #[test]
@@ -1258,6 +1501,38 @@ mod tests {
         assert!(stretch.get("autonomous").is_none(), "{stretch}");
         assert!(stretch.get("cooldown_seconds").is_none(), "{stretch}");
         assert_eq!(stretch["speed_percent"], 150);
+    }
+
+    #[test]
+    fn upgrading_an_active_profile_preserves_autonomy_and_paused_statistics() {
+        let temp = Temp::new("companion-upgrade");
+        let path = temp.settings();
+        write(
+            &path,
+            &json!({
+                "autonomyEnabled": true,
+                "autonomyIntervalSeconds": 95,
+                "categoryWeights": [0, 3, 5, 0, 99, 1],
+                "learnedTips": 63
+            }),
+        );
+        let mut profile = store(&path).unwrap();
+        let s = &mut profile.settings;
+        assert!(!s.routine_enabled && !s.stats_enabled);
+        s.routine_enabled = true;
+        s.companion.record(
+            crate::companion::Interaction::Pet,
+            crate::action_runtime::local_time(),
+        );
+        profile.dirty = true;
+        profile.save().unwrap();
+        let saved = store(&path).unwrap().settings;
+        assert!(saved.autonomy_enabled && saved.routine_enabled && !saved.stats_enabled);
+        assert_eq!(saved.autonomy_interval_seconds, 95);
+        assert_eq!(saved.category_weights, [0, 3, 5, 0, 99, 1]);
+        assert_eq!(saved.learned_tips, 63);
+        assert_eq!(saved.companion, profile.settings.companion);
+        assert_ne!(saved.companion, crate::companion::Stats::default());
     }
 
     #[test]

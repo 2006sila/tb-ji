@@ -3,6 +3,9 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use windows_sys::Win32::Foundation::{POINT, RECT};
 
+#[path = "gait.rs"]
+mod gait;
+
 use crate::{config::Settings, panel, sample, Pet, Result};
 
 pub(super) const MODES: [(&str, &str); 7] = [
@@ -167,6 +170,13 @@ impl State {
             .as_ref()
             .and_then(|leg| (leg.from.x != leg.to.x || leg.from.y != leg.to.y).then_some(leg.start))
     }
+
+    fn gait(&self) -> Option<GaitWalk> {
+        match self.walk.map(|walk| walk.kind) {
+            Some(WalkKind::Gait(gait)) => Some(gait),
+            _ => None,
+        }
+    }
 }
 
 struct Leg {
@@ -176,18 +186,94 @@ struct Leg {
 }
 
 #[derive(Clone, Copy)]
+enum WalkKind {
+    Legacy { clip: usize },
+    Gait(GaitWalk),
+}
+
+#[derive(Clone, Copy)]
+struct GaitWalk {
+    dir: i32,
+    clips: [usize; 3],
+    phase: gait::Phase,
+    cycles: u32,
+    cycle: u32,
+    /// Window scale from canvas pixels to on-screen pixels for this leg.
+    factor: f64,
+    from: POINT,
+    started: bool,
+    wait_since: Instant,
+}
+
+impl GaitWalk {
+    fn clip(&self) -> usize {
+        self.clips[self.phase.index()]
+    }
+
+    fn owns(&self, clip: usize) -> bool {
+        clip == self.clip()
+    }
+
+    fn next_clip(&self, idle: usize) -> usize {
+        match self.phase {
+            gait::Phase::In if self.cycles == 0 => self.clips[2],
+            gait::Phase::In => self.clips[1],
+            gait::Phase::Loop if self.cycle + 1 < self.cycles => self.clips[1],
+            gait::Phase::Loop => self.clips[2],
+            gait::Phase::Out => idle,
+        }
+    }
+
+    /// Moves to the following phase clip. Returns `false` when the exit clip
+    /// finished and the leg is over.
+    fn advance(&mut self, now: Instant) -> bool {
+        match self.phase {
+            gait::Phase::In if self.cycles == 0 => self.phase = gait::Phase::Out,
+            gait::Phase::In => {
+                self.phase = gait::Phase::Loop;
+                self.cycle = 0;
+            }
+            gait::Phase::Loop if self.cycle + 1 < self.cycles => self.cycle += 1,
+            gait::Phase::Loop => self.phase = gait::Phase::Out,
+            gait::Phase::Out => return false,
+        }
+        self.started = false;
+        self.wait_since = now;
+        true
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Walk {
-    clip: usize,
+    kind: WalkKind,
     start: Instant,
     from: POINT,
     to: POINT,
     started: bool,
 }
 
+impl Walk {
+    fn current_clip(&self) -> usize {
+        match self.kind {
+            WalkKind::Legacy { clip } => clip,
+            WalkKind::Gait(gait) => gait.clip(),
+        }
+    }
+
+    fn legacy_clip(&self) -> Option<usize> {
+        match self.kind {
+            WalkKind::Legacy { clip } => Some(clip),
+            WalkKind::Gait(_) => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Run {
     profile: Profile,
     end: Option<Instant>,
+    /// Direction of the latest leg, used to alternate sides in a continuous run.
+    last_dir: Option<i32>,
 }
 
 impl Run {
@@ -253,6 +339,78 @@ impl Pet {
             .filter(|&clip| self.catalog.actions[clip].enabled())
     }
 
+    /// Clip the coordinated video walk wants on screen right now. During the
+    /// three-phase gait this is the current phase clip even while the next one
+    /// is being prepared, so the held clip and the hand-off target stay in sync.
+    pub(super) fn desired_wander_clip(&self) -> Option<usize> {
+        if let Some(walk) = self.wander.walk {
+            if matches!(walk.kind, WalkKind::Gait(_)) {
+                return Some(walk.current_clip());
+            }
+        }
+        self.wander_clip()
+    }
+
+    pub(super) fn gait_active(&self) -> bool {
+        self.wander.gait().is_some()
+    }
+
+    fn clip_in_flight(&self, clip: usize) -> bool {
+        self.displayed
+            .as_ref()
+            .is_some_and(|(shown, _)| *shown == Some(clip))
+            || self
+                .pending
+                .is_some_and(|(_, pending)| pending == Some(clip))
+            || self.queued == Some(clip)
+            || self
+                .active
+                .as_ref()
+                .is_some_and(|active| active.clip == Some(clip))
+    }
+
+    /// Whether `clip` is one of the six internal bundled walk segments.
+    pub(super) fn is_builtin_walk_clip(&self, clip: usize) -> bool {
+        self.catalog
+            .actions
+            .get(clip)
+            .is_some_and(|action| action.internal())
+    }
+
+    /// Whether `clip` is a video-walk clip that the wander state machine owns.
+    /// A manually played `march` is deliberately not a walk unless the video
+    /// walk itself holds it; the six internal gait segments always count.
+    pub(super) fn is_walk_clip(&self, clip: usize) -> bool {
+        self.is_builtin_walk_clip(clip)
+            || (self.store.settings.video_walk
+                && self.wander_clip() == Some(clip)
+                && (self.held_clip_active(clip) || self.catalog.bindings.wander == Some(clip)))
+    }
+
+    /// Resolves all six built-in segments once per leg. A missing manifest
+    /// entry, disabled clip or missing media file falls back to the historical
+    /// single-clip march path; nothing here runs per frame.
+    fn gait_clips(&self) -> Option<[[usize; 3]; 2]> {
+        let mut clips = [[0usize; 3]; 2];
+        for (side, dir) in [1i32, -1].into_iter().enumerate() {
+            for phase in gait::Phase::ALL {
+                let index = self.catalog.index_by_id(gait::id(dir, phase))?;
+                let action = &self.catalog.actions[index];
+                if !action.enabled() || !action.source.path.is_file() {
+                    return None;
+                }
+                clips[side][phase.index()] = index;
+            }
+        }
+        Some(clips)
+    }
+
+    fn gait_factor(&self, clip: usize) -> f64 {
+        let action = &self.catalog.actions[clip];
+        let size = (self.size() * u32::from(action.options.scale) + 50) / 100;
+        f64::from(size) / gait::CANVAS
+    }
+
     pub(super) fn cancel_wander(&mut self) {
         if self.wander.moved {
             self.record_position();
@@ -276,7 +434,53 @@ impl Pet {
         let Some(mut walk) = self.wander.walk else {
             return Ok(());
         };
-        if walk.clip != clip {
+        if let WalkKind::Gait(gait) = walk.kind {
+            if !gait.owns(clip) {
+                return Ok(());
+            }
+            if !gait.started {
+                let now = Instant::now();
+                let mut updated = gait;
+                updated.started = true;
+                walk.kind = WalkKind::Gait(updated);
+                walk.started = true;
+                self.wander.walk = Some(walk);
+                // The first frame clears the startup grace period; the next
+                // wakeup only guards the continuous-run deadline.
+                self.wander.next = self
+                    .wander
+                    .run
+                    .as_ref()
+                    .and_then(|run| run.end)
+                    .filter(|&end| end > now);
+            }
+            // Travel is measured from the leg origin, so rounding never
+            // accumulates across phases or repeated loop clips.
+            let travel = gait::travel(gait.dir, gait.phase, gait.cycle, gait.cycles, pts, total);
+            let offset = (travel * gait.factor * f64::from(gait.dir)).round() as i32;
+            let mut foot = POINT {
+                x: gait.from.x.saturating_add(offset),
+                y: gait.from.y,
+            };
+            // Shrinking, DPI changes or a monitor edge change can move the
+            // usable work area mid-leg: clamp against the live geometry.
+            let body = self.body(Some(clip), None);
+            let rel_left = body.left - self.foot.x;
+            let rel_right = body.right - self.foot.x;
+            let min_x = self.work_area.left - rel_left;
+            let max_x = (self.work_area.right - rel_right).max(min_x);
+            foot.x = foot.x.clamp(min_x, max_x);
+            if foot.x != self.foot.x || foot.y != self.foot.y {
+                self.wander.moved = true;
+                self.move_to(foot)?;
+                self.dirty = true;
+            }
+            return Ok(());
+        }
+        let WalkKind::Legacy { clip: legacy } = walk.kind else {
+            return Ok(());
+        };
+        if legacy != clip {
             return Ok(());
         }
         if !walk.started {
@@ -318,7 +522,11 @@ impl Pet {
     /// cleared their state, so a late `finish_clip` cannot schedule a second
     /// pause or move the pet again.
     pub(super) fn end_video_walk(&mut self, clip: usize) {
-        if !self.wander.walk.is_some_and(|walk| walk.clip == clip) {
+        if !self
+            .wander
+            .walk
+            .is_some_and(|walk| walk.legacy_clip() == Some(clip))
+        {
             return;
         }
         let now = Instant::now();
@@ -335,6 +543,52 @@ impl Pet {
         } else {
             self.finish_wander(now);
         }
+    }
+
+    /// Clip that follows `clip` in the active three-phase gait. During playback
+    /// this also predicts what `predecode_next_action` should prepare, so the
+    /// successor is ready before the current clip ends.
+    pub(super) fn next_gait_action(&self, clip: usize, idle: usize) -> Option<usize> {
+        let walk = self.wander.walk?;
+        let WalkKind::Gait(gait) = walk.kind else {
+            return None;
+        };
+        gait.owns(clip).then(|| gait.next_clip(idle))
+    }
+
+    /// Advances the gait state after the current phase clip finished playing.
+    /// Returns the next phase clip, or `None` once the exit clip finished and
+    /// the pet is pausing or done with this leg.
+    pub(super) fn gait_clip_finished(&mut self, clip: usize, now: Instant) -> Option<usize> {
+        let mut walk = self.wander.walk?;
+        let WalkKind::Gait(mut gait) = walk.kind else {
+            return None;
+        };
+        if !gait.owns(clip) {
+            return None;
+        }
+        let next = gait.next_clip(self.catalog.idle);
+        if !gait.advance(now) {
+            let Some(run) = self.wander.run else {
+                self.cancel_wander();
+                return None;
+            };
+            let pause_end = now + Duration::from_secs(run.profile.pause);
+            let deadline_reached = run.end.is_some_and(|end| now >= end);
+            if !deadline_reached && run.continues(pause_end) {
+                self.cancel_wander();
+                self.wander.run = Some(run);
+                self.wander.next = Some(pause_end);
+            } else {
+                self.finish_wander(now);
+            }
+            return None;
+        }
+        walk.kind = WalkKind::Gait(gait);
+        self.wander.walk = Some(walk);
+        // Wake at the hand-off grace deadline even if no decoder event arrives.
+        self.wander.next = Some(now + WALK_START_TIMEOUT);
+        Some(next)
     }
 
     pub(super) fn wander_tick(&mut self, now: Instant) -> Result<()> {
@@ -356,50 +610,97 @@ impl Pet {
             || self.drop_count != 0
             || self.press.is_some()
             || !clip.is_some_and(|clip| {
-                clip.is_none_or(|id| id == self.catalog.idle || Some(id) == wander_clip)
+                clip.is_none_or(|id| {
+                    id == self.catalog.idle
+                        || Some(id) == wander_clip
+                        || self.is_builtin_walk_clip(id)
+                })
             })
         {
             self.cancel_wander();
             return Ok(());
         }
         if let Some(walk) = self.wander.walk {
-            // Disabling video walk, removing or disabling the clip, or switching
-            // the bound clip all cancel the synchronized walk. A clip that never
-            // delivers a frame is cancelled after the startup grace period.
-            let alive = self.store.settings.video_walk
-                && wander_clip == Some(walk.clip)
-                && self.catalog.actions[walk.clip].enabled();
-            let showing = self
-                .displayed
-                .as_ref()
-                .is_some_and(|(shown, _)| *shown == Some(walk.clip))
-                || self
-                    .pending
-                    .is_some_and(|(_, clip)| clip == Some(walk.clip))
-                || self.queued == Some(walk.clip)
-                || self
-                    .active
-                    .as_ref()
-                    .is_some_and(|active| active.clip == Some(walk.clip));
-            let run_ended = self
-                .wander
-                .run
-                .as_ref()
-                .unwrap()
-                .end
-                .is_some_and(|end| now >= end);
-            if !alive
-                || (walk.started && !showing)
-                || (!walk.started && now >= walk.start + WALK_START_TIMEOUT)
-                || run_ended
-            {
-                self.end_video_walk(walk.clip);
+            match walk.kind {
+                WalkKind::Legacy { clip: clip_index } => {
+                    // Disabling video walk, removing or disabling the clip, or
+                    // switching the bound clip all cancel the synchronized walk.
+                    // A clip that never delivers a frame is cancelled after the
+                    // startup grace period.
+                    let alive = self.store.settings.video_walk
+                        && wander_clip == Some(clip_index)
+                        && self.catalog.actions[clip_index].enabled();
+                    let showing = self.clip_in_flight(clip_index);
+                    let run_ended = self
+                        .wander
+                        .run
+                        .as_ref()
+                        .unwrap()
+                        .end
+                        .is_some_and(|end| now >= end);
+                    if !alive
+                        || (walk.started && !showing)
+                        || (!walk.started && now >= walk.start + WALK_START_TIMEOUT)
+                        || run_ended
+                    {
+                        self.end_video_walk(clip_index);
+                    }
+                    return Ok(());
+                }
+                WalkKind::Gait(gait) => {
+                    let alive = self.store.settings.video_walk
+                        && self.catalog.bindings.wander.is_none()
+                        && self.can_play_action()
+                        && self.catalog.actions[gait.clip()].enabled();
+                    if !alive {
+                        self.cancel_wander();
+                        return Ok(());
+                    }
+                    let expected = gait.clip();
+                    let in_flight = self.clip_in_flight(expected);
+                    if !gait.started {
+                        // A segment selected for hand-off must deliver its first
+                        // frame within the same grace period as the leg opener.
+                        if now >= gait.wait_since + WALK_START_TIMEOUT {
+                            self.cancel_wander();
+                            return Ok(());
+                        }
+                    } else if !in_flight {
+                        // The displayed clip vanished without a natural finish
+                        // (for example an external request replaced it).
+                        self.cancel_wander();
+                        return Ok(());
+                    }
+                    // Keep scheduled wakeups from spinning between frames. The
+                    // continuous-run deadline is evaluated after the exit clip.
+                    if self.wander.next.is_some_and(|deadline| deadline <= now) {
+                        self.wander.next = if gait.started {
+                            self.wander
+                                .run
+                                .as_ref()
+                                .and_then(|run| run.end)
+                                .filter(|&end| end > now)
+                        } else {
+                            Some(gait.wait_since + WALK_START_TIMEOUT)
+                        };
+                    }
+                    return Ok(());
+                }
             }
-            return Ok(());
         }
         if wander_clip.is_some_and(|id| clip == Some(Some(id))) && self.wander.leg.is_none() {
             // Wait for the action handoff instead of waking in a tight loop on
             // a pause deadline that has already passed.
+            self.wander.next = self.wander.next.filter(|&deadline| now < deadline);
+            return Ok(());
+        }
+        if clip
+            .flatten()
+            .is_some_and(|id| self.is_builtin_walk_clip(id))
+            && self.wander.leg.is_none()
+        {
+            // The exit clip ended and its idle frame is on the way; preserve a
+            // future pause delay but never spin on one that already passed.
             self.wander.next = self.wander.next.filter(|&deadline| now < deadline);
             return Ok(());
         }
@@ -461,13 +762,27 @@ impl Pet {
                 profile,
                 end: (profile.continuous && profile.duration != 0)
                     .then(|| now + Duration::from_secs(profile.duration)),
+                last_dir: None,
             }
         });
         let profile = run.profile;
         let next_step = run.wake_by(now + STEP);
         let walk_start_deadline = run.wake_by(now + WALK_START_TIMEOUT);
+        // The bundled three-phase gait takes over when video walking is on,
+        // unless the user explicitly bound a wander clip. Any missing segment
+        // keeps the historical single-clip path (march or the bound clip).
+        let gait_clips = (self.store.settings.video_walk && self.catalog.bindings.wander.is_none())
+            .then(|| self.gait_clips())
+            .flatten();
         // Keep the edge and bottom pins until the synchronized walk can play.
-        if self.store.settings.video_walk && (wander_clip.is_none() || !self.can_play_action()) {
+        if self.store.settings.video_walk
+            && gait_clips.is_none()
+            && (wander_clip.is_none() || !self.can_play_action())
+        {
+            self.finish_wander(now);
+            return Ok(());
+        }
+        if gait_clips.is_some() && !self.can_play_action() {
             self.finish_wander(now);
             return Ok(());
         }
@@ -485,7 +800,16 @@ impl Pet {
         let displacement =
             |unit: f64| ((2. * unit - 1.) * f64::from(profile.distance)).round() as i32;
         let (dx, dy) = (displacement(x), displacement(y));
-        if let Some(clip) = wander_clip.filter(|_| self.store.settings.video_walk) {
+        if self.store.settings.video_walk {
+            if let Some(clips) = gait_clips {
+                return self.start_gait_leg(now, clips, profile, dx, dy);
+            }
+            // Explicit bindings.wander, or the bundled march fallback when the
+            // six gait segments are unavailable, keep the single-clip walk.
+            let Some(clip) = wander_clip else {
+                self.finish_wander(now);
+                return Ok(());
+            };
             let mut to = target(
                 self.foot,
                 self.body(Some(clip), None),
@@ -511,7 +835,7 @@ impl Pet {
                 self.wander.moved = true;
             }
             self.wander.walk = Some(Walk {
-                clip,
+                kind: WalkKind::Legacy { clip },
                 start: now,
                 from: self.foot,
                 to,
@@ -551,6 +875,107 @@ impl Pet {
         });
         self.dirty = true;
         self.wander.next = Some(next_step);
+        Ok(())
+    }
+
+    /// Starts one bidirectional video leg: entry clip, whole loop cycles, exit
+    /// clip. Fails over to an in-place march when neither side has room for a
+    /// complete leg so a cramped work area never slides the pet in place.
+    fn start_gait_leg(
+        &mut self,
+        now: Instant,
+        clips: [[usize; 3]; 2],
+        profile: Profile,
+        dx: i32,
+        dy: i32,
+    ) -> Result<()> {
+        let probe = clips[0][0];
+        let factor = self.gait_factor(probe);
+        let body = self.body(Some(probe), None);
+        let room_right = f64::from((self.work_area.right - body.right).max(0));
+        let room_left = f64::from((body.left - self.work_area.left).max(0));
+        let sampled = if dx < 0 {
+            -1
+        } else if dx > 0 {
+            1
+        } else if dy >= 0 {
+            1
+        } else {
+            -1
+        };
+        let alternate = self
+            .wander
+            .run
+            .as_ref()
+            .and_then(|run| run.last_dir)
+            .map(|dir| -dir);
+        let preferred = alternate.unwrap_or(sampled);
+        let Some(plan) = gait::plan_leg(
+            preferred,
+            room_right,
+            room_left,
+            f64::from(profile.distance),
+            factor,
+        ) else {
+            return self.start_stationary_march(now);
+        };
+        let dir = plan.dir;
+        let chosen = clips[if dir > 0 { 0 } else { 1 }];
+        let from = self.foot;
+        let to = POINT {
+            x: from
+                .x
+                .saturating_add((f64::from(dir) * plan.total_px).round() as i32),
+            y: from.y,
+        };
+        if let Some(run) = self.wander.run.as_mut() {
+            run.last_dir = Some(dir);
+        }
+        self.wander.walk = Some(Walk {
+            kind: WalkKind::Gait(GaitWalk {
+                dir,
+                clips: chosen,
+                phase: gait::Phase::In,
+                cycles: plan.cycles,
+                cycle: 0,
+                factor,
+                from,
+                started: false,
+                wait_since: now,
+            }),
+            start: now,
+            from,
+            to,
+            started: false,
+        });
+        self.wander.next = Some(now + WALK_START_TIMEOUT);
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn start_stationary_march(&mut self, now: Instant) -> Result<()> {
+        let Some(clip) = self
+            .catalog
+            .index_by_id(MARCH_CLIP)
+            .filter(|&clip| self.catalog.actions[clip].enabled())
+        else {
+            self.finish_wander(now);
+            return Ok(());
+        };
+        let foot = self.foot;
+        self.wander.walk = Some(Walk {
+            kind: WalkKind::Legacy { clip },
+            start: now,
+            from: foot,
+            to: foot,
+            started: false,
+        });
+        self.wander.next = self
+            .wander
+            .run
+            .as_ref()
+            .map(|run| run.wake_by(now + WALK_START_TIMEOUT));
+        self.dirty = true;
         Ok(())
     }
 
@@ -678,6 +1103,7 @@ mod tests {
         let mut run = Run {
             profile: Settings::default().wander_profile(),
             end: None,
+            last_dir: None,
         };
         assert!(!run.continues(now));
         run.profile.continuous = true;
@@ -691,5 +1117,85 @@ mod tests {
             run.wake_by(last_second + WALK_START_TIMEOUT),
             now + Duration::from_secs(5)
         );
+    }
+
+    #[test]
+    fn gait_runs_full_cycles_then_exits_and_repeats_for_longer_legs() {
+        let now = Instant::now();
+        let clips = [10, 11, 12];
+        let mut gait = GaitWalk {
+            dir: 1,
+            clips,
+            phase: gait::Phase::In,
+            cycles: 3,
+            cycle: 0,
+            factor: 1.0,
+            from: POINT { x: 100, y: 300 },
+            started: true,
+            wait_since: now,
+        };
+        assert_eq!(gait.next_clip(0), 11);
+        assert!(gait.advance(now));
+        assert_eq!(gait.phase, gait::Phase::Loop);
+        // Three complete loop clips play before the exit clip: the current
+        // clip stays 11 for all three cycles, while the prefetched successor
+        // is [loop, loop, exit] = [11, 11, 12].
+        let mut prefetched = Vec::new();
+        for expected_cycle in 0..3 {
+            assert_eq!((gait.cycle, gait.clip()), (expected_cycle, 11));
+            prefetched.push(gait.next_clip(0));
+            assert!(gait.advance(now));
+        }
+        assert_eq!(prefetched, vec![11, 11, 12]);
+        assert_eq!(
+            (gait.phase, gait.cycle, gait.clip()),
+            (gait::Phase::Out, 2, 12)
+        );
+        assert_eq!(gait.next_clip(0), 0);
+        assert!(!gait.advance(now));
+    }
+
+    #[test]
+    fn gait_rejects_foreign_clips_and_one_cycle_enters_exit_immediately() {
+        let now = Instant::now();
+        let mut gait = GaitWalk {
+            dir: -1,
+            clips: [20, 21, 22],
+            phase: gait::Phase::In,
+            cycles: 1,
+            cycle: 0,
+            factor: 0.7,
+            from: POINT { x: 500, y: 300 },
+            started: false,
+            wait_since: now,
+        };
+        assert!(!gait.owns(21));
+        assert!(gait.owns(20));
+        assert_eq!(gait.next_clip(2), 21);
+        gait.advance(now);
+        assert_eq!(gait.next_clip(2), 22);
+        assert!(gait.advance(now));
+        assert_eq!((gait.phase, gait.next_clip(2)), (gait::Phase::Out, 2));
+    }
+
+    #[test]
+    fn zero_loop_legs_feed_entry_directly_into_exit() {
+        let now = Instant::now();
+        let mut gait = GaitWalk {
+            dir: 1,
+            clips: [30, 31, 32],
+            phase: gait::Phase::In,
+            cycles: 0,
+            cycle: 0,
+            factor: 1.0,
+            from: POINT { x: 200, y: 300 },
+            started: true,
+            wait_since: now,
+        };
+        assert_eq!(gait.next_clip(0), 32);
+        assert!(gait.advance(now));
+        assert_eq!((gait.phase, gait.cycle), (gait::Phase::Out, 0));
+        assert_eq!(gait.next_clip(0), 0);
+        assert!(!gait.advance(now));
     }
 }

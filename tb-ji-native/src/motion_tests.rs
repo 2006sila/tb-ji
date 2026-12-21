@@ -1473,6 +1473,29 @@ fn manifest_defaults_only_the_listed_actions_to_autonomous() {
         ("drag_in", Category::Daily),
         ("drag_loop", Category::Daily),
         ("drag_out", Category::Daily),
+        ("walk_right_in", Category::Daily),
+        ("walk_right_loop", Category::Daily),
+        ("walk_right_out", Category::Daily),
+        ("walk_left_in", Category::Daily),
+        ("walk_left_loop", Category::Daily),
+        ("walk_left_out", Category::Daily),
+        ("toy_car", Category::Play),
+        ("game_rage", Category::Play),
+        ("startled", Category::Mood),
+        ("sneak_snack", Category::Food),
+        ("toe_tap", Category::Daily),
+        ("yawn", Category::Mood),
+        ("doze_startle", Category::Mood),
+        ("crab_step", Category::Play),
+        ("hum", Category::Daily),
+        ("palm_glow", Category::Play),
+        ("thinking", Category::Work),
+        ("mirror", Category::Daily),
+        ("spin_dance", Category::Play),
+        ("cute_dance", Category::Play),
+        ("run_left", Category::Play),
+        ("violin", Category::Play),
+        ("water_blaster", Category::Play),
     ];
     for (id, category) in categories {
         let index = catalog.index_by_id(id).unwrap();
@@ -1510,7 +1533,150 @@ fn manifest_defaults_only_the_listed_actions_to_autonomous() {
             "turn",
             "crouch",
             "cube",
+            "toy_car",
+            "sneak_snack",
+            "toe_tap",
+            "yawn",
+            "doze_startle",
+            "crab_step",
+            "hum",
+            "thinking",
+            "mirror",
         ]
+    );
+    for (id, trigger, autonomous) in [
+        ("toy_car", Trigger::Idle, true),
+        ("game_rage", Trigger::Click, false),
+        ("startled", Trigger::Click, false),
+        ("sneak_snack", Trigger::Idle, true),
+        ("toe_tap", Trigger::Idle, true),
+        ("yawn", Trigger::Idle, true),
+        ("doze_startle", Trigger::Idle, true),
+        ("crab_step", Trigger::Idle, true),
+        ("hum", Trigger::Idle, true),
+        ("palm_glow", Trigger::Click, false),
+        ("thinking", Trigger::Idle, true),
+        ("mirror", Trigger::Idle, true),
+        ("spin_dance", Trigger::Manual, false),
+        ("cute_dance", Trigger::Manual, false),
+        ("run_left", Trigger::Manual, false),
+        ("violin", Trigger::Manual, false),
+        ("water_blaster", Trigger::Manual, false),
+    ] {
+        let index = catalog.index_by_id(id).unwrap();
+        let action = &catalog.actions[index];
+        assert_eq!(action.options.trigger, trigger, "{id}");
+        assert_eq!(action.options.autonomous, autonomous, "{id}");
+        assert!(action.playback == Playback::Once, "{id}");
+        assert_eq!(action.source.canvas, [640, 640], "{id}");
+        assert_eq!(action.source.foot, [320, 616], "{id}");
+        assert_eq!(
+            action.source.path,
+            manifest.with_file_name(format!("{id}.webm")),
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn builtin_walk_segments_are_internal_hidden_once_resources() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/motion/actions.json");
+    let catalog = Catalog::load(&manifest).unwrap();
+    for action in &catalog.actions {
+        assert!(action.source.path.is_file(), "missing video: {}", action.id);
+    }
+    assert!(catalog.bindings.wander.is_none());
+    let march = catalog.index_by_id("march").unwrap();
+    assert_eq!(
+        catalog.actions[march].source.path,
+        manifest.with_file_name("march.webm")
+    );
+    assert!(catalog.actions[march].options.autonomous);
+
+    for id in BUILTIN_WALK_IDS {
+        let index = catalog.index_by_id(id).unwrap();
+        let action = &catalog.actions[index];
+        assert!(action.internal(), "{id}");
+        assert!(action.hidden, "{id}");
+        assert!(!action.imported, "{id}");
+        assert!(!action.removed, "{id}");
+        assert!(action.playback == Playback::Once, "{id}");
+        assert_eq!(
+            action.source.path,
+            manifest.with_file_name(format!("{id}.webm")),
+            "{id}"
+        );
+        assert_eq!(action.source.canvas, [640, 640], "{id}");
+        assert_eq!(action.source.foot, [320, 616], "{id}");
+        let anchor = action.anchor(640);
+        assert_eq!((anchor.x, anchor.y), (320, 616), "{id}");
+        assert_eq!(action.options.trigger, Trigger::Manual, "{id}");
+        assert_eq!(action.options.category, Category::Daily, "{id}");
+        assert!(action.options.no_mirror, "{id}");
+        assert!(!action.options.autonomous, "{id}");
+        assert_eq!(action.options.next, None, "{id}");
+        assert!(action.enabled(), "{id}");
+        assert!(!action.listed(), "{id}");
+        assert!(!action.editable(), "{id}");
+    }
+    for action in &catalog.actions {
+        assert_eq!(
+            action.internal(),
+            BUILTIN_WALK_IDS.contains(&action.id.as_str()),
+            "{}",
+            action.id
+        );
+        if action.internal() {
+            assert!(!action.listed() && !action.editable() && !action.options.autonomous);
+        }
+    }
+}
+
+#[test]
+fn internal_walk_segments_cannot_be_successors() {
+    let temp = Temp::new("internal-successor");
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/motion/actions.json");
+    let profile = temp.0.join("settings.json");
+    let mut store = Store::open(profile, None).unwrap();
+    let mut catalog = Catalog::load(&manifest).unwrap();
+    let wave = catalog.index_by_id("wave").unwrap();
+    let mut options = catalog.actions[wave].options.clone();
+    options.label = Some(catalog.actions[wave].label.clone());
+    options.next = Some("walk_right_in".into());
+    let error = catalog
+        .update_builtin(wave, options, &mut store)
+        .unwrap_err();
+    let message = "内部行走片段不能作为后续动作：walk_right_in";
+    assert!(error.to_string().contains(message), "{error}");
+
+    let clip = write_clip(&temp, "custom.webm");
+    catalog.add_imported(clip);
+    let custom = catalog.index_by_id("imported:custom").unwrap();
+    let draft = ActionOptions {
+        label: Some("Custom".into()),
+        next: Some("walk_left_out".into()),
+        ..ActionOptions::default()
+    };
+    let error = catalog
+        .save_drafts(vec![(custom, draft)], &mut store)
+        .unwrap_err();
+    let message = "内部行走片段不能作为后续动作：walk_left_out";
+    assert!(error.to_string().contains(message), "{error}");
+    assert_eq!(catalog.after(wave), catalog.idle);
+    assert!(catalog.actions[custom].options.next.is_none());
+
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let actions = manifest["actions"].as_array_mut().unwrap();
+    let wave_index = actions
+        .iter()
+        .position(|action| action["id"] == "wave")
+        .unwrap();
+    actions[wave_index]["next"] = serde_json::json!("walk_right_in");
+    let authored = serde_json::from_value(manifest).unwrap();
+    assert_eq!(
+        Catalog::resolve(authored, &temp.0).err().unwrap(),
+        "内部行走片段不能作为后续动作：walk_right_in"
     );
 }
 

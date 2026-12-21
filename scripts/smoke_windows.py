@@ -118,8 +118,15 @@ def smoke(directory):
             handle = wait_for(process, visible_window, 'visible pet window')
             wait_for(process, lambda: 'idle' in playing(), 'decoded idle video')
             catalog = call('--action-list')
-            if not catalog['ok'] or not catalog['available'] or {'wave', 'eat_in'} - {item['id'] for item in catalog['actions']}:
+            if not catalog['ok'] or not catalog['available']:
                 raise RuntimeError(f'Unexpected action list: {catalog}')
+            internal = {'walk_right_in', 'walk_right_loop', 'walk_right_out',
+                        'walk_left_in', 'walk_left_loop', 'walk_left_out'}
+            listed = {item['id'] for item in catalog['actions']}
+            missing = sorted(name for name in internal
+                             if not (directory / 'assets' / 'motion' / f'{name}.webm').is_file())
+            if {'wave', 'eat_in'} - listed or internal & listed or missing:
+                raise RuntimeError(f'Unexpected action list: {catalog}; missing={missing}')
             receipt = call('--action-play', 'eat_in')
             if not receipt['ok'] or receipt['state'] != 'accepted':
                 raise RuntimeError(f'Unexpected playback receipt: {receipt}')

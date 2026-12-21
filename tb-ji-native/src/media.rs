@@ -128,12 +128,24 @@ impl Pet {
         copy: bool,
         change_settings: bool,
     ) -> Result<()> {
+        let wandering = self.wander.motion_start().is_some();
+        self.cancel_wander();
         self.clear_action_request();
+        if self.active_walk_clip()
+            || (wandering
+                && self
+                    .active
+                    .as_ref()
+                    .and_then(|active| active.clip)
+                    .is_some_and(|clip| clip != self.catalog.idle))
+        {
+            self.active = None;
+        }
+        self.pending = None;
+        self.queued = None;
         self.interrupt_sleep_action();
         self.generation += 1;
         let id = self.generation;
-        self.pending = None;
-        self.queued = None;
         self.media.avatar_load = Some(AvatarLoad {
             id,
             mode,
@@ -161,6 +173,7 @@ impl Pet {
         let Some(load) = self.media.avatar_load.take_if(|load| load.id == id) else {
             return Ok(());
         };
+        self.cancel_wander();
         self.refresh_close_hint();
         match result {
             Ok(avatar) => {
@@ -377,6 +390,9 @@ impl Pet {
     }
 
     pub(super) fn media_field(&mut self, field: i32, value: isize) -> Result<()> {
+        if !matches!(field, panel::AVATAR_DIRECT | panel::AVATAR_RESET) {
+            self.stop_walk_playback()?;
+        }
         match field {
             panel::ACTION_IMPORT if !self.media.action_importing && !self.action_ui.pack_busy() => {
                 self.open_file_picker(Operation::Asset(field));
@@ -394,11 +410,27 @@ impl Pet {
                 if let Some(path) = self.store.settings.avatar_path.clone() {
                     self.load_avatar(path, mode, false, true)?;
                 } else {
+                    self.stop_walk_playback()?;
                     self.store.settings.avatar_import_mode = mode;
                     self.changed();
                 }
             }
             panel::AVATAR_RESET => {
+                let wandering = self.wander.motion_start().is_some();
+                self.cancel_wander();
+                self.clear_action_request();
+                if self.active_walk_clip()
+                    || (wandering
+                        && self
+                            .active
+                            .as_ref()
+                            .and_then(|active| active.clip)
+                            .is_some_and(|clip| clip != self.catalog.idle))
+                {
+                    self.active = None;
+                }
+                self.pending = None;
+                self.queued = None;
                 self.media.avatar_load = None;
                 self.refresh_close_hint();
                 self.media.avatar_showing = false;

@@ -832,6 +832,17 @@ impl Source {
     }
 }
 
+/// Bundled bidirectional walk segments. They are internal playback resources
+/// for the video-walk state machine, never user-selectable actions.
+pub const BUILTIN_WALK_IDS: [&str; 6] = [
+    "walk_right_in",
+    "walk_right_loop",
+    "walk_right_out",
+    "walk_left_in",
+    "walk_left_loop",
+    "walk_left_out",
+];
+
 #[derive(Clone)]
 pub struct Action {
     pub id: String,
@@ -845,6 +856,13 @@ pub struct Action {
 }
 
 impl Action {
+    /// Bundled walk clips remain reachable through `Catalog::index_by_id` for
+    /// playback, but stay out of every list, editor, successor picker and
+    /// automatic selection pool.
+    pub fn internal(&self) -> bool {
+        BUILTIN_WALK_IDS.contains(&self.id.as_str())
+    }
+
     pub(super) fn editable(&self) -> bool {
         !self.hidden && !self.removed && self.playback == Playback::Once
     }
@@ -1653,6 +1671,12 @@ impl Catalog {
     }
 
     fn validate_successor_target(&self, target: usize) -> Result<(), String> {
+        if self.actions[target].internal() {
+            return Err(format!(
+                "内部行走片段不能作为后续动作：{}",
+                self.actions[target].id
+            ));
+        }
         if self.bindings.is_drag_clip(target) {
             return Err(format!(
                 "拖拽动作不能作为后续动作：{}",

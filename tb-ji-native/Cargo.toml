@@ -1,6 +1,6 @@
 [package]
 name = "tb-ji-native"
-version = "0.5.9"
+version = "0.6.0"
 edition = "2021"
 license = "MIT"
 
@@ -28,6 +28,7 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_Graphics_Dwm",
   "Win32_Graphics_Gdi",
   "Win32_Graphics_GdiPlus",
+  "Win32_Networking_WinHttp",
   "Win32_System_LibraryLoader",
   "Win32_Security",
   "Win32_Security_Authorization",
@@ -37,6 +38,7 @@ windows-sys = { version = "0.61.2", features = [
   "Win32_System_DataExchange",
   "Win32_System_IO",
   "Win32_System_Pipes",
+  "Win32_System_Power",
   "Win32_System_SystemServices",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",

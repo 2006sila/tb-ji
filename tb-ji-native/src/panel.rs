@@ -3,7 +3,7 @@ mod actions;
 #[path = "panel_bindings.rs"]
 pub(super) mod bindings;
 #[path = "panel_chrome.rs"]
-mod chrome;
+pub(super) mod chrome;
 #[path = "panel_combo_popup.rs"]
 mod combo_popup;
 #[path = "panel_create.rs"]
@@ -16,10 +16,16 @@ pub(super) mod gallery;
 mod geometry;
 #[path = "panel_grid.rs"]
 pub(super) mod grid;
+#[path = "panel_help.rs"]
+pub(super) mod help;
+#[path = "panel_manual.rs"]
+pub(super) mod manual;
 #[path = "panel_pages.rs"]
 mod pages;
 #[path = "panel_preview.rs"]
 pub(super) mod preview;
+#[path = "panel_search.rs"]
+mod search;
 #[path = "panel_search_accessibility.rs"]
 mod search_accessibility;
 #[path = "panel_thumbnails.rs"]
@@ -45,10 +51,10 @@ use windows_sys::Win32::{
     UI::{
         Controls::{
             Dialogs::{ChooseColorW, CommDlgExtendedError, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW},
-            InitCommonControlsEx, CDDS_PREPAINT, CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, EM_SETMARGINS,
-            ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, MEASUREITEMSTRUCT, NMCUSTOMDRAW, NMHDR,
-            NM_CUSTOMDRAW, ODT_BUTTON, ODT_COMBOBOX, TBM_SETPOS, TBM_SETRANGEMAX, TBM_SETRANGEMIN,
-            TBM_SETTHUMBLENGTH, TBS_FIXEDLENGTH, TBS_NOTICKS, TB_THUMBTRACK,
+            InitCommonControlsEx, CDDS_PREPAINT, CDRF_SKIPDEFAULT, DRAWITEMSTRUCT, EM_SETLIMITTEXT,
+            EM_SETMARGINS, ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, MEASUREITEMSTRUCT, NMCUSTOMDRAW,
+            NMHDR, NM_CUSTOMDRAW, ODT_BUTTON, ODT_COMBOBOX, TBM_SETPOS, TBM_SETRANGEMAX,
+            TBM_SETRANGEMIN, TBM_SETTHUMBLENGTH, TBS_FIXEDLENGTH, TBS_NOTICKS, TB_THUMBTRACK,
         },
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{
@@ -182,6 +188,9 @@ const FOCUS_STATUS: i32 = 125;
 const FOCUS_BUTTONS: [i32; 3] = [126, 127, 128];
 pub const LAUNCH_AT_LOGIN: i32 = 129;
 const SYSTEM_STATUS: i32 = 130;
+pub const FULL_SCREEN_HIDE: i32 = 610;
+pub const RESUME_GREETING: i32 = 611;
+pub const BATTERY_REACTIONS: i32 = 612;
 pub const CLICK_MODE: i32 = 131;
 pub const IDLE_INTERVAL: i32 = 133;
 pub const AUTO_PAGE: i32 = 1100;
@@ -213,6 +222,38 @@ pub const THROW_BOUNCE: i32 = 1144;
 pub const IMPACT_FEEDBACK: i32 = 1145;
 const THROW_BACK: i32 = 1146;
 const THROW_NOTE: i32 = 1147;
+pub const EMOTION_PAGE: i32 = 1160;
+pub const EMOTION_ENABLED: i32 = 1161;
+pub const EMOTION_CLICKS: i32 = 1162;
+pub const EMOTION_PET: i32 = 1163;
+pub const EMOTION_ZONES: i32 = 1164;
+pub const EMOTION_DRAG: i32 = 1165;
+pub const EMOTION_AUTO: i32 = 1166;
+pub const EMOTION_LINES: i32 = 1167;
+const EMOTION_BACK: i32 = 1168;
+const EMOTION_NOTE: i32 = 1169;
+/// 陪伴中心 sidebar page: routine and companionship totals plus the greeting
+/// controls that depend on the random-line switch.
+pub const COMPANION_PAGE: i32 = 1180;
+pub const ROUTINE_ENABLED: i32 = 1181;
+pub const STATS_ENABLED: i32 = 1182;
+pub const STATS_CLEAR: i32 = 1183;
+const COMPANION_ROUTINE_TITLE: i32 = 1185;
+const COMPANION_ROUTINE: i32 = 1186;
+const COMPANION_STATS_TITLE: i32 = 1187;
+const COMPANION_STATS: i32 = 1188;
+const COMPANION_NOTE: i32 = 1189;
+pub const NAME_ON: i32 = 1190;
+pub const NAME_EDIT: i32 = 1191;
+pub const RICH_ON: i32 = 1192;
+pub const RETURN_ON: i32 = 1193;
+pub const HOLIDAY_ON: i32 = 1194;
+pub const BIRTH_ON: i32 = 1195;
+pub const BIRTH_EDIT: i32 = 1196;
+pub const ANNIV_ON: i32 = 1197;
+const COMPANION_NAME_LABEL: i32 = 1198;
+const COMPANION_BIRTH_LABEL: i32 = 1199;
+const COMPANION_BIRTH_ERROR: i32 = 1200;
 pub const RANDOM_SLEEP: i32 = 1150;
 pub const DREAM_TALK: i32 = 1151;
 pub const AUTO_PERIOD: i32 = 1152;
@@ -226,6 +267,11 @@ const HOTKEY_STATUS: i32 = 606;
 pub const BACKUP_EXPORT: i32 = 607;
 pub const BACKUP_RESTORE: i32 = 608;
 pub const DIAGNOSTICS_EXPORT: i32 = 609;
+pub const PRESETS_OPEN: i32 = 2340;
+pub const REMINDERS_OPEN: i32 = 2341;
+pub const UPDATE_CHECK: i32 = 2342;
+pub const ACTION_HISTORY_OPEN: i32 = 2343;
+pub const INTERACTION_EVENTS_OPEN: i32 = 2344;
 
 pub const ACTION_PAGE: i32 = 500;
 pub const ACTION_SELECT: i32 = 501;
@@ -311,7 +357,7 @@ const WANDER_CHECKS: [(i32, &str); 2] = [
 const WANDER_SLIDERS: [(i32, &str, i32, i32); 5] = [
     (WANDER_MIN, "最短间隔", 30, 3600),
     (WANDER_MAX, "最长间隔", 60, 7200),
-    (WANDER_DISTANCE, "单段移动距离", 40, 500),
+    (WANDER_DISTANCE, "单段目标位移", 40, 500),
     (WANDER_MOVEMENT, "单段移动时长", 1, 30),
     (WANDER_PAUSE, "连续段间停留", 0, 10),
 ];
@@ -342,13 +388,13 @@ const MEDIA_BUTTONS: [(i32, &str); 7] = [
     (ACTION_IMPORT, "导入动作视频"),
 ];
 
-const CHECKBOXES: [(i32, &str); 40] = [
+const CHECKBOXES: [(i32, &str); 55] = [
     (BREAK_NUDGE, "使用电脑满 50 分钟提醒休息"),
-    (AUTO_PAIRS, "自主活动时组合两个动作"),
+    (AUTO_PAIRS, "自主活动时最多连续三段"),
     (RANDOM_SLEEP, "随机选择睡眠套组"),
     (DREAM_TALK, "睡着后说梦话"),
     (AUTO_ENABLED, "使用电脑时也自主活动"),
-    (VIDEO_WALK, "跟随踏步视频"),
+    (VIDEO_WALK, "启用双向视频行走"),
     (SIZE_LOCK, "锁定角色大小"),
     (MIRROR, "镜像角色"),
     (TURN, "随移动方向转身"),
@@ -383,6 +429,21 @@ const CHECKBOXES: [(i32, &str); 40] = [
     (THROW_GRAVITY, "重力下坠"),
     (THROW_BOUNCE, "落地反弹"),
     (IMPACT_FEEDBACK, "撞击反馈"),
+    (EMOTION_ENABLED, "启用情绪互动"),
+    (EMOTION_CLICKS, "连续点击改变心情"),
+    (EMOTION_PET, "抚摸反馈"),
+    (EMOTION_ZONES, "分区点击反馈"),
+    (EMOTION_DRAG, "反复拖动触发生气"),
+    (EMOTION_AUTO, "自主活动偏好当前心情的动作"),
+    (EMOTION_LINES, "使用情绪台词"),
+    (ROUTINE_ENABLED, "启用作息节律"),
+    (STATS_ENABLED, "启用陪伴统计"),
+    (NAME_ON, "启用专属称呼"),
+    (RICH_ON, "启用丰富台词"),
+    (RETURN_ON, "启用回归问候"),
+    (HOLIDAY_ON, "启用节日问候"),
+    (BIRTH_ON, "启用生日祝福"),
+    (ANNIV_ON, "启用周年纪念"),
 ];
 const SCALE_MIN: i32 = 30;
 const SCALE_MAX: i32 = 140;
@@ -579,6 +640,20 @@ unsafe extern "system" fn window_proc(
             }
             WM_COMMAND
                 if wparam >> 16 == EN_CHANGE as usize
+                    && matches!((wparam & 0xffff) as i32, NAME_EDIT | BIRTH_EDIT) =>
+            {
+                let id = (wparam & 0xffff) as i32;
+                let visible = IsWindowVisible(hwnd) != 0;
+                if id == BIRTH_EDIT && visible {
+                    pages::update_birthday_error(hwnd);
+                }
+                if visible && GetWindowLongPtrW(hwnd, 0) == COMPANION_PAGE as isize {
+                    PostMessageW(owner, FIELD_CHANGED, id as usize, 0);
+                }
+                0
+            }
+            WM_COMMAND
+                if wparam >> 16 == EN_CHANGE as usize
                     && ACTION_EDITS.contains(&((wparam & 0xffff) as i32)) =>
             {
                 PostMessageW(owner, DRAFT_CHANGED, hwnd as usize, 0);
@@ -588,7 +663,7 @@ unsafe extern "system" fn window_proc(
                 if wparam >> 16 == EN_CHANGE as usize
                     && matches!(
                         (wparam & 0xffff) as i32,
-                        CUSTOM_LINES | CLICK_LINES | ACTION_QUERY
+                        CUSTOM_LINES | CLICK_LINES | ACTION_QUERY | manual::QUERY
                     ) =>
             {
                 PostMessageW(owner, FIELD_CHANGED, wparam & 0xffff, 0);
@@ -662,6 +737,7 @@ unsafe extern "system" fn window_proc(
                 } else if id == ACTION_NO_MIRROR {
                     PostMessageW(owner, DRAFT_CHANGED, hwnd as usize, 0);
                 } else if pages::NAV.contains(&id)
+                    || matches!(id, manual::SEARCH | manual::SWITCH)
                     || pages::view(id).is_some()
                     || matches!(
                         id,
@@ -675,14 +751,20 @@ unsafe extern "system" fn window_proc(
                             | bindings::BACK
                             | THROW_PAGE
                             | THROW_BACK
+                            | EMOTION_PAGE
+                            | EMOTION_BACK
                     )
                 {
                     let target = match id {
                         pages::ACTION_BACK => {
                             GetWindowLongPtrW(lparam as HWND, GWLP_USERDATA) as i32
                         }
-                        AUTO_BACK | THROW_BACK => grid::INTERACT,
+                        AUTO_BACK | THROW_BACK | EMOTION_BACK => grid::INTERACT,
                         AUTO_GRID => AUTO_PAGE,
+                        manual::SWITCH if GetWindowLongPtrW(hwnd, 0) == manual::SEARCH as isize => {
+                            manual::PAGE
+                        }
+                        manual::SWITCH => manual::SEARCH,
                         bindings::BACK => pages::NAV_FIRST + 8,
                         _ => pages::view(id).unwrap_or(id),
                     };
@@ -741,6 +823,7 @@ pub struct Panel {
     pub hwnd: HWND,
     pub(super) preview: Box<RefCell<Preview>>,
     action_busy: Cell<bool>,
+    manual: RefCell<manual::State>,
     grid_offset: Cell<usize>,
     grid_search: RefCell<(String, usize)>,
     gallery_offset: Cell<usize>,
@@ -845,6 +928,7 @@ impl Panel {
             self.create_grid_rows(unsafe { GetModuleHandleW(ptr::null()) })?;
         }
         let was_actions = self.showing_actions();
+        chrome::highlight(self.hwnd, 0);
         unsafe { SendMessageW(self.hwnd, WM_SETREDRAW, 0, 0) };
         if id == ACTION_PAGE {
             let button = self.item(pages::ACTION_BACK);
@@ -954,6 +1038,8 @@ impl Panel {
                     pages::BRAND => fonts[5].0,
                     pages::HEADING => fonts[1].0,
                     pages::PREVIEW_LABEL
+                    | manual::TITLE
+                    | manual::TOPICS
                     | pages::ACTION_LIBRARY_TITLE
                     | pages::ACTION_EDITOR_TITLE => fonts[2].0,
                     ACTION_ID
@@ -1003,6 +1089,7 @@ impl Panel {
                     || matches!(
                         id,
                         ACTION_PREVIEW
+                            | manual::SEARCH
                             | CLOSE
                             | THEME
                             | ACTION_PAGE_IMPORT
@@ -1197,6 +1284,10 @@ impl Panel {
                     }
                 }
                 if inside {
+                    if message.wParam == b'F' as usize && GetKeyState(VK_CONTROL as i32) < 0 {
+                        PostMessageW(self.item(manual::SEARCH), BM_CLICK, 0, 0);
+                        return true;
+                    }
                     if message.wParam == VK_RETURN as usize {
                         let control = message.hwnd;
                         let id = GetDlgCtrlID(control);
@@ -1206,7 +1297,18 @@ impl Panel {
                             SendMessageW(control, CB_SHOWDROPDOWN, 1, 0);
                             return true;
                         }
-                        if id == ACTION_SELECT || id == ACTION_QUERY || ACTION_EDITS.contains(&id) {
+                        if id == manual::QUERY {
+                            let first = self.item(manual::END_CATEGORIES);
+                            if IsWindowVisible(first) != 0 {
+                                PostMessageW(first, BM_CLICK, 0, 0);
+                            }
+                            return true;
+                        }
+                        if id == ACTION_SELECT
+                            || id == ACTION_QUERY
+                            || matches!(id, NAME_EDIT | BIRTH_EDIT)
+                            || ACTION_EDITS.contains(&id)
+                        {
                             return true;
                         }
                     }
@@ -1344,7 +1446,11 @@ impl Panel {
         for (id, ..) in SLIDERS {
             self.set_slider(settings, allow_size, id);
         }
-        for (id, _) in CHECKBOXES {
+        for id in CHECKBOXES.into_iter().map(|(id, _)| id).chain([
+            FULL_SCREEN_HIDE,
+            RESUME_GREETING,
+            BATTERY_REACTIONS,
+        ]) {
             self.set_checkbox(settings, allow_size, id);
         }
         for id in [CLICK_MODE, PRESS_MODE, PROXIMITY_MODE, SPEECH_FONT] {
@@ -1367,7 +1473,11 @@ impl Panel {
         }
         if SLIDERS.iter().any(|(id, ..)| *id == field) {
             self.set_slider(settings, allow_size, field);
-        } else if CHECKBOXES.iter().any(|(id, _)| *id == field) {
+        } else if matches!(
+            field,
+            FULL_SCREEN_HIDE | RESUME_GREETING | BATTERY_REACTIONS
+        ) || CHECKBOXES.iter().any(|(id, _)| *id == field)
+        {
             self.set_checkbox(settings, allow_size, field);
             if field == VIDEO_WALK {
                 self.refresh_wander(settings);
@@ -1381,6 +1491,40 @@ impl Panel {
             CLICK_MODE | PRESS_MODE | PROXIMITY_MODE | SPEECH_FONT
         ) {
             self.set_combo(settings, field);
+        }
+    }
+
+    /// True while the settings window is on screen and showing 陪伴中心.
+    pub(crate) fn companion_visible(&self) -> bool {
+        self.current_page() == COMPANION_PAGE && unsafe { IsWindowVisible(self.hwnd) != 0 }
+    }
+
+    /// Updates the live routine description, companionship totals and their
+    /// switches. Safe to call every second while the sub-page is visible.
+    pub(crate) fn refresh_companion(&self, settings: &Settings) {
+        let routine = crate::routine::describe(settings);
+        let stats = settings.companion.summary();
+        unsafe {
+            for (id, on) in [
+                (ROUTINE_ENABLED, settings.routine_enabled),
+                (STATS_ENABLED, settings.stats_enabled),
+                (NAME_ON, settings.nickname_enabled),
+                (RICH_ON, settings.richer_lines),
+                (RETURN_ON, settings.return_greeting),
+                (HOLIDAY_ON, settings.holiday_greetings),
+                (BIRTH_ON, settings.birthday_enabled),
+                (ANNIV_ON, settings.anniversary_enabled),
+            ] {
+                let control = self.item(id);
+                if SendMessageW(control, BM_GETCHECK, 0, 0) as usize != usize::from(on) {
+                    SendMessageW(control, BM_SETCHECK, usize::from(on), 0);
+                }
+            }
+        }
+        for (id, text) in [(COMPANION_ROUTINE, routine), (COMPANION_STATS, stats)] {
+            if self.text(id) != text {
+                unsafe { SetWindowTextW(self.item(id), window::wide(&text).as_ptr()) };
+            }
         }
     }
 
@@ -1426,6 +1570,11 @@ impl Panel {
                 }
                 PROXIMITY => {
                     for id in [PROXIMITY_MODE, PROXIMITY_RADIUS, PROXIMITY_AMPLITUDE] {
+                        EnableWindow(self.item(id), i32::from(on));
+                    }
+                }
+                EMOTION_ENABLED => {
+                    for id in EMOTION_CLICKS..=EMOTION_LINES {
                         EnableWindow(self.item(id), i32::from(on));
                     }
                 }
@@ -1689,7 +1838,7 @@ impl Panel {
             .collect()
     }
 
-    fn text(&self, field: i32) -> String {
+    pub fn text(&self, field: i32) -> String {
         let control = self.item(field);
         let size = unsafe { GetWindowTextLengthW(control) } + 1;
         let mut units = vec![0; size as usize];
@@ -1961,6 +2110,9 @@ fn checkbox_value(settings: &Settings, id: i32) -> bool {
         VIDEO_WALK => settings.video_walk,
         IDLE_SNAP => settings.idle_snap_enabled,
         IDLE_WAKE => settings.idle_wake_on_input,
+        FULL_SCREEN_HIDE => settings.full_screen_hide,
+        RESUME_GREETING => settings.resume_greeting,
+        BATTERY_REACTIONS => settings.battery_reactions,
         RANDOM_SLEEP => settings.random_sleep,
         DREAM_TALK => settings.dream_talk,
         BREAK_NUDGE => settings.break_nudge,
@@ -1974,12 +2126,27 @@ fn checkbox_value(settings: &Settings, id: i32) -> bool {
         THROW_GRAVITY => settings.throw_gravity,
         THROW_BOUNCE => settings.throw_bounce,
         IMPACT_FEEDBACK => settings.impact_feedback,
+        EMOTION_ENABLED => settings.emotion_enabled,
+        EMOTION_CLICKS => settings.emotion_clicks,
+        EMOTION_PET => settings.emotion_pet,
+        EMOTION_ZONES => settings.emotion_zones,
+        EMOTION_DRAG => settings.emotion_drag,
+        EMOTION_AUTO => settings.emotion_auto,
+        EMOTION_LINES => settings.emotion_lines,
         AVATAR_DIRECT => settings.avatar_import_mode == AvatarMode::Direct,
         FOCUS_ENABLED => settings.focus_timer_enabled,
         FOCUS_NOTIFY => settings.focus_notify_windows,
         FOCUS_REMINDER => settings.focus_ending_reminder_enabled,
         RECYCLE_ENABLED => settings.recycle_drop_enabled,
         RECYCLE_DIRECT => settings.recycle_drop_skip_confirmation,
+        ROUTINE_ENABLED => settings.routine_enabled,
+        STATS_ENABLED => settings.stats_enabled,
+        NAME_ON => settings.nickname_enabled,
+        RICH_ON => settings.richer_lines,
+        RETURN_ON => settings.return_greeting,
+        HOLIDAY_ON => settings.holiday_greetings,
+        BIRTH_ON => settings.birthday_enabled,
+        ANNIV_ON => settings.anniversary_enabled,
         _ => unreachable!("checkbox field"),
     }
 }

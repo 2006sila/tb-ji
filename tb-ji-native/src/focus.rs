@@ -552,14 +552,26 @@ impl Pet {
             } else {
                 "break_end"
             };
-            self.play_event_logged(event);
+            if event == "focus_end" {
+                self.focus_event_line = None;
+                self.controls.invalidate_decision();
+                match self.interaction_event(crate::interaction_events::Trigger::FocusEnd, now) {
+                    Ok(outcome) if outcome.handled() => {}
+                    Ok(_) => self.play_event_logged(event),
+                    Err(error) => eprintln!("自定义专注事件失败：{error}"),
+                }
+            } else {
+                self.play_event_logged(event);
+            }
             self.update_focus(next);
             if self.store.settings.focus_notify_windows {
                 let (icon, title, body) = if next.state == Phase::Decision {
                     (
                         NotificationIcon::FocusEnd,
                         "TB 姬专注提醒",
-                        "专注时间结束，休息一下吧。",
+                        self.focus_event_line
+                            .as_deref()
+                            .unwrap_or("专注时间结束，休息一下吧。"),
                     )
                 } else {
                     (
@@ -635,11 +647,13 @@ impl Pet {
                 RESUME => self.say("专注开始，加油。", now, crate::speech::Priority::Notice)?,
                 BREAK => {
                     self.play_event_logged("break_start");
-                    self.say(
-                        "休息开始，放松一下吧。",
-                        now,
-                        crate::speech::Priority::Notice,
-                    )?;
+                    let line =
+                        if self.store.settings.richer_lines && self.store.settings.speech_enabled {
+                            crate::scene_lines::focus_done(crate::sample().0)
+                        } else {
+                            "休息开始，放松一下吧。"
+                        };
+                    self.say(line, now, crate::speech::Priority::Notice)?;
                 }
                 SNOOZE => self.say("再专注 5 分钟。", now, crate::speech::Priority::Notice)?,
                 _ => {}
@@ -650,7 +664,12 @@ impl Pet {
 
     fn transition_focus(&mut self, previous: Session, next: Session) {
         self.update_focus(next);
+        if previous.state != Phase::Idle && next.state == Phase::Idle {
+            self.offer_hint(crate::hints::Skill::Focus);
+        }
         if previous.state == Phase::Decision {
+            self.focus_event_line = None;
+            self.controls.invalidate_decision();
             self.dirty = true;
             self.focus_card.destroy();
             // A recycle result card only stands in for the speech bubble while

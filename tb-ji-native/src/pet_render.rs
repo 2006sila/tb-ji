@@ -110,7 +110,7 @@ impl Pet {
         let bubble = self
             .bubble
             .as_ref()
-            .filter(|_| !peeking)
+            .filter(|b| !peeking && (!self.teaching.showing || b.priority == Priority::Notice))
             .map(|bubble| (self.bubble_rect(body), bubble));
         let auto_place = settings.speech_follow_pet && settings.speech_follow_offset.is_none();
         let decision = self.focus_pending();
@@ -130,7 +130,11 @@ impl Pet {
                 && !settings.settings_button_hidden
                 && !settings.follow_mouse
                 && !settings.click_through,
-            decision,
+            decision.then(|| {
+                self.focus_event_line
+                    .as_deref()
+                    .unwrap_or("专注结束，休息一下吧。")
+            }),
             self.drop_count,
         )?;
         let decision_rect = controls[1].map(|(rect, _)| rect);

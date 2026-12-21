@@ -38,6 +38,10 @@ impl State {
         self.phase != Phase::Awake
     }
 
+    pub(super) fn manual_sleep(&self) -> bool {
+        self.manual_sleep
+    }
+
     pub(super) fn sleeping(&self) -> bool {
         self.phase == Phase::Sleeping
     }
@@ -101,6 +105,9 @@ impl Pet {
         }
         if phase != Phase::Awake {
             self.cancel_wander();
+        }
+        if phase == Phase::Sleeping {
+            self.reset_emotion();
         }
         self.rest.phase = phase;
         self.rest.started = (phase != Phase::Awake).then_some(now);
@@ -217,6 +224,7 @@ impl Pet {
         if self.drag.is_some()
             || self.physics.flying()
             || self.desktop.peek.is_hidden()
+            || self.gait_active()
             || self.wander_clip().is_some_and(|clip| {
                 self.held_clip_active(clip)
                     && self

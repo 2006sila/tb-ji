@@ -11,11 +11,21 @@ pub(super) struct Companion {
     away_at: Option<Instant>,
     clock: RestClock,
     pub next_sample: Option<Instant>,
+    pub next_visit: Option<Instant>,
+    pub next_occasion: Option<Instant>,
+    visits: crate::return_visit::Tracker,
+    previous_ambient: Option<Cow<'static, str>>,
 }
 
 impl Companion {
     pub(super) fn interact(&mut self, now: Instant) {
         self.away_at = Some(now + Duration::from_secs(30 * 60));
+    }
+
+    pub(super) fn reset_greetings(&mut self) {
+        self.visits.reset();
+        self.next_visit = None;
+        self.next_occasion = None;
     }
 
     fn line(&mut self, now: Instant, custom: &[String]) -> Cow<'static, str> {
@@ -28,10 +38,12 @@ impl Companion {
                 if away {
                     self.away_at = None;
                 }
-                return Cow::Borrowed(text);
+                if self.previous_ambient.as_deref() != Some(text) {
+                    return Cow::Borrowed(text);
+                }
             }
         }
-        speech_lines::choose(custom, false, general)
+        speech_lines::avoiding(custom, false, self.previous_ambient.as_deref(), general)
     }
 
     pub(super) fn reset_break(&mut self) {
@@ -81,8 +93,131 @@ fn dream_action(now: Instant, due: Option<Instant>) -> (Instant, bool) {
 }
 
 impl Pet {
+    pub(super) fn greet(
+        &mut self,
+        line: &'static str,
+        now: Instant,
+        priority: Priority,
+    ) -> Result<()> {
+        let s = &self.store.settings;
+        let text = if s.nickname_enabled && !s.nickname.trim().is_empty() {
+            Cow::Owned(format!("{{称呼}}，{line}"))
+        } else {
+            Cow::Borrowed(line)
+        };
+        self.companion.interact(now);
+        self.speech_at = Some(now + interval(s.speech_interval_minutes));
+        self.say(text, now, priority)
+    }
+
+    pub(super) fn startup_line(&mut self, now: Instant, priority: Priority) -> Result<()> {
+        if self.occasion(now)? {
+            return Ok(());
+        }
+        let s = &self.store.settings;
+        if s.speech_enabled && s.richer_lines && s.custom_lines.is_empty() {
+            self.greet(
+                crate::scene_lines::greeting(crate::action_runtime::local_time().wHour),
+                now,
+                priority,
+            )
+        } else if s.nickname_enabled && !s.nickname.trim().is_empty() && s.speech_enabled {
+            self.greet("我来啦。", now, priority)
+        } else {
+            self.say("TB 姬已上线。", now, priority)
+        }
+    }
+
+    fn greeting_allowed(&self, now: Instant) -> bool {
+        let s = &self.store.settings;
+        s.speech_enabled
+            && !s.tutorial_pending
+            && s.focus_session.state == focus::Phase::Idle
+            && self.panel.is_none()
+            && !self.rest.resting()
+            && self.displayed.is_some()
+            && (self.media.avatar_showing || self.ready_for_binding(false))
+            && self.drag.is_none()
+            && !self.recycle.pending()
+            && self.drop_count == 0
+            && !self.desktop.peek.is_hidden()
+            && self.can_say(now, Priority::Ambient)
+            && !self.bubble.as_ref().is_some_and(|b| now < b.timer)
+            && !crate::fullscreen::foreground_fullscreen()
+    }
+
+    fn occasion(&mut self, now: Instant) -> Result<bool> {
+        let s = &self.store.settings;
+        if !s.speech_enabled
+            || !(s.birthday_enabled
+                || s.holiday_greetings
+                || s.anniversary_enabled
+                || (s.richer_lines && s.stats_enabled))
+        {
+            self.companion.next_occasion = None;
+            return Ok(false);
+        }
+        self.companion.next_occasion = Some(now + Duration::from_secs(60));
+        let local = crate::action_runtime::local_time();
+        let date = crate::calendar::greeting(s, local);
+        let milestone = if s.richer_lines && date.is_none() {
+            crate::scene_lines::milestone(s)
+        } else {
+            None
+        };
+        let Some(line) = date.or_else(|| milestone.map(|(_, line)| line)) else {
+            return Ok(false);
+        };
+        if !self.greeting_allowed(now) {
+            self.companion.next_occasion = Some(now + Duration::from_secs(10));
+            return Ok(false);
+        }
+        self.greet(line, now, Priority::Ambient)?;
+        if let Some((bit, _)) = milestone {
+            self.store.settings.milestones |= bit;
+        } else {
+            self.store.settings.greeted_day = crate::companion::day_key(local);
+        }
+        self.changed();
+        Ok(true)
+    }
+
+    fn visit_tick(&mut self, now: Instant) -> Result<()> {
+        if !self.store.settings.return_greeting || !self.store.settings.speech_enabled {
+            return Ok(());
+        }
+        if self.companion.next_visit.is_some_and(|due| now < due) {
+            return Ok(());
+        }
+        self.companion.next_visit = Some(now + Duration::from_secs(1));
+        if self.rest.sleeping() || self.sleep_video_on_screen() {
+            self.companion.visits.reset();
+            return Ok(());
+        }
+        match idle::input_elapsed() {
+            Ok(elapsed) => {
+                if let Some(line) = self
+                    .companion
+                    .visits
+                    .sample(now, elapsed, crate::sample().0)
+                {
+                    if self.greeting_allowed(now) {
+                        self.greet(line, now, Priority::Ambient)?;
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!("回归问候无法读取系统空闲时间：{error}");
+                self.companion.visits.reset();
+                self.companion.next_visit = Some(now + Duration::from_secs(30));
+            }
+        }
+        Ok(())
+    }
+
     fn break_tick(&mut self, now: Instant) -> Result<()> {
-        if !self.store.settings.break_nudge
+        if self.store.settings.reminders.rest_enabled
+            || !self.store.settings.break_nudge
             || self.rest.sleeping()
             || self.store.settings.focus_session.state != focus::Phase::Idle
         {
@@ -128,6 +263,10 @@ impl Pet {
             return Ok(());
         }
         self.break_tick(now)?;
+        self.visit_tick(now)?;
+        if self.greeting.is_none() && self.companion.next_occasion.is_none_or(|due| now >= due) {
+            self.occasion(now)?;
+        }
         if self.rest.sleeping()
             && self.store.settings.speech_enabled
             && self.store.settings.dream_talk
@@ -167,7 +306,29 @@ impl Pet {
         if due.is_some() && self.drag.is_none() && self.displayed.is_some() && !self.focus_pending()
         {
             if self.can_say(now, Priority::Ambient) {
-                let line = self.companion.line(now, &settings.custom_lines);
+                if self.bubble.as_ref().is_some_and(|b| now < b.timer) {
+                    return Ok(());
+                }
+                let line = if settings.richer_lines && settings.custom_lines.is_empty() {
+                    let mood = if settings.emotion_enabled && settings.emotion_lines {
+                        self.feelings.state.mood(now)
+                    } else {
+                        crate::emotion::Mood::Normal
+                    };
+                    Cow::Borrowed(crate::scene_lines::ambient(
+                        settings,
+                        crate::action_runtime::local_time().wHour,
+                        mood,
+                        crate::sample().0,
+                        self.companion.previous_ambient.as_deref(),
+                    ))
+                } else {
+                    if settings.return_greeting {
+                        self.companion.away_at = None;
+                    }
+                    self.companion.line(now, &settings.custom_lines)
+                };
+                self.companion.previous_ambient = Some(line.clone());
                 if let Err(error) = self.play_ambient_line(&line) {
                     eprintln!("随机台词动作播放失败：{error}");
                 }

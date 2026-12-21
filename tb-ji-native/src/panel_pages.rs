@@ -12,9 +12,6 @@ const AMBIENT_LABEL: i32 = 86;
 const CLICK_LABEL: i32 = 87;
 const RECYCLE_NOTE: i32 = 88;
 pub(super) const MATERIALS: i32 = 145;
-const WELCOME_LEAD: i32 = 146;
-pub(super) const WELCOME_OVERVIEW: i32 = 147;
-pub(super) const WELCOME_HINT: i32 = 148;
 pub(super) const FOCUS_PAGE: i32 = NAV_FIRST + 6;
 pub(super) const APPEARANCE_PAGE: i32 = NAV_FIRST;
 pub(super) const SPEECH_PAGE: i32 = NAV_FIRST + 2;
@@ -40,16 +37,14 @@ const VIEWS: &[(i32, &str, i32)] = &[
     (1805, "专注计时", FOCUS_PAGE),
     (1806, "文件回收", RECYCLE),
     (1807, "系统设置", SYSTEM),
-    (1808, "使用指南", WELCOME),
 ];
 pub(super) fn section(page: i32) -> i32 {
     match page {
         gallery::PAGE | grid::PAGE | bindings::PAGE => ACTION_PAGE,
-        AUTO_PAGE | THROW_PAGE => grid::INTERACT,
+        AUTO_PAGE | THROW_PAGE | EMOTION_PAGE => grid::INTERACT,
         WALK => SLEEP,
         LINES => SPEECH_PAGE,
         RECYCLE => FOCUS_PAGE,
-        WELCOME => SYSTEM,
         _ => page,
     }
 }
@@ -76,7 +71,7 @@ pub(super) const ACTION_BG_WHITE: i32 = 552;
 pub(super) const ACTION_BG_BLACK: i32 = 553;
 pub(super) const ACTION_FOOTER: i32 = 554;
 
-pub(super) const LABELS: [(i32, &str); 23] = [
+pub(super) const LABELS: [(i32, &str); 20] = [
     (BRAND, "TB 姬"),
     (CAPTION, "桌宠设置"),
     (HEADING, ""),
@@ -88,19 +83,6 @@ pub(super) const LABELS: [(i32, &str); 23] = [
         RECYCLE_NOTE,
         "把文件或文件夹拖到角色上，送入 Windows 回收站。",
     ),
-    (
-        WELCOME_LEAD,
-        "TB 姬会在桌面上陪你工作。\n左侧选择分类，改动会立即同步到角色。",
-    ),
-    (
-        WELCOME_OVERVIEW,
-        "外观　角色图片、大小与按压反馈\n\n\
-         对话　气泡样式、背景与字体\n\n\
-         桌面　贴边、半隐藏与鼠标反应\n\n\
-         巡游　空闲、睡眠与自主移动\n\n\
-         专注　计时提醒与文件回收",
-    ),
-    (WELCOME_HINT, "点击「保存并关闭」结束设置。"),
     (ACTION_LIBRARY_TITLE, "动作库"),
     (ACTION_EDITOR_TITLE, "动作设置"),
     (ACTION_LABEL_LABEL, "动作名称"),
@@ -177,7 +159,9 @@ const INTERACTION: (&str, &[Placement]) = (
         control(grid::IDLE_NAMES, 185, 347, 286, 39),
         control(grid::CHOOSE_IDLE, 185, 390, 137, 28),
         control(AUTO_PAGE, 334, 390, 137, 28),
-        control(THROW_PAGE, 185, 426, 286, 26),
+        control(THROW_PAGE, 185, 426, 90, 26),
+        control(EMOTION_PAGE, 283, 426, 90, 26),
+        control(INTERACTION_EVENTS_OPEN, 381, 426, 90, 26),
     ],
 );
 const PAGES: [(&str, &[Placement]); 10] = [
@@ -270,18 +254,19 @@ const PAGES: [(&str, &[Placement]); 10] = [
         &[
             control(FOCUS_ENABLED, 185, 98, 286, 26),
             control(FOCUS_NOTIFY, 185, 128, 286, 26),
-            slider(FOCUS_MINUTES, 185, 166, 137),
-            slider(BREAK_MINUTES, 334, 166, 137),
-            combo(FOCUS_PRESET, 215),
-            control(FOCUS_SAVE_PRESET, 185, 244, 137, 26),
-            control(FOCUS_REMINDER, 334, 244, 137, 26),
-            slider(FOCUS_REMINDER_MINUTES, 185, 276, 137),
-            control(FOCUS_PRESET_STATUS, 334, 276, 137, 44),
-            control(FOCUS_STATUS, 185, 330, 286, 26),
-            control(FOCUS_BUTTONS[0], 185, 366, 88, 30),
-            control(FOCUS_BUTTONS[1], 282, 366, 92, 30),
-            control(FOCUS_BUTTONS[2], 383, 366, 88, 30),
-            control(BREAK_NUDGE, 185, 413, 286, 28),
+            slider(FOCUS_MINUTES, 185, 162, 137),
+            slider(BREAK_MINUTES, 334, 162, 137),
+            combo(FOCUS_PRESET, 213),
+            control(FOCUS_SAVE_PRESET, 185, 243, 137, 26),
+            control(FOCUS_REMINDER, 334, 243, 137, 26),
+            slider(FOCUS_REMINDER_MINUTES, 185, 274, 137),
+            control(FOCUS_PRESET_STATUS, 334, 274, 137, 44),
+            control(FOCUS_STATUS, 185, 326, 286, 26),
+            control(FOCUS_BUTTONS[0], 185, 358, 88, 30),
+            control(FOCUS_BUTTONS[1], 282, 358, 92, 30),
+            control(FOCUS_BUTTONS[2], 383, 358, 88, 30),
+            control(BREAK_NUDGE, 185, 396, 286, 28),
+            control(REMINDERS_OPEN, 185, 431, 286, 28),
         ],
     ),
     (
@@ -309,31 +294,36 @@ const PAGES: [(&str, &[Placement]); 10] = [
     (
         "系统",
         &[
-            control(LAUNCH_AT_LOGIN, 185, 106, 286, 29),
-            control(QUIET, 185, 139, 286, 27),
-            combo(HOTKEY_FIELDS[0], 173),
-            combo(HOTKEY_FIELDS[1], 208),
-            combo(HOTKEY_FIELDS[2], 243),
-            combo(HOTKEY_FIELDS[3], 278),
-            control(HOTKEY_STATUS, 185, 309, 286, 40),
-            control(BACKUP_EXPORT, 185, 352, 89, 30),
-            control(BACKUP_RESTORE, 283, 352, 89, 30),
-            control(DIAGNOSTICS_EXPORT, 382, 352, 89, 30),
-            control(SYSTEM_STATUS, 185, 389, 286, 64),
+            control(LAUNCH_AT_LOGIN, 185, 97, 286, 24),
+            control(FULL_SCREEN_HIDE, 185, 122, 286, 24),
+            control(RESUME_GREETING, 185, 147, 286, 24),
+            control(BATTERY_REACTIONS, 185, 172, 286, 24),
+            control(QUIET, 185, 197, 286, 24),
+            combo(HOTKEY_FIELDS[0], 224),
+            combo(HOTKEY_FIELDS[1], 252),
+            combo(HOTKEY_FIELDS[2], 280),
+            combo(HOTKEY_FIELDS[3], 308),
+            control(HOTKEY_STATUS, 185, 337, 286, 34),
+            control(BACKUP_EXPORT, 185, 374, 89, 27),
+            control(BACKUP_RESTORE, 283, 374, 89, 27),
+            control(DIAGNOSTICS_EXPORT, 382, 374, 89, 27),
+            control(PRESETS_OPEN, 185, 404, 137, 27),
+            control(UPDATE_CHECK, 334, 404, 137, 27),
+            control(SYSTEM_STATUS, 185, 434, 286, 34),
         ],
     ),
 ];
 
-const WELCOME_PAGE: (&str, &[Placement]) = (
-    "欢迎",
-    &[
-        control(WELCOME_LEAD, 185, 104, 286, 44),
-        control(WELCOME_OVERVIEW, 185, 158, 286, 210),
-        control(WELCOME_HINT, 185, 386, 286, 26),
-    ],
-);
-
 const ACTION_TITLE: &str = "动作中心";
+
+pub(super) fn setting_location(field: i32) -> Option<(i32, &'static str)> {
+    PAGES.iter().enumerate().find_map(|(i, (name, items))| {
+        items
+            .iter()
+            .any(|item| item.id == field)
+            .then_some((NAV_FIRST + i as i32, *name))
+    })
+}
 const ACTION_CONTROLS: &[i32] = &[
     ACTION_LIBRARY_TITLE,
     ACTION_SELECT,
@@ -341,6 +331,7 @@ const ACTION_CONTROLS: &[i32] = &[
     ACTION_PAGE_IMPORT,
     ACTION_PACK_IN,
     ACTION_PACK_OUT,
+    ACTION_HISTORY_OPEN,
     ACTION_EDITOR_TITLE,
     ACTION_ID,
     ACTION_LABEL_LABEL,
@@ -384,16 +375,19 @@ const ACTION_CONTROLS: &[i32] = &[
     ACTION_FOOTER,
 ];
 
-pub(super) const NAV: [i32; 8] = [
+pub(super) const NAV: [i32; 10] = [
     APPEARANCE_PAGE,
     ACTION_PAGE,
     grid::INTERACT,
+    COMPANION_PAGE,
     73,
     SLEEP,
     SPEECH_PAGE,
     FOCUS_PAGE,
     SYSTEM,
+    WELCOME,
 ];
+const NAV_GROUPS_COUNTS: [usize; 3] = [4, 3, 3];
 
 pub(super) fn titles() -> impl Iterator<Item = (i32, &'static str)> {
     NAV.into_iter()
@@ -401,11 +395,13 @@ pub(super) fn titles() -> impl Iterator<Item = (i32, &'static str)> {
             "外观",
             ACTION_TITLE,
             "互动行为",
+            "陪伴中心",
             "桌面行为",
             "生活状态",
             "对话与台词",
             "实用功能",
             "系统",
+            "使用指南",
         ])
         .chain(VIEWS.iter().map(|&(id, label, _)| (id, label)))
         .chain([(ADVANCED, "画面与脚点  ›"), (ACTION_BACK, "")])
@@ -440,7 +436,7 @@ impl Placement {
 pub(super) fn show(hwnd: HWND, selected: i32) {
     unsafe {
         let previous = SetWindowLongPtrW(hwnd, 0, selected as isize) as i32;
-        let show = |id, visible| {
+        let set_visible = |id, visible| {
             let control = GetDlgItem(hwnd, id);
             let shown = GetWindowLongPtrW(control, GWL_STYLE) as u32 & WS_VISIBLE != 0;
             if shown != visible {
@@ -464,7 +460,28 @@ pub(super) fn show(hwnd: HWND, selected: i32) {
                 );
             }
         };
-        show_page(hwnd, selected, WELCOME, WELCOME_PAGE, &show);
+        let show = |id, visible| {
+            set_visible(id, visible);
+            if let Some(button) = help::inline(id) {
+                set_visible(button, visible);
+            }
+        };
+        let browsing = matches!(selected, WELCOME | manual::SEARCH);
+        show(manual::HELP, !browsing);
+        show(manual::SWITCH, browsing);
+        if browsing {
+            let title = if selected == WELCOME {
+                "使用指南"
+            } else {
+                "搜索设置"
+            };
+            SetWindowTextW(GetDlgItem(hwnd, HEADING), window::wide(title).as_ptr());
+        } else if matches!(previous, WELCOME | manual::SEARCH | 0) {
+            for id in manual::FIRST..manual::END {
+                show(id, false);
+            }
+        }
+        help::update(hwnd, selected);
         for (index, (title, placements)) in PAGES.iter().enumerate() {
             show_page(
                 hwnd,
@@ -558,18 +575,31 @@ pub(super) fn show(hwnd: HWND, selected: i32) {
                 window::wide("拖拽与甩抛").as_ptr(),
             );
         }
-        show(
-            MATERIALS,
-            !actions && !gallery && !table && !press && !activity && !throw && !linking,
-        );
-        show(
-            PREVIEW_LABEL,
-            !gallery && !table && !press && !activity && !throw && !linking,
-        );
-        show(
-            PREVIEW,
-            !gallery && !table && !press && !activity && !throw && !linking,
-        );
+        let emotion = selected == EMOTION_PAGE;
+        emotion_controls(MIN_LAYOUT_WIDTH, |id, _, _, _, _| show(id, emotion));
+        if emotion {
+            SetWindowTextW(GetDlgItem(hwnd, HEADING), window::wide("情绪互动").as_ptr());
+        }
+        let companion = selected == COMPANION_PAGE;
+        companion_controls(MIN_LAYOUT_WIDTH, MIN_LAYOUT_HEIGHT, |id, _, _, _, _| {
+            show(id, companion);
+        });
+        if companion {
+            SetWindowTextW(GetDlgItem(hwnd, HEADING), window::wide("陪伴中心").as_ptr());
+            update_birthday_error(hwnd);
+        }
+        let preview = !browsing
+            && !gallery
+            && !table
+            && !press
+            && !activity
+            && !throw
+            && !emotion
+            && !companion
+            && !linking;
+        show(MATERIALS, preview && !actions);
+        show(PREVIEW_LABEL, preview);
+        show(PREVIEW, preview);
         if gallery || table {
             SetWindowTextW(
                 GetDlgItem(hwnd, HEADING),
@@ -920,6 +950,90 @@ pub(super) fn page_cards(width: i32, height: i32) -> PageCards {
     }
 }
 
+fn emotion_controls(width: i32, mut place: impl FnMut(i32, i32, i32, i32, i32)) {
+    let x = PAGE_PREVIEW_LEFT + 16;
+    let w = (width.max(MIN_LAYOUT_WIDTH) - CONTENT_MARGIN - x - 16).min(420);
+    for item in [
+        control(EMOTION_ENABLED, 185, 99, 286, 26),
+        control(EMOTION_CLICKS, 185, 131, 286, 26),
+        control(EMOTION_PET, 185, 163, 286, 26),
+        control(EMOTION_ZONES, 185, 195, 286, 26),
+        control(EMOTION_DRAG, 185, 227, 286, 26),
+        control(EMOTION_AUTO, 185, 259, 286, 26),
+        control(EMOTION_LINES, 185, 291, 286, 26),
+        control(EMOTION_BACK, 185, 327, 137, 28),
+        control(EMOTION_NOTE, x, 99, w, 104),
+    ] {
+        item.parts(&mut place);
+    }
+}
+
+fn companion_controls(width: i32, height: i32, mut place: impl FnMut(i32, i32, i32, i32, i32)) {
+    let width = width.max(MIN_LAYOUT_WIDTH);
+    let height = height.max(MIN_LAYOUT_HEIGHT);
+    let cards = page_cards(width, height);
+
+    let x = 185;
+    let w = 286;
+    let bottom = cards.settings.bottom - 12;
+    let clear_y = bottom - 28;
+    let switches = [
+        ROUTINE_ENABLED,
+        STATS_ENABLED,
+        NAME_ON,
+        RICH_ON,
+        RETURN_ON,
+        HOLIDAY_ON,
+        BIRTH_ON,
+        ANNIV_ON,
+    ];
+    let switch_height = 26;
+    let input_block = 57;
+    let switch_gap = ((clear_y - 10 - 99 - (switches.len() as i32 * switch_height + input_block))
+        / switches.len() as i32)
+        .clamp(4, 14);
+    let mut y = 99;
+    for id in switches {
+        place(id, x, y, w, switch_height);
+        y += switch_height + switch_gap;
+    }
+    let half = (w - 12) / 2;
+    let birth_x = x + half + 12;
+    place(COMPANION_NAME_LABEL, x, y, half, 15);
+    place(COMPANION_BIRTH_LABEL, birth_x, y, half, 15);
+    let edit_y = y + 17;
+    place(NAME_EDIT, x, edit_y, half, FIELD_HEIGHT);
+    place(BIRTH_EDIT, birth_x, edit_y, half, FIELD_HEIGHT);
+    place(COMPANION_BIRTH_ERROR, x, edit_y + FIELD_HEIGHT + 2, w, 16);
+    place(STATS_CLEAR, x, clear_y, 137, 28);
+
+    let rx = PAGE_PREVIEW_LEFT + 16;
+    let rw = (width - CONTENT_MARGIN - rx - 16).min(420);
+    let right_bottom = cards.preview.bottom - 12;
+    let note_height = if rw < 300 { 72 } else { 40 };
+    let note_y = right_bottom - note_height;
+    place(COMPANION_ROUTINE_TITLE, rx, 99, rw, 18);
+    place(COMPANION_ROUTINE, rx, 118, rw, 78);
+    place(COMPANION_STATS_TITLE, rx, 200, rw, 18);
+    place(COMPANION_STATS, rx, 220, rw, note_y - 6 - 220);
+    place(COMPANION_NOTE, rx, note_y, rw, note_height);
+}
+
+pub(super) fn update_birthday_error(hwnd: HWND) {
+    let edit = unsafe { GetDlgItem(hwnd, BIRTH_EDIT) };
+    let status = unsafe { GetDlgItem(hwnd, COMPANION_BIRTH_ERROR) };
+    let len = unsafe { GetWindowTextLengthW(edit) };
+    let mut units = vec![0u16; len as usize + 1];
+    let copied = unsafe { GetWindowTextW(edit, units.as_mut_ptr(), len + 1) };
+    let text = String::from_utf16_lossy(&units[..copied as usize]);
+    let message = if !text.is_empty() && !crate::calendar::valid_birthday(&text) {
+        "格式应为 MM-DD，尚未保存"
+    } else {
+        ""
+    };
+    unsafe { SetWindowTextW(status, window::wide(message).as_ptr()) };
+}
+
 fn throw_controls(width: i32, mut place: impl FnMut(i32, i32, i32, i32, i32)) {
     let x = PAGE_PREVIEW_LEFT + 16;
     let w = (width.max(MIN_LAYOUT_WIDTH) - CONTENT_MARGIN - x - 16).min(420);
@@ -1020,11 +1134,16 @@ pub(super) fn layout_page(
         if page != gallery::PAGE || !matches!(id, ACTION_QUERY | ACTION_QUERY_LABEL | ACTION_FILTER)
         {
             let width = if id == HEADING && section(page) != ACTION_PAGE {
-                width - CONTENT_LEFT - CONTENT_MARGIN - 190
+                width - CONTENT_LEFT - CONTENT_MARGIN - 230
             } else {
                 w
             };
-            place(id, x, y, width, h);
+            if let Some(button) = help::inline(id) {
+                place(id, x, y, width - 30, h);
+                place(button, x + width - 24, y + (h - 24) / 2, 24, 24);
+            } else {
+                place(id, x, y, width, h);
+            }
         }
     });
     if page == gallery::PAGE {
@@ -1037,19 +1156,21 @@ pub(super) fn layout(
     actions: bool,
     mut place: impl FnMut(i32, i32, i32, i32, i32),
 ) {
-    place(BRAND, 18, 20, 62, 26);
-    place(CAPTION, 82, 23, 56, 20);
-    let mut y = 62;
+    place(BRAND, 18, 10, 62, 26);
+    place(CAPTION, 82, 13, 56, 20);
+    place(manual::SEARCH, 12, 43, 122, 30);
+    let mut y = 82;
     let group_height = 17;
     let group_space = NAV_GROUPS.len() as i32 * group_height;
     // The sidebar keeps one geometry on every page; only the content area
     // changes when the action page is shown.
     let nav_bottom = cards_bottom(height);
     let nav_step = ((nav_bottom - y - group_space) / NAV.len() as i32).clamp(14, 49);
-    for ((group, _), buttons) in NAV_GROUPS.into_iter().zip(NAV.chunks(3)) {
+    let mut buttons = NAV.iter();
+    for ((group, _), count) in NAV_GROUPS.into_iter().zip(NAV_GROUPS_COUNTS) {
         place(group, 21, y, 110, group_height);
         y += group_height;
-        for &id in buttons {
+        for &id in buttons.by_ref().take(count) {
             place(id, 12, y, 122, nav_step - 2);
             y += nav_step;
         }
@@ -1060,7 +1181,8 @@ pub(super) fn layout(
     place(HEADING, CONTENT_LEFT, 12, 112, 34);
     place(THEME, theme_left, 16, 72, 30);
     place(CLOSE, close_left, 16, 98, 30);
-    let step = ((theme_left - CONTENT_LEFT - 120) / 4).min(76);
+    place(manual::HELP, theme_left - 38, 16, 30, 30);
+    let step = ((theme_left - CONTENT_LEFT - 158) / 4).min(76);
     for (index, &(id, _, _)) in VIEWS.iter().enumerate() {
         if index < 4 {
             place(
@@ -1081,12 +1203,20 @@ pub(super) fn layout(
         layout_library(cards.library, inset, &mut place);
         layout_editor(cards.editor, inset, &mut place);
         layout_preview(cards.preview, inset, &mut place);
+        let history_width = 104;
         place(
             ACTION_NOTE,
             CONTENT_LEFT,
             51,
-            width - CONTENT_LEFT - CONTENT_MARGIN,
+            width - CONTENT_LEFT - CONTENT_MARGIN - history_width - GAP,
             16,
+        );
+        place(
+            ACTION_HISTORY_OPEN,
+            width - CONTENT_MARGIN - history_width,
+            47,
+            history_width,
+            22,
         );
         place(ACTION_BACK, CONTENT_LEFT, 47, 112, 22);
         let footer = footer_top(height);
@@ -1140,9 +1270,9 @@ pub(super) fn layout(
         activity_controls(width, &mut place);
         binding_controls(width, &mut place);
         throw_controls(width, &mut place);
-        for placement in WELCOME_PAGE.1 {
-            placement.parts(&mut place);
-        }
+        emotion_controls(width, &mut place);
+        companion_controls(width, height, &mut place);
+        manual::layout(width, height, &mut place);
         for (_, placements) in PAGES {
             for placement in placements {
                 placement.parts(&mut place);
@@ -1666,6 +1796,71 @@ mod tests {
     }
 
     #[test]
+    fn interaction_openers_fit_the_settings_card_at_supported_sizes() {
+        for (width, height) in [
+            (600, MIN_LAYOUT_HEIGHT),
+            (645, MIN_LAYOUT_HEIGHT),
+            (MIN_LAYOUT_WIDTH, MIN_LAYOUT_HEIGHT),
+            (960, 580),
+        ] {
+            let cards = page_cards(width, height);
+            let mut openers = Vec::new();
+            layout(width, height, false, |id, x, y, w, h| {
+                if matches!(id, THROW_PAGE | EMOTION_PAGE | INTERACTION_EVENTS_OPEN) {
+                    openers.push((id, x, y, w, h));
+                }
+            });
+            assert_eq!(openers.len(), 3, "{width}x{height}");
+            for &(id, x, y, w, h) in &openers {
+                assert!(w >= 88 && h >= 24, "opener {id} at {width}x{height}");
+                assert!(
+                    x >= cards.settings.left
+                        && y >= cards.settings.top
+                        && x + w <= cards.settings.right
+                        && y + h <= cards.settings.bottom,
+                    "opener {id} at {width}x{height}"
+                );
+            }
+            for (index, a) in openers.iter().enumerate() {
+                for b in &openers[index + 1..] {
+                    assert!(
+                        a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1,
+                        "openers {} and {} overlap at {width}x{height}",
+                        a.0,
+                        b.0
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn action_history_keeps_clear_of_back_note_and_content_at_supported_sizes() {
+        for (width, height) in SIZES {
+            let cards = action_cards(width, height);
+            let mut history = None;
+            let mut back = None;
+            let mut note = None;
+            layout(width, height, true, |id, x, y, w, h| match id {
+                ACTION_HISTORY_OPEN => history = Some((x, y, w, h)),
+                ACTION_BACK => back = Some((x, y, w, h)),
+                ACTION_NOTE => note = Some((x, y, w, h)),
+                _ => {}
+            });
+            let (hx, hy, hw, hh) = history.unwrap();
+            assert!(hw >= 104, "history button at {width}x{height}");
+            assert!(hy >= 47 && hy + hh <= cards.library.top);
+            assert_eq!(hx + hw, width - CONTENT_MARGIN);
+            for (other, (ox, oy, ow, oh)) in [("back", back.unwrap()), ("note", note.unwrap())] {
+                assert!(
+                    hx >= ox + ow || ox >= hx + hw || hy >= oy + oh || oy >= hy + hh,
+                    "history overlaps {other} at {width}x{height}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn interaction_controls_do_not_overlap_other_pages_by_id() {
         let mut used = std::collections::HashSet::new();
         layout(960, 580, false, |id, _, _, _, _| {
@@ -1731,6 +1926,7 @@ mod tests {
         let mut controls = Vec::new();
         let mut note = None;
         let mut footer = None;
+        let mut history = None;
         let mut image_height = 0;
         let mut label = None;
         let mut query = None;
@@ -1807,6 +2003,13 @@ mod tests {
             }
             if id == ACTION_FOOTER {
                 footer = Some((x, y, w, h));
+                return;
+            }
+            if id == ACTION_HISTORY_OPEN {
+                assert!(x >= CONTENT_LEFT && y >= 47);
+                assert!(x + w <= width - CONTENT_MARGIN);
+                assert!(y + h <= cards.library.top);
+                history = Some((x, y, w, h));
                 return;
             }
             if ACTION_CONTROLS.contains(&id) || [PREVIEW, PREVIEW_LABEL].contains(&id) {
@@ -1958,6 +2161,14 @@ mod tests {
         );
         let note = note.unwrap();
         assert!(note.1 + note.3 <= cards.library.top);
+        let history = history.unwrap();
+        assert!(history.1 >= 0 && history.3 > 0);
+        assert!(history.1 + history.3 <= cards.library.top);
+        assert!(history.0 >= note.0 + note.2 + GAP_MIN);
+        assert!(
+            history.0 + history.2 <= width - CONTENT_MARGIN
+                && history.0 + history.2 >= width - CONTENT_MARGIN - 1
+        );
         let footer = footer.unwrap();
         let lowest = cards
             .library
@@ -1967,7 +2178,7 @@ mod tests {
         assert!(footer.1 >= lowest);
         assert!(footer.1 + footer.3 <= height);
         assert_eq!(
-            controls.len(),
+            controls.len() + 1,
             ACTION_CONTROLS.len(),
             "placed controls at {width}x{height}"
         );

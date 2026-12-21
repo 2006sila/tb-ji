@@ -75,6 +75,7 @@ impl Pet {
             return;
         }
         if export {
+            self.update_companion(std::time::Instant::now());
             if !path
                 .extension()
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("tbjprofile"))
@@ -128,7 +129,7 @@ impl Pet {
             .hwnd;
         let title = window::wide("恢复 TB 姬配置");
         let text = window::wide(&format!(
-            "{}\n\n应用这些设置和素材后，TB 姬将自动重启。当前设置另存为备份。继续吗？",
+            "{}\n\n恢复会替换当前设置和素材，包括陪伴中心的称呼、生日、纪念记录和统计。旧备份中缺少的项目会恢复默认值。\n当前设置将另存为备份，恢复后 TB 姬会自动重启。继续吗？",
             prepared.summary().chinese(),
         ));
         let reply = unsafe {
@@ -143,7 +144,7 @@ impl Pet {
             self.report_profile_job("已取消恢复配置。".into());
             return;
         }
-        if let Err(error) = self.save() {
+        if let Err(error) = self.save_with_companion_time() {
             self.report_profile_job(format!("保存当前配置失败：{error}"));
             return;
         }
